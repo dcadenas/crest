@@ -1,0 +1,133 @@
+# Crest Specification
+
+Status: Normative contract (Phase 1)
+
+**Crest** is a durable inter-agent coordination layer for interactive coding agents managed by Superlogical's **Rex** terminal multiplexer (`rex.control.v1`, API revision 18).
+
+## Normative Language
+
+The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **SHOULD**, **SHOULD NOT**, **RECOMMENDED**, **MAY**, and **OPTIONAL** in this document are to be interpreted as described in RFC 2119 and RFC 8174.
+
+## Problem
+
+Rex manages persistent sessions, windows, terminal blocks (`block_id`), processes, working directories, block labels, terminal input (`block.event`), and live OSC 7501 status (`program_status`). It intentionally does not provide:
+
+1. Durable logical identities (`AgentId`) and public aliases across pane restarts.
+2. Attributed inter-agent messages (`tell`, `ask`, `progress`, `final`).
+3. Durable reply obligations (`open`, `in_progress`, `resolved`, `cancelled`, `orphaned`) with reminders and snoozes.
+4. Interactive-pane protection so peer prompts do not collide with human-facing `blocked` modal prompts.
+5. Intent-before-effect persistence, idempotency, honest `unknown` outcome handling, and crash recovery.
+
+Crest provides that coordination layer without duplicating Rex's terminal multiplexer responsibilities.
+
+## Goals
+
+Crest **MUST** provide:
+
+1. Stable logical agent identities (`AgentId`) distinct from Rex block UUIDs and backend-native session IDs.
+2. Immutable incarnations (`IncarnationId`) anchored by `(rex_session_id, rex_block_id)`.
+3. Structured `tell`, `ask`, progress reply, final reply, reminder, and system cancellation envelopes.
+4. Durable SQLite records for agents, incarnations, operations, messages, deliveries, reply obligations, and operator notices.
+5. Interactive modal protection via Rex OSC 7501 (`program_status`) gating.
+6. Submission evidence tracking (`observed` vs. `stalled`) via Rex `program_status_changed` events.
+7. Crash recovery through persisted `submitted` intent and reconciliation with live Rex state.
+8. Direct integration with Rex's `rex.control.v1` WebSocket-over-Unix-socket protocol (API revision 18).
+9. Deterministic `SIGKILL` fault-injection tests proving intent-before-effect and non-resend invariants.
+
+## Non-Goals (Phase 1)
+
+Crest **MUST NOT**:
+
+- Replace Rex's terminal emulation, PTY ownership, layout management, or rendering.
+- Infer task completion from OSC 7501 `idle`, `done`, `blocked`, or terminal text scraping.
+- Put `"env"` in Rex's `com.superlogical.terminal.shell` launch options (Rex API rev 18 rejects unknown option keys with `additionalProperties: false`).
+- Resend `submitted`, `accepted`, `queued`, or `unknown` deliveries automatically.
+- Implement `renew`, pull-delivery inboxes (`inbox.claim`), or repeating cron schedules in Phase 1 (tracked in [docs/open-questions.md](docs/open-questions.md)).
+
+## Authority Boundaries
+
+| Concern | Authority |
+| --- | --- |
+| Live sessions, blocks, processes, `pwd`, block labels, OSC 7501 status | Rex |
+| Logical agent identity, public alias, parentage, home directory | Crest |
+| Agent incarnation and coordination operation identity | Crest |
+| Native harness conversation ID (`session-report`) | Harness hook → Crest |
+| Message bodies, correlation, deliveries, reply obligations, reminders | Crest |
+| Durable operator notices | Crest |
+
+Crest **MUST** negotiate Rex `rex.control.v1` API revision within `18..=24` during `hello`/`welcome` and **MUST** fail closed if the server does not speak `rex.control.v1` within that supported range.
+
+## Domain Model
+
+### Identifiers
+
+All Crest domain IDs (`AgentId`, `IncarnationId`, `OperationId`, `MessageId`, `DeliveryId`, `NoticeId`) **MUST** be strictly positive signed 64-bit decimal integers (`>= 1`). Zero, negative integers, and UUID strings **MUST** be rejected at parsing boundaries.
+
+### Public Aliases
+
+Public aliases **MUST** satisfy `^[a-z][a-z0-9_-]{0,31}$` (lowercase ASCII start, length 1..=32, lowercase alphanumeric plus `-` and `_`).
+
+### Seat Model and Identity Continuity
+
+1. A live incarnation seat is `(rex_session_id, rex_block_id)`.
+2. Only one `Ready` (or `Starting`) incarnation **MAY** hold a given public alias or a given `(rex_session_id, rex_block_id)` seat at a time.
+3. A `Ready` seat's Rex block label **MUST** project Crest's public alias:
+   - If the live Rex block label is empty or Rex's default label (`shell`, `sh`, `bash`, `zsh`, `fish`, `Terminal`, or `Block <hex>`), Crest **MUST** repair it via `session.set_block_label`.
+   - If the live Rex block label is a different non-default string, Crest **MUST** fail closed rather than overwriting user/external ownership.
+4. Starting or adopting an existing logical agent's public alias when no live `Ready`/`Starting` incarnation holds it:
+   - If the requested `home_cwd` matches the logical agent's recorded `home_cwd`, Crest **MUST** continue that `AgentId` with a new `IncarnationId`, preserving its open obligations.
+   - If `home_cwd` differs, Crest **MUST** refuse with an explicit conflict error.
+5. `crest session-report` records `(backend_kind, native_session_id)` onto the `Ready` incarnation bound to `(rex_session_id, rex_block_id)` so `crest whoami --session <id>` resolves unambiguously.
+
+## Delivery Semantics & Interactive-Pane Safety
+
+### Interactive Modal Gating
+
+Before writing `block.event` input to a target Rex block, Crest **MUST** query `com.superlogical.terminal.program_status` for that block:
+
+- If the root status record (where `record.id` is absent or empty) has `state == "blocked"`, the human operator may be interacting with a permission, question, or auth modal. Crest **MUST NOT** inject bytes into that block.
+- Instead, the delivery **MUST** remain `queued` with `hold_reason = "interactive_blocked"`.
+- On subsequent daemon ticks, Crest **MUST** re-check `program_status` and deliver queued rows in FIFO order once the block is no longer `blocked`.
+
+### Prompt Injection & Submission Evidence
+
+When injecting a prompt into a non-blocked Rex terminal block, Crest **MUST**:
+
+1. Attach to the target session (`session.attach`) on the control connection so `block_event` frames arrive.
+2. Persist `deliveries.outcome = 'submitted'` in SQLite **before** sending `block.event` frames.
+3. Send `block.event` `{ "type": "paste", "payload": { "text": "<envelope>" } }` and await its `{}` response.
+4. Send `block.event` `{ "type": "key", "payload": { "key": "enter", "mods": "", "consumed_mods": "", "text": "\r", "unshifted_codepoint": 13, "composing": false, "action": "press" } }` and await its `{}` response.
+5. Wait up to the configured `observe_ms` window on the attached control connection for a `session_event` → `block_event` (`program_status_changed`) targeting that `block_id` whose `record.state` is `"working"` or `"blocked"`:
+   - Seen within window → commit `outcome = 'accepted'`, `submission_evidence = 'observed'`.
+   - Timeout elapsed without `"working"`/`"blocked"` → commit `outcome = 'accepted'`, `submission_evidence = 'stalled'`, and insert an `operator_notices` row.
+   - Connection/read failure after writing → commit `outcome = 'unknown'`, `submission_evidence = 'unobserved'`, and insert an `operator_notices` row.
+6. A `stalled` or `unknown` delivery **MUST NOT** be resent automatically.
+
+## Envelopes
+
+Machine-to-daemon RPC stays strict NDJSON. Terminal-injected envelopes escape `&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;` in body text so untrusted content cannot forge tags:
+
+- Tell: `<crest from={from} msg={id}>\n{body}\n</crest>`
+- Ask: `<crest from={from} msg={id} reply-to={id}>\n{body}\n</crest>`
+- Progress reply: `<crest from={from} msg={id} re={ask_id} progress>\n{body}\n</crest>`
+- Final reply: `<crest from={from} msg={id} re={ask_id} final>\n{body}\n</crest>`
+- Reminder: `<crest-reminder waiting={waiting} reply-to={ask_id}>...</crest-reminder>`
+- Cancellation: `<crest-system cancellation waiting={waiting} cancelled-ask={ask_id}>...</crest-system>` or `<crest-system cancellation owing={owing} cancelled-ask={ask_id}>...</crest-system>`
+
+## Obligations & Reminders
+
+1. `tell` creates no obligation.
+2. `ask` creates an `Obligation` in state `open` (`owing_agent_id`, `waiting_agent_id`, `ask_message_id`). Default reminder cadence is `45m` (`2_700_000` ms), configurable via `--remind-after-ms` or disabled via `--no-remind`.
+3. `reply --progress` transitions `open → in_progress` when accepted, leaving the obligation open.
+4. `reply --final` transitions `open | in_progress → resolved` **only** when the reply delivery commits `accepted`. Only the owing agent **MAY** reply.
+5. `cancel <ask-id> --reason <text>` **MAY** be invoked by either the waiting or owing agent on a non-terminal obligation, transitioning it to `cancelled` and queuing a `<crest-system cancellation …>` notice to the counterparty.
+6. Retiring an agent closes its Rex block (`block.close`), transitions its `Ready` incarnation to `ended`, and transitions open/in-progress obligations it owed to `orphaned`.
+
+## Crash Recovery & Idempotency
+
+1. On startup (`crestd`) and via `crest recover`, Crest **MUST**:
+   - Transition every `operations` row in `submitted` to `unknown` and record an `operator_notices` row.
+   - Transition every `deliveries` row in `submitted` to `unknown` and record an `operator_notices` row (never re-queuing it).
+   - Transition every `incarnations` row in `starting` whose operation is no longer active to match (`unknown` or `failed`).
+2. `recover()` **MUST** be idempotent: repeating `recover()` against unchanged durable state produces zero new mutations or notices.
+3. Explicit `--idempotency-key` values on mutating requests **MUST** return the stored prior receipt without re-executing external effects.

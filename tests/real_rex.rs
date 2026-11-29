@@ -1,0 +1,404 @@
+mod support;
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+use support::{DaemonProcess, run_crest};
+
+fn find_rex_binary() -> Option<PathBuf> {
+    if env::var("CREST_SKIP_REAL_REX").ok().as_deref() == Some("1") {
+        return None;
+    }
+    if let Ok(explicit) = env::var("REX_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join("rex");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let candidate = PathBuf::from(home).join(".local/bin/rex");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    panic!(
+        "rex binary not found; install via `curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --user` or set CREST_SKIP_REAL_REX=1"
+    );
+}
+
+struct RealRexServer {
+    rex_bin: PathBuf,
+    socket_path: PathBuf,
+    server_arg: String,
+    child: Child,
+}
+
+impl RealRexServer {
+    fn start(dir: &Path, rex_bin: PathBuf) -> Self {
+        let socket_path = dir.join("real-rex.sock");
+        let state_dir = dir.join("real-rex-state");
+        let server_arg = format!("unix://{}", socket_path.display());
+
+        let child = Command::new(&rex_bin)
+            .args(["server", "run", "--listen", &server_arg, "--state-dir"])
+            .arg(&state_dir)
+            .args(["--restore=false", "--config", "/dev/null"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn isolated rex server");
+
+        let server = Self {
+            rex_bin,
+            socket_path,
+            server_arg,
+            child,
+        };
+        server.wait_ready();
+        server
+    }
+
+    fn wait_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let ok = Command::new(&self.rex_bin)
+                .args([
+                    "-S",
+                    &self.server_arg,
+                    "--autostart=false",
+                    "api",
+                    "call",
+                    "server.status",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("isolated rex server did not become ready");
+    }
+
+    fn rex(&self, args: &[&str]) -> String {
+        let out = Command::new(&self.rex_bin)
+            .args(["-S", &self.server_arg, "--autostart=false"])
+            .args(args)
+            .output()
+            .expect("run rex cli");
+        assert!(
+            out.status.success(),
+            "rex {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn new_shell_session(&self, label: &str) -> (String, String) {
+        let raw = self.rex(&["new", label, "--json", "--", "/bin/sh", "-i"]);
+        let v: Value = serde_json::from_str(&raw).expect("rex new json");
+        let sess = v["session_id"].as_str().expect("session_id").to_string();
+        let blk = v["initial_windows"][0]["block_ids"][0]
+            .as_str()
+            .expect("block_id")
+            .to_string();
+        (sess, blk)
+    }
+
+    fn list_blocks(&self, session_id: &str) -> Vec<Value> {
+        let payload = json!({ "session_id": session_id }).to_string();
+        let raw = self.rex(&["api", "call", "session.list_blocks", &payload]);
+        let v: Value = serde_json::from_str(&raw).expect("list_blocks json");
+        v["blocks"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn program_status(&self, session_id: &str, block_id: &str) -> Value {
+        let payload = json!({
+            "session_id": session_id,
+            "block_id": block_id,
+            "method": "program_status",
+            "args": {}
+        })
+        .to_string();
+        let raw = self.rex(&["api", "call", "block.method", &payload]);
+        serde_json::from_str(&raw).expect("program_status json")
+    }
+
+    fn capture(&self, session_id: &str, block_id: &str) -> String {
+        self.rex(&["capture", "-s", session_id, "-b", block_id, "--trim"])
+    }
+
+    fn send_line(&self, session_id: &str, block_id: &str, line: &str) {
+        let paste_payload = json!({
+            "session_id": session_id,
+            "block_id": block_id,
+            "event": { "type": "paste", "payload": { "text": line } }
+        })
+        .to_string();
+        let _ = self.rex(&["api", "call", "block.event", &paste_payload]);
+
+        let key_payload = json!({
+            "session_id": session_id,
+            "block_id": block_id,
+            "event": {
+                "type": "key",
+                "payload": {
+                    "key": "enter",
+                    "mods": "",
+                    "consumed_mods": "",
+                    "text": "\r",
+                    "unshifted_codepoint": 13,
+                    "composing": false,
+                    "action": "press"
+                }
+            }
+        })
+        .to_string();
+        let _ = self.rex(&["api", "call", "block.event", &key_payload]);
+    }
+}
+
+impl Drop for RealRexServer {
+    fn drop(&mut self) {
+        let _ = Command::new(&self.rex_bin)
+            .args([
+                "-S",
+                &self.server_arg,
+                "--autostart=false",
+                "server",
+                "stop",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn run_json(daemon: &DaemonProcess, envs: &[(&str, &str)], args: &[&str]) -> Value {
+    let (ok, out, err) = run_crest(daemon, envs, args);
+    assert!(ok, "crest {args:?} failed: {err}");
+    serde_json::from_str(&out).expect("crest json")
+}
+
+#[test]
+fn real_rex_adopt_start_ask_reply_and_retire() {
+    let Some(rex_bin) = find_rex_binary() else {
+        return;
+    };
+    let dir = tempdir().expect("tempdir");
+    let rex = RealRexServer::start(dir.path(), rex_bin);
+    let (sess, coord_blk) = rex.new_shell_session("main");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex.socket_path, 40, 150, None, None);
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", sess.as_str()),
+        ("REX_BLOCK", coord_blk.as_str()),
+    ];
+    let adopted = run_json(&daemon, &coord_env, &["adopt", "--name", "coordinator"]);
+    assert_eq!(adopted["public_name"], "coordinator");
+
+    let blocks = rex.list_blocks(&sess);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["label"], "coordinator");
+
+    let cwd_str = dir.path().to_string_lossy().into_owned();
+    let started = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "start",
+            "--name",
+            "worker",
+            "--cwd",
+            &cwd_str,
+            "--backend",
+            "sh",
+            "--arg",
+            "-i",
+        ],
+    );
+    let worker_blk = started["rex_block_id"]
+        .as_str()
+        .expect("worker block")
+        .to_string();
+    assert_eq!(rex.list_blocks(&sess).len(), 2);
+
+    let who = run_json(&daemon, &[], &["who"]);
+    assert_eq!(who["agents"].as_array().expect("arr").len(), 2);
+
+    let ask = run_json(
+        &daemon,
+        &coord_env,
+        &["ask", "worker", "--body", "hello real rex", "--no-remind"],
+    );
+    assert_eq!(ask["outcome"], "accepted");
+    let ask_id_str = ask["message_id"].as_i64().expect("id").to_string();
+
+    let mut worker_screen = String::new();
+    for _ in 0..40 {
+        worker_screen = rex.capture(&sess, &worker_blk);
+        if worker_screen.contains("hello real rex") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        worker_screen.contains("<crest from=coordinator")
+            && worker_screen.contains("hello real rex"),
+        "real rex capture did not show envelope: {worker_screen:?}"
+    );
+
+    let worker_env = [
+        ("REX_SESSION", sess.as_str()),
+        ("REX_BLOCK", worker_blk.as_str()),
+    ];
+    let replied = run_json(
+        &daemon,
+        &worker_env,
+        &[
+            "reply",
+            &ask_id_str,
+            "--final",
+            "--body",
+            "ack from real rex",
+        ],
+    );
+    assert_eq!(replied["obligation_state"], "resolved");
+
+    let mut coord_screen = String::new();
+    for _ in 0..40 {
+        coord_screen = rex.capture(&sess, &coord_blk);
+        if coord_screen.contains("ack from real rex") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        coord_screen.contains("<crest from=worker") && coord_screen.contains("ack from real rex"),
+        "coordinator capture did not show reply: {coord_screen:?}"
+    );
+
+    let _retired = run_json(&daemon, &[], &["retire", "worker"]);
+    let remaining = rex.list_blocks(&sess);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["block_id"], coord_blk);
+}
+
+#[test]
+fn real_rex_osc_7501_blocked_modal_holds_and_drains() {
+    let Some(rex_bin) = find_rex_binary() else {
+        return;
+    };
+    let dir = tempdir().expect("tempdir");
+    let rex = RealRexServer::start(dir.path(), rex_bin);
+    let (sess, coord_blk) = rex.new_shell_session("main");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex.socket_path, 40, 150, None, None);
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", sess.as_str()),
+        ("REX_BLOCK", coord_blk.as_str()),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coordinator"]);
+
+    let cwd_str = dir.path().to_string_lossy().into_owned();
+    let started = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "start",
+            "--name",
+            "worker",
+            "--cwd",
+            &cwd_str,
+            "--backend",
+            "sh",
+            "--arg",
+            "-i",
+        ],
+    );
+    let worker_blk = started["rex_block_id"]
+        .as_str()
+        .expect("worker block")
+        .to_string();
+
+    // Wait for sh -i to print its initial prompt before typing OSC 7501 printf.
+    for _ in 0..40 {
+        if !rex.capture(&sess, &worker_blk).trim().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    rex.send_line(
+        &sess,
+        &worker_blk,
+        r"printf '\033]7501;state=blocked:kind=permission:app=claude\033\\'",
+    );
+
+    let mut is_blocked = false;
+    for _ in 0..40 {
+        let status = rex.program_status(&sess, &worker_blk);
+        if status["records"][0]["state"] == "blocked" {
+            is_blocked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(is_blocked, "real rex did not observe OSC 7501 blocked");
+
+    let tell = run_json(
+        &daemon,
+        &coord_env,
+        &["tell", "worker", "--body", "MODAL_SAFE_PAYLOAD"],
+    );
+    assert_eq!(tell["outcome"], "queued");
+    assert_eq!(tell["hold_reason"], "interactive_blocked");
+    assert!(
+        !rex.capture(&sess, &worker_blk)
+            .contains("MODAL_SAFE_PAYLOAD"),
+        "blocked real rex pane must not receive queued prompt"
+    );
+
+    rex.send_line(
+        &sess,
+        &worker_blk,
+        r"printf '\033]7501;state=idle:app=claude\033\\'",
+    );
+
+    let mut drained = false;
+    for _ in 0..60 {
+        let screen = rex.capture(&sess, &worker_blk);
+        if screen.contains("MODAL_SAFE_PAYLOAD") && screen.contains("<crest from=coordinator") {
+            drained = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        drained,
+        "queued prompt did not drain into real rex after returning to idle: {:?}",
+        rex.capture(&sess, &worker_blk)
+    );
+}

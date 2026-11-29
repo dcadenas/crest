@@ -1,0 +1,50 @@
+[package]
+name = "crest"
+version = "0.1.0"
+edition = "2024"
+description = "Durable inter-agent coordination over Rex"
+license = "MIT"
+readme = "README.md"
+include = [
+    "src/**/*",
+    "migrations/*.sql",
+    "skills/crest/SKILL.md",
+    "hooks/*",
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "SPEC.md",
+    "AGENTS.md",
+    "docs/**/*",
+]
+
+[lib]
+name = "crest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "crest"
+path = "src/bin/crest.rs"
+
+[[bin]]
+name = "crestd"
+path = "src/bin/crestd.rs"
+
+[dependencies]
+libc = "0.2.175"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+thiserror = "2.0.20"
+tungstenite = "0.28.0"
+uuid = { version = "1.24.0", features = ["serde", "v7"] }
+
+[dev-dependencies]
+tempfile = "3.25.0"
+
+[lints.rust]
+missing_debug_implementations = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

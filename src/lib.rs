@@ -1,0 +1,12 @@
+//! Crest — durable inter-agent coordination layer for Superlogical's Rex.
+
+pub mod cli;
+pub mod daemon;
+pub mod domain;
+pub mod envelope;
+pub mod name;
+pub mod paths;
+pub mod rex;
+pub mod service;
+pub mod store;
+pub mod test_fault;

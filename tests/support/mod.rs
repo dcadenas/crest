@@ -1,0 +1,650 @@
+#![allow(dead_code)]
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tungstenite::Message;
+use tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+#[derive(Debug, Clone)]
+pub struct FakeBlock {
+    pub session_id: String,
+    pub block_id: String,
+    pub label: String,
+    pub cwd: String,
+    pub command: Vec<String>,
+    pub placement: String,
+    pub osc_state: String,
+    pub osc_kind: Option<String>,
+    pub auto_work_on_enter: bool,
+    pub exited: bool,
+    pub pastes: Vec<String>,
+    pub keys: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct FakeRexInner {
+    pub sessions: Vec<(String, String)>,
+    pub blocks: HashMap<String, FakeBlock>,
+    pub block_order: Vec<String>,
+    pub next_block_seq: u64,
+    pub spawn_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct FakeRexServer {
+    pub socket_path: PathBuf,
+    inner: Arc<Mutex<FakeRexInner>>,
+    stop: Arc<AtomicBool>,
+    handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl FakeRexServer {
+    pub fn start(socket_path: &Path) -> Self {
+        let _ = std::fs::remove_file(socket_path);
+        let listener = UnixListener::bind(socket_path).expect("bind fake rex socket");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking fake rex listener");
+        let inner = Arc::new(Mutex::new(FakeRexInner::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let inner_bg = Arc::clone(&inner);
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let mut clients = Vec::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let c_inner = Arc::clone(&inner_bg);
+                        let c_stop = Arc::clone(&stop_bg);
+                        clients.push(thread::spawn(move || {
+                            serve_client(stream, &c_inner, &c_stop);
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in clients {
+                let _ = h.join();
+            }
+        });
+
+        Self {
+            socket_path: socket_path.to_path_buf(),
+            inner,
+            stop,
+            handle: Arc::new(Mutex::new(Some(handle))),
+        }
+    }
+
+    pub fn add_session(&self, session_id: &str, label: &str) {
+        let mut g = self.inner.lock().expect("lock");
+        g.sessions.push((session_id.to_string(), label.to_string()));
+    }
+
+    pub fn add_block(&self, session_id: &str, block_id: &str, label: &str, cwd: &str) {
+        let mut g = self.inner.lock().expect("lock");
+        g.block_order.push(block_id.to_string());
+        g.blocks.insert(
+            block_id.to_string(),
+            FakeBlock {
+                session_id: session_id.to_string(),
+                block_id: block_id.to_string(),
+                label: label.to_string(),
+                cwd: cwd.to_string(),
+                command: vec!["bash".into()],
+                placement: "placed".into(),
+                osc_state: "idle".into(),
+                osc_kind: None,
+                auto_work_on_enter: true,
+                exited: false,
+                pastes: Vec::new(),
+                keys: Vec::new(),
+            },
+        );
+    }
+
+    pub fn set_osc_status(
+        &self,
+        block_id: &str,
+        state: &str,
+        kind: Option<&str>,
+        auto_work_on_enter: bool,
+    ) {
+        let mut g = self.inner.lock().expect("lock");
+        if let Some(blk) = g.blocks.get_mut(block_id) {
+            blk.osc_state = state.to_string();
+            blk.osc_kind = kind.map(ToString::to_string);
+            blk.auto_work_on_enter = auto_work_on_enter;
+        }
+    }
+
+    pub fn pastes(&self, block_id: &str) -> Vec<String> {
+        let g = self.inner.lock().expect("lock");
+        g.blocks
+            .get(block_id)
+            .map(|b| b.pastes.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn keys(&self, block_id: &str) -> Vec<String> {
+        let g = self.inner.lock().expect("lock");
+        g.blocks
+            .get(block_id)
+            .map(|b| b.keys.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn block_label(&self, block_id: &str) -> Option<String> {
+        let g = self.inner.lock().expect("lock");
+        g.blocks.get(block_id).map(|b| b.label.clone())
+    }
+
+    pub fn block_exists(&self, block_id: &str) -> bool {
+        let g = self.inner.lock().expect("lock");
+        g.blocks.contains_key(block_id)
+    }
+
+    pub fn spawn_count(&self) -> usize {
+        let g = self.inner.lock().expect("lock");
+        g.spawn_count
+    }
+}
+
+impl Drop for FakeRexServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.handle.lock()
+            && let Some(h) = guard.take()
+        {
+            let _ = h.join();
+        }
+    }
+}
+
+struct DispatchOutcome {
+    payload: Result<Value, (&'static str, i64, String)>,
+    post_event: Option<(String, String)>,
+}
+
+impl DispatchOutcome {
+    const fn ok(value: Value) -> Self {
+        Self {
+            payload: Ok(value),
+            post_event: None,
+        }
+    }
+
+    const fn err(code: &'static str, status: i64, message: String) -> Self {
+        Self {
+            payload: Err((code, status, message)),
+            post_event: None,
+        }
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn accept_rex_ws(stream: UnixStream) -> Option<tungstenite::WebSocket<UnixStream>> {
+    tungstenite::accept_hdr(stream, |req: &Request, mut resp: Response| {
+        if req.uri().path() != "/api/control" {
+            return Err(ErrorResponse::new(Some("invalid path".into())));
+        }
+        let proto_ok = req
+            .headers()
+            .get("Sec-WebSocket-Protocol")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|p| p.trim() == "rex.control.v1"));
+        if !proto_ok {
+            return Err(ErrorResponse::new(Some("missing rex.control.v1".into())));
+        }
+        resp.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            "rex.control.v1".parse().expect("valid header"),
+        );
+        Ok(resp)
+    })
+    .ok()
+}
+
+fn serve_client(stream: UnixStream, inner: &Arc<Mutex<FakeRexInner>>, stop: &Arc<AtomicBool>) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let Some(mut ws) = accept_rex_ws(stream) else {
+        return;
+    };
+
+    let Ok(Message::Text(hello_txt)) = ws.read() else {
+        return;
+    };
+    let Ok(hello) = serde_json::from_str::<Value>(hello_txt.as_ref()) else {
+        return;
+    };
+    assert_eq!(hello["type"], "hello");
+    let min_rev = hello["api_min_revision"].as_u64().unwrap_or(0);
+    let max_rev = hello["api_revision"].as_u64().unwrap_or(0);
+    assert!(
+        min_rev <= 18 && max_rev >= 18,
+        "client revision range {min_rev}..={max_rev} must include 18"
+    );
+
+    let welcome = json!({
+        "type": "welcome",
+        "protocol": "rex.control.v1",
+        "limits": { "max_message_bytes": 16_777_216 },
+        "api_revision": 18,
+        "features": []
+    });
+    if ws.send(Message::Text(welcome.to_string().into())).is_err() {
+        return;
+    }
+
+    let mut attached: HashSet<String> = HashSet::new();
+    let mut seq: u64 = 0;
+
+    while !stop.load(Ordering::Relaxed) {
+        let Ok(msg) = ws.read() else { break };
+        let Message::Text(txt) = msg else { continue };
+        let Ok(req) = serde_json::from_str::<Value>(txt.as_ref()) else {
+            break;
+        };
+        if req["type"] != "request" {
+            continue;
+        }
+        let id = req["id"].as_str().unwrap_or("0").to_string();
+        let method = req["method"].as_str().unwrap_or_default();
+        let outcome = dispatch_rex_method(method, &req["payload"], inner, &mut attached);
+
+        let frame = match outcome.payload {
+            Ok(ok_val) => json!({ "type": "response", "id": id, "seq": seq, "payload": ok_val }),
+            Err((code, status, message)) => json!({
+                "type": "response",
+                "id": id,
+                "seq": seq,
+                "error": { "code": code, "status": status, "message": message },
+            }),
+        };
+        if ws.send(Message::Text(frame.to_string().into())).is_err() {
+            break;
+        }
+
+        if let Some((sess_id, blk_id)) = outcome.post_event {
+            seq += 1;
+            if send_program_status_event(&mut ws, seq, &sess_id, &blk_id).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+fn send_program_status_event(
+    ws: &mut tungstenite::WebSocket<UnixStream>,
+    seq: u64,
+    sess_id: &str,
+    blk_id: &str,
+) -> Result<(), tungstenite::Error> {
+    let ev = json!({
+        "type": "event",
+        "seq": seq,
+        "payload": {
+            "type": "session_event",
+            "payload": {
+                "session_id": sess_id,
+                "event": {
+                    "type": "block_event",
+                    "payload": {
+                        "block_id": blk_id,
+                        "creator_name": "com.superlogical.terminal",
+                        "name": "program_status_changed",
+                        "payload": {
+                            "id": "",
+                            "reason": "report",
+                            "record": {
+                                "state": "working",
+                                "app": "codex",
+                                "updated_at": "2026-11-29T17:00:00Z"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    ws.send(Message::Text(ev.to_string().into()))
+}
+
+fn dispatch_rex_method(
+    method: &str,
+    payload: &Value,
+    inner: &Arc<Mutex<FakeRexInner>>,
+    attached: &mut HashSet<String>,
+) -> DispatchOutcome {
+    match method {
+        "session.list" => {
+            let g = inner.lock().expect("lock");
+            let sessions: Vec<Value> = g
+                .sessions
+                .iter()
+                .map(|(id, label)| json!({ "session_id": id, "label": label }))
+                .collect();
+            DispatchOutcome::ok(json!({ "sessions": sessions }))
+        }
+        "session.list_blocks" => {
+            let sess = payload["session_id"].as_str().unwrap_or_default();
+            let g = inner.lock().expect("lock");
+            let blocks: Vec<Value> = g
+                .block_order
+                .iter()
+                .filter_map(|id| g.blocks.get(id))
+                .filter(|b| b.session_id == sess)
+                .map(|b| {
+                    json!({
+                        "block_id": b.block_id,
+                        "label": b.label,
+                        "creator_name": "com.superlogical.terminal",
+                        "flavor": "com.superlogical.terminal.shell",
+                        "placement": b.placement,
+                        "window_id": "window:1",
+                    })
+                })
+                .collect();
+            DispatchOutcome::ok(json!({ "blocks": blocks }))
+        }
+        "session.attach" => {
+            if let Some(sess) = payload["session_id"].as_str() {
+                attached.insert(sess.to_string());
+            }
+            DispatchOutcome::ok(json!({ "attached": true }))
+        }
+        "session.new_split" | "session.new_window" => handle_spawn_block(payload, inner),
+        "session.set_block_label" => {
+            let blk = payload["block_id"].as_str().unwrap_or_default();
+            let label = payload["label"].as_str().unwrap_or_default().to_string();
+            let mut g = inner.lock().expect("lock");
+            if let Some(b) = g.blocks.get_mut(blk) {
+                b.label = label;
+                DispatchOutcome::ok(json!({ "revision": 2 }))
+            } else {
+                DispatchOutcome::err("not_found", 404, format!("no block {blk}"))
+            }
+        }
+        "block.close" => {
+            let blk = payload["block_id"].as_str().unwrap_or_default().to_string();
+            let mut g = inner.lock().expect("lock");
+            if g.blocks.remove(&blk).is_some() {
+                g.block_order.retain(|id| id != &blk);
+                DispatchOutcome::ok(json!({ "block_id": blk, "revision": 3 }))
+            } else {
+                DispatchOutcome::err("not_found", 404, format!("no block {blk}"))
+            }
+        }
+        "block.method" => handle_block_method(payload, inner),
+        "block.event" => handle_block_event(payload, inner, attached),
+        other => DispatchOutcome::err("not_found", 404, format!("unknown method {other}")),
+    }
+}
+
+fn handle_spawn_block(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> DispatchOutcome {
+    let sess = payload["session_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let block_node = &payload["layout"]["block"];
+    let options = &block_node["options"];
+    assert!(
+        options.get("env").is_none(),
+        "Rex com.superlogical.terminal.shell options_schema forbids `env`"
+    );
+    let label = block_node["label"].as_str().unwrap_or("").to_string();
+    let cwd = options["cwd"].as_str().unwrap_or("/tmp").to_string();
+    let command: Vec<String> = options["command"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut g = inner.lock().expect("lock");
+    if !g.sessions.iter().any(|(id, _)| id == &sess) {
+        return DispatchOutcome::err("session_not_found", 404, format!("no session {sess}"));
+    }
+    g.next_block_seq += 1;
+    g.spawn_count += 1;
+    let block_id = format!("block:spawned-{}", g.next_block_seq);
+    g.block_order.push(block_id.clone());
+    g.blocks.insert(
+        block_id.clone(),
+        FakeBlock {
+            session_id: sess,
+            block_id: block_id.clone(),
+            label,
+            cwd,
+            command,
+            placement: "placed".into(),
+            osc_state: "idle".into(),
+            osc_kind: None,
+            auto_work_on_enter: true,
+            exited: false,
+            pastes: Vec::new(),
+            keys: Vec::new(),
+        },
+    );
+    DispatchOutcome::ok(json!({
+        "anchor_id": payload.get("anchor_id").cloned().unwrap_or(Value::Null),
+        "block_ids": [block_id],
+        "split_ids": ["split:1"],
+        "revision": 1,
+    }))
+}
+
+fn handle_block_method(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> DispatchOutcome {
+    let blk = payload["block_id"].as_str().unwrap_or_default();
+    let b_method = payload["method"].as_str().unwrap_or_default();
+    let g = inner.lock().expect("lock");
+    let Some(b) = g.blocks.get(blk) else {
+        return DispatchOutcome::err("not_found", 404, format!("no block {blk}"));
+    };
+    match b_method {
+        "process" => {
+            let last_exit = if b.exited {
+                json!({ "exit_code": 0 })
+            } else {
+                Value::Null
+            };
+            DispatchOutcome::ok(json!({
+                "last_exit": last_exit,
+                "foreground": {
+                    "pid": 1234,
+                    "user_id": 1000,
+                    "name": b.command.first().cloned().unwrap_or_else(|| "bash".into()),
+                    "cwd": b.cwd,
+                }
+            }))
+        }
+        "pwd" => DispatchOutcome::ok(json!({ "pwd": format!("file://localhost{}", b.cwd) })),
+        "program_status" => {
+            let mut rec = serde_json::Map::new();
+            rec.insert("state".into(), Value::String(b.osc_state.clone()));
+            rec.insert(
+                "updated_at".into(),
+                Value::String("2026-11-29T17:00:00Z".into()),
+            );
+            if let Some(kind) = &b.osc_kind {
+                rec.insert("kind".into(), Value::String(kind.clone()));
+            }
+            DispatchOutcome::ok(json!({ "records": [Value::Object(rec)] }))
+        }
+        other => DispatchOutcome::err("bad_request", 400, format!("unknown block method {other}")),
+    }
+}
+
+fn handle_block_event(
+    payload: &Value,
+    inner: &Arc<Mutex<FakeRexInner>>,
+    attached: &HashSet<String>,
+) -> DispatchOutcome {
+    let sess = payload["session_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let blk = payload["block_id"].as_str().unwrap_or_default().to_string();
+    let ev_type = payload["event"]["type"].as_str().unwrap_or_default();
+    let mut g = inner.lock().expect("lock");
+    let Some(b) = g.blocks.get_mut(&blk) else {
+        return DispatchOutcome::err("not_found", 404, format!("no block {blk}"));
+    };
+    let mut post_event = None;
+    match ev_type {
+        "paste" => {
+            let text = payload["event"]["payload"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            b.pastes.push(text);
+        }
+        "key" => {
+            let key = payload["event"]["payload"]["key"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            b.keys.push(key.clone());
+            if key == "enter" && b.auto_work_on_enter && attached.contains(&sess) {
+                b.osc_state = "working".into();
+                post_event = Some((sess, blk));
+            }
+        }
+        other => {
+            return DispatchOutcome::err("bad_request", 400, format!("unsupported event {other}"));
+        }
+    }
+    DispatchOutcome {
+        payload: Ok(json!({})),
+        post_event,
+    }
+}
+
+pub struct DaemonProcess {
+    pub child: Child,
+    pub socket_path: PathBuf,
+    pub db_path: PathBuf,
+    pub rex_socket_path: PathBuf,
+    pub receipt_path: PathBuf,
+}
+
+impl DaemonProcess {
+    pub fn spawn(
+        dir: &Path,
+        rex_socket: &Path,
+        tick_ms: u64,
+        observe_ms: u64,
+        fault_points: Option<&str>,
+        fault_socket: Option<&Path>,
+    ) -> Self {
+        let socket_path = dir.join("crest.sock");
+        let db_path = dir.join("crest.sqlite3");
+        let receipt_path = dir.join("last-response.ndjson");
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crestd"));
+        cmd.arg("--socket")
+            .arg(&socket_path)
+            .arg("--db")
+            .arg(&db_path)
+            .arg("--rex-socket")
+            .arg(rex_socket)
+            .arg("--tick-ms")
+            .arg(tick_ms.to_string())
+            .arg("--observe-ms")
+            .arg(observe_ms.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if let Some(points) = fault_points {
+            cmd.env("CREST_TEST_FAULT_POINTS", points);
+        }
+        if let Some(fsock) = fault_socket {
+            cmd.env("CREST_TEST_FAULT_SOCKET", fsock);
+        }
+
+        let child = cmd.spawn().expect("spawn crestd");
+        Self {
+            child,
+            socket_path,
+            db_path,
+            rex_socket_path: rex_socket.to_path_buf(),
+            receipt_path,
+        }
+    }
+
+    pub fn wait_socket_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if UnixStream::connect(&self.socket_path).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "crestd socket {} did not become connectable in time",
+            self.socket_path.display()
+        );
+    }
+}
+
+impl Drop for DaemonProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn run_crest(
+    daemon: &DaemonProcess,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> (bool, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crest"));
+    cmd.arg("--socket").arg(&daemon.socket_path);
+    cmd.env("CREST_RECEIPT_PATH", &daemon.receipt_path);
+    cmd.env_remove("REX_SESSION");
+    cmd.env_remove("REX_BLOCK");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.args(args);
+    let out = cmd.output().expect("run crest cli");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+pub fn accept_fault(listener: &UnixListener, expected_point: &str) -> UnixStream {
+    let (stream, _) = listener.accept().expect("accept fault rendezvous");
+    let mut line = String::new();
+    BufReader::new(stream.try_clone().expect("clone"))
+        .read_line(&mut line)
+        .expect("read fault point");
+    assert_eq!(line.trim(), expected_point);
+    stream
+}
+
+pub fn release_fault(mut stream: UnixStream) {
+    stream.write_all(&[1]).expect("release fault point");
+    stream.flush().expect("flush fault release");
+}
