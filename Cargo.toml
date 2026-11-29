@@ -9,6 +9,7 @@ include = [
     "src/**/*",
     "migrations/*.sql",
     "skills/crest/SKILL.md",
+    "skills/crest/references/*.md",
     "hooks/*",
     "Cargo.toml",
     "Cargo.lock",

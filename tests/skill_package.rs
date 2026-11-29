@@ -1,13 +1,12 @@
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 #[test]
 fn skill_flag_matches_canonical_skill_markdown_byte_for_byte() {
-    let on_disk = fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/skills/crest/SKILL.md"
-    ))
-    .expect("read SKILL.md");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let skill_dir = manifest_dir.join("skills/crest");
+    let on_disk = fs::read_to_string(skill_dir.join("SKILL.md")).expect("read SKILL.md");
     let output = Command::new(env!("CARGO_BIN_EXE_crest"))
         .arg("--skill")
         .output()
@@ -15,6 +14,16 @@ fn skill_flag_matches_canonical_skill_markdown_byte_for_byte() {
     assert!(output.status.success());
     let printed = String::from_utf8(output.stdout).expect("utf8");
     assert_eq!(printed, on_disk);
+
+    for rel in ["references/lifecycle.md", "references/messaging.md"] {
+        assert!(on_disk.contains(rel), "SKILL.md should link to `{rel}`");
+        let ref_contents =
+            fs::read_to_string(skill_dir.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        assert!(
+            !ref_contents.trim().is_empty(),
+            "reference `{rel}` must not be empty"
+        );
+    }
 
     for cmd in [
         "crest adopt",
