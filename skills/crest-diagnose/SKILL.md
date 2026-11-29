@@ -1,0 +1,98 @@
+---
+name: crest-diagnose
+description: "Read Crest's durable SQLite record and live Rex state to settle what happened to a launch, message, delivery, obligation, or operator notice with exact millisecond timestamps. Use when an agent claims it missed a prompt, a delivery returned accepted or stalled or unknown without arriving, an obligation remains open, or a notice needs explaining."
+---
+
+# Diagnosing crest from SQLite and Rex
+
+Crest persists durable intent before every external Rex RPC and records the resulting outcome. Almost every question of the form "did X reach Y, and when" has an exact answer in SQLite.
+
+Open the live database read-only (`sqlite3 -readonly <db>`) and never write to it behind `crestd`. Find `<db>` from the running unit rather than guessing:
+
+```sh
+systemctl --user cat crestd.service
+```
+
+## Schema facts
+
+All timestamps in `migrations/001_initial.sql` are Unix epoch **milliseconds**. Render locally with `datetime(<col>/1000, 'unixepoch', 'localtime')`.
+
+- `agents`: `id`, `public_name`, `home_cwd`, `parent_agent_id`, `created_at_ms`.
+- `incarnations`: `id`, `agent_id`, `rex_session_id`, `rex_block_id`, `backend_kind`, `native_session_id`, `state` (`starting`, `ready`, `ended`, `failed`, `unknown`), `start_operation_id`, `started_at_ms`, `ended_at_ms`.
+- `operations`: `id`, `kind` (`start`, `adopt`, `retire`), `agent_id`, `incarnation_id`, `idempotency_key`, `outcome` (`declared`, `submitted`, `accepted`, `rejected`, `failed`, `unknown`), `detail_json`, `response_json`, `created_at_ms`, `updated_at_ms`.
+- `messages`: `id`, `kind` (`tell`, `ask`, `progress_reply`, `final_reply`, `reminder`, `system_cancellation`), `sender_agent_id`, `recipient_agent_id`, `reply_to_message_id`, `body`, `envelope_text`, `idempotency_key`, `created_at_ms`.
+- `obligations`: `id`, `ask_message_id`, `waiting_agent_id`, `owing_agent_id`, `state` (`open`, `in_progress`, `resolved`, `cancelled`, `orphaned`), `resolving_message_id`, `cancelled_by_agent_id`, `cancellation_reason`, `remind_interval_ms`, `next_reminder_at_ms`, `reminders_disabled`, `created_at_ms`, `last_activity_at_ms`.
+- `deliveries`: `id`, `message_id`, `target_agent_id`, `target_incarnation_id`, `outcome` (`queued`, `submitted`, `accepted`, `failed`, `unknown`), `submission_evidence` (`unchecked`, `observed`, `stalled`, `unobserved`), `hold_reason`, `error_message`, `created_at_ms`, `updated_at_ms`.
+- `operator_notices`: `id`, `kind`, `agent_id`, `incarnation_id`, `message_id`, `delivery_id`, `operation_id`, `summary`, `created_at_ms`.
+
+## Queries that settle most reports
+
+Inspect deliveries, correlated messages, and obligations in chronological order:
+
+```sql
+SELECT d.id AS del_id, d.message_id, m.kind, a_rec.public_name AS recipient,
+       d.target_incarnation_id AS inc_id, d.outcome, d.submission_evidence,
+       d.hold_reason, d.created_at_ms, d.updated_at_ms,
+       d.updated_at_ms - d.created_at_ms AS elapsed_ms
+FROM deliveries d
+JOIN messages m ON m.id = d.message_id
+JOIN agents a_rec ON a_rec.id = d.target_agent_id
+ORDER BY d.id DESC LIMIT 20;
+```
+
+Check operation history for one agent or incarnation:
+
+```sql
+SELECT o.id, o.kind, o.incarnation_id, o.outcome, o.created_at_ms, o.updated_at_ms
+FROM operations o
+JOIN agents a ON a.id = o.agent_id
+WHERE a.public_name = '<alias>'
+ORDER BY o.created_at_ms;
+```
+
+Inspect active obligations and reminders:
+
+```sql
+SELECT o.ask_message_id, w.public_name AS waiting, ow.public_name AS owing,
+       o.state, o.reminders_disabled, o.created_at_ms, o.last_activity_at_ms,
+       o.next_reminder_at_ms
+FROM obligations o
+JOIN agents w ON w.id = o.waiting_agent_id
+JOIN agents ow ON ow.id = o.owing_agent_id
+WHERE o.state IN ('open', 'in_progress')
+ORDER BY o.created_at_ms;
+```
+
+Inspect recent operator notices:
+
+```sql
+SELECT id, kind, agent_id, message_id, delivery_id, operation_id, summary, created_at_ms
+FROM operator_notices
+ORDER BY id DESC LIMIT 15;
+```
+
+## Three-way cross-check
+
+Compare Crest SQLite, live Rex block state, and client receipt output before concluding what happened:
+
+```sh
+# 1. Crest durable record
+crest who --all
+crest ask-info <ask-id>
+
+# 2. Live Rex state and screen buffer
+rex ls
+rex block ls -s <session>
+rex capture -s <session> -b <block-id>
+rex api call block.method '{"session_id":"<sid>","block_id":"<bid>","method":"program_status","args":{}}'
+
+# 3. Last client RPC receipt
+cat "${CREST_RECEIPT_PATH:-${XDG_RUNTIME_DIR}/crest/last-response.ndjson}"
+```
+
+## Interpreting outcomes accurately
+
+- `outcome = 'accepted'` with `submission_evidence = 'observed'` proves Rex accepted the `paste` + `Enter` event and OSC 7501 transitioned to `working` or `blocked`; it does not prove the harness model obeyed the prompt. Check `rex capture` to confirm whether text remained on the input line.
+- `outcome = 'accepted'` with `submission_evidence = 'stalled'` means Rex accepted the write, no OSC 7501 transition occurred within the observe window, and `crestd` logged a `submission_stalled` notice. Never resend blindly.
+- `outcome = 'queued'` with `hold_reason = 'interactive_blocked'` means pre-flight OSC 7501 saw `state = 'blocked'` (such as a permission or trust dialog) and withheld terminal input intentionally.
+- `outcome = 'unknown'` means crash recovery or a dropped Rex transport occurred after `submitted`; quote the exact `created_at_ms` and `updated_at_ms` deltas and inspect Rex capture before deciding the next step.

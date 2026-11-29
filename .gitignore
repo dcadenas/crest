@@ -2,3 +2,8 @@
 **/*.rs.bk
 .DS_Store
 *.sqlite3*
+
+# Per-agent maintainer skill trees pointing back to skills/<name>/
+/.agents/
+/.claude/skills/
+/skills-lock.json

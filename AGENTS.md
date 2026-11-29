@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Short navigation map for agents working in `/home/daniel/code/crest`.
+Guidance for coding agents and contributors working in `/home/daniel/code/crest`. [CLAUDE.md](CLAUDE.md) imports this file.
 
 ## Commands
 
@@ -13,30 +13,60 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets
 ```
 
-Lints are strict workspace-wide: `clippy::pedantic`, `missing_debug_implementations`, and `unsafe_op_in_unsafe_fn`. Subprocess integration tests invoke real `crest` and `crestd` binaries via `env!("CARGO_BIN_EXE_...")`.
+Lints are strict workspace-wide: `clippy::pedantic`, `missing_debug_implementations`, and `unsafe_op_in_unsafe_fn`. Subprocess integration tests spawn real `crest` and `crestd` binaries via `env!("CARGO_BIN_EXE_...")`, so use `--all-targets`.
+
+Targeted test runs:
+
+```sh
+cargo test --test lifecycle_and_messaging
+cargo test --test process_kill_faults
+cargo test --test real_rex
+cargo test --test skill_package
+cargo test --lib store::tests::
+```
+
+`tests/real_rex.rs` runs automatically against a local `rex` binary when available on `PATH` and isolates its own temporary Rex server and sockets (skipping only if `rex` is not installed).
 
 ## Architecture & Module Map
 
-Crest enforces a strict authority split between **Rex** (live runtime) and **Crest** (durable coordination):
+Crest enforces a strict **authority split**: **Rex** is the sole authority for live runtime facts (sessions, blocks, processes, `pwd`, block labels, OSC 7501 status); **Crest** is the sole authority for logical identities, `<crest …>` message envelopes, obligations, reminders, and crash recovery. Never cache live block liveness in Crest as ground truth; re-snapshot Rex.
 
 - `src/domain.rs` — Positive `i64` newtype IDs (`AgentId`, `IncarnationId`, `OperationId`, `MessageId`, `DeliveryId`, `NoticeId`) and state enums.
-- `src/name.rs` — Crest public alias grammar (`^[a-z][a-z0-9_-]{0,31}$`) and working-directory alias derivation.
+- `src/name.rs` — Crest public alias grammar (`^[a-z][a-z0-9_-]{0,31}$`), working-directory alias derivation, and default Rex block label detection (`""`, `"terminal"`, `"shell"`, `"untitled"`, etc.).
 - `src/paths.rs` — XDG/platform paths (`crest.sock`, `crest.sqlite3`, `last-response.ndjson`, Rex `server.sock`) and ambient `$REX_SESSION` / `$REX_BLOCK`.
-- `src/envelope.rs` — Escaped `<crest …>`, `<crest-reminder …>`, and `<crest-system …>` terminal envelopes.
-- `src/rex.rs` — Typed synchronous WebSocket-over-Unix-socket client for `rex.control.v1` (API revision 18).
+- `src/envelope.rs` — Escaped `<crest …>`, `<crest-reminder …>`, and `<crest-system …>` terminal envelopes (`<`, `>`, `&` XML-escaped).
+- `src/rex.rs` — Typed synchronous WebSocket-over-Unix-socket client for `rex.control.v1` (API revisions `18..=24`). Calls `session.attach` per connection before session-scoped RPCs (`ensure_attached`), omits `"env"` from `com.superlogical.terminal.shell` launch options (`additionalProperties: false`), and polls OSC 7501 `program_status`.
 - `src/store.rs` & `migrations/001_initial.sql` — SQLite WAL durable state, idempotency, obligations, recovery, and operator notices.
 - `src/service.rs` — `CrestService` coordinating intent-before-effect ordering across `Store` and `RexClient`.
-- `src/daemon.rs` & `src/bin/crestd.rs` — Foreground NDJSON daemon with non-blocking accept loop, tick delivery draining, and reminder sweeps.
+- `src/daemon.rs` & `src/bin/crestd.rs` — Foreground NDJSON daemon: opens and recovers the store *before* binding the Unix socket, then serves a non-blocking accept loop with `tick()` delivery draining and reminder sweeps.
 - `src/cli.rs` & `src/bin/crest.rs` — CLI client, atomic receipt persistence (`last-response.ndjson`), and `crest --skill`.
-- `src/test_fault.rs` — Allowlisted deterministic rendezvous points (`CREST_TEST_FAULT_POINTS` / `CREST_TEST_FAULT_SOCKET`) for `SIGKILL` tests.
+- `src/test_fault.rs` — Allowlisted deterministic fault-injection rendezvous points (`CREST_TEST_FAULT_POINTS` / `CREST_TEST_FAULT_SOCKET`) for `SIGKILL` tests.
 
 ## Non-Negotiable Invariants
 
-1. **Normative contract:** [SPEC.md](SPEC.md) outranks convenience. Update it when changing contract behavior.
-2. **Intent before effect:** Persist `submitted` in SQLite *before* writing Rex WebSocket frames.
-3. **Never coerce `unknown`:** Crash recovery turns stranded `submitted` attempts into `unknown` + an operator notice and never blindly resends or re-spawns.
-4. **Interactive modal safety:** Never inject into a Rex block whose OSC 7501 root status is `blocked`; keep the delivery `queued` (`hold_reason = "interactive_blocked"`).
-5. **Exact seat & incarnation binding:** `(rex_session_id, rex_block_id)` anchors a seat; missing/default labels are repaired, while conflicting labels fail closed.
+1. **Normative contract:** [SPEC.md](SPEC.md) outranks convenience. Update [SPEC.md](SPEC.md) when changing contract behavior.
+2. **Intent before effect:** Persist `submitted` in SQLite *before* writing Rex WebSocket frames (`deliver_before_write`, `start_before_write`, `retire_before_write`).
+3. **Never coerce `unknown`:** Crash recovery moves stranded `submitted` attempts/deliveries to `unknown`, emits an operator notice, and never blindly resends prompts or re-spawns blocks.
+4. **Interactive modal safety:** Never inject into a Rex block whose OSC 7501 root status is `blocked`; keep the delivery `queued` (`hold_reason = "interactive_blocked"`) until `crestd` tick sees it leave `blocked`.
+5. **Exact seat & incarnation binding:** `(rex_session_id, rex_block_id)` anchors a live seat; default/empty Rex labels are repaired to `public_name`, while conflicting non-default labels fail closed.
+
+## Migrations
+
+`migrations/NNN_*.sql` files are embedded via `include_str!` and applied in version order inside `src/store.rs`, recorded in `schema_migrations`, and listed in `Cargo.toml`'s `include`. When adding a migration:
+
+- Add the numbered SQL file under `migrations/`.
+- Apply it at the next schema step in `src/store.rs`.
+- Never rewrite prior external operation/delivery outcomes in SQLite; record superseding evidence instead.
+- Check `skills/crest-diagnose/SKILL.md` for any schema facts affected.
+
+## Fault-Injection & Live Tests
+
+`tests/process_kill_faults.rs` spawns real `crestd` subprocesses, pauses deterministically over `CREST_TEST_FAULT_SOCKET` against a `FakeRexServer`, and sends `SIGKILL`. Registered fault points live in `src/daemon.rs` (`daemon_bound`), `src/service.rs` (`start_after_response_before_commit`, `deliver_before_write`), and `src/rex.rs` (`start_before_write`, `start_after_write_before_response`, `retire_before_write`, `retire_after_write_before_response`, `deliver_after_paste_before_enter`, `deliver_after_write_before_commit`). When adding a mutating Rex RPC, add matching fault points and kill tests. See [docs/testing.md](docs/testing.md).
+
+## Skills
+
+- **`skills/crest/`** — Agent-facing coordination skill (`SKILL.md` + `references/lifecycle.md` + `references/messaging.md`). `SKILL.md` is embedded in `crest` via `include_str!` and checked byte-for-byte against `crest --skill` (along with valid relative reference links and documented commands) by `tests/skill_package.rs`. `Cargo.toml` packages both `SKILL.md` and `skills/crest/references/*.md`.
+- **`skills/crest-deploy/` & `skills/crest-diagnose/`** — Maintainer skills for working *on* Crest itself (kept outside the crate `include` list). Symlinked locally under git-ignored `.agents/skills/` and `.claude/skills/`.
 
 ## Further Reading
 
