@@ -1,14 +1,15 @@
 //! `crestd` — foreground durable coordination daemon for Rex.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crest::daemon::{self, DaemonConfig};
 use crest::paths::CrestPaths;
+use crest::store::Store;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -30,8 +31,21 @@ fn install_signal_handlers() {
     }
 }
 
-fn main() -> ExitCode {
-    let paths = CrestPaths::from_env();
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedAction {
+    Help,
+    Version,
+    Run {
+        config: DaemonConfig,
+        migrate_only: bool,
+        rex_wait_ms: u64,
+    },
+}
+
+fn parse_cli(
+    args: impl IntoIterator<Item = String>,
+    paths: CrestPaths,
+) -> Result<ParsedAction, String> {
     let mut config = DaemonConfig {
         socket_path: paths.socket_path,
         db_path: paths.db_path,
@@ -39,64 +53,136 @@ fn main() -> ExitCode {
         tick_interval: Duration::from_millis(100),
         observe_timeout: Duration::from_millis(500),
     };
+    let mut migrate_only = false;
+    let mut rex_wait_ms: u64 = 0;
 
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--socket" => {
-                if let Some(v) = args.next() {
-                    config.socket_path = PathBuf::from(v);
-                } else {
-                    eprintln!("--socket requires a path");
-                    return ExitCode::from(2);
-                }
+                config.socket_path = PathBuf::from(
+                    iter.next()
+                        .ok_or_else(|| "--socket requires a path".to_string())?,
+                );
             }
             "--db" => {
-                if let Some(v) = args.next() {
-                    config.db_path = PathBuf::from(v);
-                } else {
-                    eprintln!("--db requires a path");
-                    return ExitCode::from(2);
-                }
+                config.db_path = PathBuf::from(
+                    iter.next()
+                        .ok_or_else(|| "--db requires a path".to_string())?,
+                );
             }
             "--rex-socket" => {
-                if let Some(v) = args.next() {
-                    config.rex_socket_path = PathBuf::from(v);
-                } else {
-                    eprintln!("--rex-socket requires a path");
-                    return ExitCode::from(2);
-                }
-            }
-            "--tick-ms" => match args.next().and_then(|v| v.parse::<u64>().ok()) {
-                Some(ms) if ms > 0 => config.tick_interval = Duration::from_millis(ms),
-                _ => {
-                    eprintln!("--tick-ms requires a positive integer");
-                    return ExitCode::from(2);
-                }
-            },
-            "--observe-ms" => {
-                if let Some(ms) = args.next().and_then(|v| v.parse::<u64>().ok()) {
-                    config.observe_timeout = Duration::from_millis(ms);
-                } else {
-                    eprintln!("--observe-ms requires an integer >= 0");
-                    return ExitCode::from(2);
-                }
-            }
-            "--version" | "-V" => {
-                println!("crestd {}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
-            }
-            "--help" | "-h" => {
-                println!(
-                    "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--tick-ms MS] [--observe-ms MS]"
+                config.rex_socket_path = PathBuf::from(
+                    iter.next()
+                        .ok_or_else(|| "--rex-socket requires a path".to_string())?,
                 );
-                return ExitCode::SUCCESS;
             }
-            other => {
-                eprintln!("unknown flag `{other}`");
-                return ExitCode::from(2);
+            "--tick-ms" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--tick-ms requires a positive integer".to_string())?;
+                let ms = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .ok_or_else(|| "--tick-ms requires a positive integer".to_string())?;
+                config.tick_interval = Duration::from_millis(ms);
             }
+            "--observe-ms" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--observe-ms requires an integer >= 0".to_string())?;
+                let ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| "--observe-ms requires an integer >= 0".to_string())?;
+                config.observe_timeout = Duration::from_millis(ms);
+            }
+            "--rex-wait-ms" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--rex-wait-ms requires an integer >= 0".to_string())?;
+                rex_wait_ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| "--rex-wait-ms requires an integer >= 0".to_string())?;
+            }
+            "--migrate-only" => migrate_only = true,
+            "--version" | "-V" => return Ok(ParsedAction::Version),
+            "--help" | "-h" => return Ok(ParsedAction::Help),
+            other => return Err(format!("unknown flag `{other}`")),
         }
+    }
+
+    Ok(ParsedAction::Run {
+        config,
+        migrate_only,
+        rex_wait_ms,
+    })
+}
+
+fn wait_for_rex_socket(
+    rex_socket: &Path,
+    wait_ms: u64,
+    shutdown: &AtomicBool,
+) -> Result<(), String> {
+    if wait_ms == 0 || rex_socket.exists() {
+        return Ok(());
+    }
+    eprintln!(
+        "crestd: waiting up to {wait_ms}ms for Rex socket at {}",
+        rex_socket.display()
+    );
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    while !rex_socket.exists() {
+        if shutdown.load(Ordering::Relaxed) {
+            return Err("interrupted while waiting for Rex socket".into());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {wait_ms}ms waiting for Rex socket at {}",
+                rex_socket.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let paths = CrestPaths::from_env();
+    let parsed = match parse_cli(env::args().skip(1), paths) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let (config, migrate_only, rex_wait_ms) = match parsed {
+        ParsedAction::Version => {
+            println!("crestd {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        ParsedAction::Help => {
+            println!(
+                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--migrate-only]"
+            );
+            return ExitCode::SUCCESS;
+        }
+        ParsedAction::Run {
+            config,
+            migrate_only,
+            rex_wait_ms,
+        } => (config, migrate_only, rex_wait_ms),
+    };
+
+    if migrate_only {
+        return match Store::open(&config.db_path) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("crestd migration error: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     install_signal_handlers();
@@ -109,11 +195,60 @@ fn main() -> ExitCode {
         shutdown_clone.store(true, Ordering::Relaxed);
     });
 
+    if let Err(err) = wait_for_rex_socket(&config.rex_socket_path, rex_wait_ms, &shutdown) {
+        eprintln!("crestd error: {err}");
+        return ExitCode::FAILURE;
+    }
+
     match daemon::run(&config, &shutdown) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("crestd error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_paths() -> CrestPaths {
+        CrestPaths {
+            socket_path: PathBuf::from("/tmp/crest.sock"),
+            db_path: PathBuf::from("/tmp/crest.sqlite3"),
+            receipt_path: PathBuf::from("/tmp/last-response.ndjson"),
+            rex_socket_path: PathBuf::from("/tmp/rex.sock"),
+        }
+    }
+
+    #[test]
+    fn parses_migrate_only_and_rex_wait_ms() {
+        let parsed = parse_cli(
+            [
+                "--db".into(),
+                "/tmp/a.db".into(),
+                "--rex-wait-ms".into(),
+                "1500".into(),
+                "--migrate-only".into(),
+            ],
+            test_paths(),
+        )
+        .expect("parse");
+
+        match parsed {
+            ParsedAction::Run {
+                config,
+                migrate_only,
+                rex_wait_ms,
+            } => {
+                assert_eq!(config.db_path, PathBuf::from("/tmp/a.db"));
+                assert!(migrate_only);
+                assert_eq!(rex_wait_ms, 1500);
+            }
+            other => panic!("unexpected parsed action: {other:?}"),
+        }
+
+        assert!(parse_cli(["--rex-wait-ms".into(), "-1".into()], test_paths()).is_err());
     }
 }

@@ -7,6 +7,7 @@ pub mod envelope;
 pub mod name;
 pub mod paths;
 pub mod rex;
+pub mod rex_exec;
 pub mod service;
 pub mod store;
 pub mod test_fault;

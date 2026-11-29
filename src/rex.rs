@@ -123,7 +123,7 @@ pub enum PromptInjectionResult {
 }
 
 /// Classified errors talking to the Rex control socket.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum RexError {
     /// Could not open or write/read the Unix stream or WebSocket transport.
     #[error("rex transport unavailable: {0}")]

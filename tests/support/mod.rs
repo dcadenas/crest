@@ -28,6 +28,7 @@ pub struct FakeBlock {
     pub exited: bool,
     pub pastes: Vec<String>,
     pub keys: Vec<String>,
+    pub delay_ms: u64,
 }
 
 #[derive(Debug, Default)]
@@ -112,8 +113,16 @@ impl FakeRexServer {
                 exited: false,
                 pastes: Vec::new(),
                 keys: Vec::new(),
+                delay_ms: 0,
             },
         );
+    }
+
+    pub fn set_block_delay(&self, block_id: &str, delay_ms: u64) {
+        let mut g = self.inner.lock().expect("lock");
+        if let Some(blk) = g.blocks.get_mut(block_id) {
+            blk.delay_ms = delay_ms;
+        }
     }
 
     pub fn set_osc_status(
@@ -442,6 +451,7 @@ fn handle_spawn_block(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> Disp
             exited: false,
             pastes: Vec::new(),
             keys: Vec::new(),
+            delay_ms: 0,
         },
     );
     DispatchOutcome::ok(json!({
@@ -504,6 +514,13 @@ fn handle_block_event(
         .to_string();
     let blk = payload["block_id"].as_str().unwrap_or_default().to_string();
     let ev_type = payload["event"]["type"].as_str().unwrap_or_default();
+    let delay_ms = {
+        let g = inner.lock().expect("lock");
+        g.blocks.get(&blk).map_or(0, |b| b.delay_ms)
+    };
+    if delay_ms > 0 && ev_type == "key" {
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
     let mut g = inner.lock().expect("lock");
     let Some(b) = g.blocks.get_mut(&blk) else {
         return DispatchOutcome::err("not_found", 404, format!("no block {blk}"));

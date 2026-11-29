@@ -357,3 +357,103 @@ fn stalled_submission_reminders_snooze_and_cancel() {
     assert!(ok, "retire failed: {err}");
     assert!(!rex.block_exists("block:worker"));
 }
+
+#[test]
+fn slow_block_delivery_does_not_block_unrelated_requests() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:slow", "", "/tmp/repo");
+    rex.add_block("session:main", "block:fast", "", "/tmp/repo");
+    rex.set_block_delay("block:slow", 450);
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 100, None, None);
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coord"]);
+    let _ = run_json(
+        &daemon,
+        &[("REX_SESSION", "session:main"), ("REX_BLOCK", "block:slow")],
+        &["adopt", "--name", "slow"],
+    );
+    let _ = run_json(
+        &daemon,
+        &[("REX_SESSION", "session:main"), ("REX_BLOCK", "block:fast")],
+        &["adopt", "--name", "fast"],
+    );
+
+    let sock_copy = daemon.socket_path.clone();
+    let receipt_copy = daemon.receipt_path.clone();
+    let slow_handle = thread::spawn(move || {
+        Command::new(env!("CARGO_BIN_EXE_crest"))
+            .arg("--socket")
+            .arg(&sock_copy)
+            .env("CREST_RECEIPT_PATH", &receipt_copy)
+            .env("REX_SESSION", "session:main")
+            .env("REX_BLOCK", "block:coord")
+            .args(["tell", "slow", "--body", "slow msg"])
+            .output()
+            .expect("slow tell")
+    });
+
+    // Give slow tell a moment to enter FakeRexServer delay on block:slow.
+    thread::sleep(Duration::from_millis(60));
+
+    let started = std::time::Instant::now();
+    let fast_tell = run_json(&daemon, &coord_env, &["tell", "fast", "--body", "fast msg"]);
+    let notices = run_json(&daemon, &[], &["notices"]);
+    let elapsed = started.elapsed();
+
+    assert_eq!(fast_tell["outcome"], "accepted");
+    assert!(notices["notices"].is_array());
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "fast tell + notices took {elapsed:?}, blocked behind slow block"
+    );
+
+    let slow_out = slow_handle.join().expect("join slow");
+    assert!(slow_out.status.success());
+}
+
+#[test]
+fn crestd_migrate_only_and_rex_wait_ms() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("migrated.sqlite3");
+    let migrate_out = Command::new(env!("CARGO_BIN_EXE_crestd"))
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--migrate-only")
+        .output()
+        .expect("run crestd --migrate-only");
+    assert!(
+        migrate_out.status.success(),
+        "migrate-only failed: {}",
+        String::from_utf8_lossy(&migrate_out.stderr)
+    );
+    assert!(db_path.exists());
+
+    let missing_rex = dir.path().join("missing-rex.sock");
+    let wait_out = Command::new(env!("CARGO_BIN_EXE_crestd"))
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--socket")
+        .arg(dir.path().join("crest.sock"))
+        .arg("--rex-socket")
+        .arg(&missing_rex)
+        .arg("--rex-wait-ms")
+        .arg("120")
+        .output()
+        .expect("run crestd --rex-wait-ms");
+    assert!(!wait_out.status.success());
+    let stderr = String::from_utf8_lossy(&wait_out.stderr);
+    assert!(
+        stderr.contains("timed out"),
+        "expected timeout msg: {stderr}"
+    );
+}
