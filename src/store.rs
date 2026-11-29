@@ -11,10 +11,10 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::domain::{
-    AgentId, ClearId, DeliveryId, DeliveryOutcome, DeliveryTransport, IncarnationId,
-    IncarnationState, MessageId, MessageKind, NoticeId, ObligationState, OperationId,
-    OperationOutcome, RenewId, ReplyDelivery, ScheduleClock, ScheduleFiringOutcome, ScheduleId,
-    ScheduleKind, ScheduleState, SubmissionEvidence,
+    AgentId, ClearId, DeliveryId, DeliveryOutcome, DeliveryRowTransport, DeliveryTransport,
+    IncarnationId, IncarnationState, MessageId, MessageKind, NoticeId, ObligationState,
+    OperationId, OperationOutcome, RenewId, ReplyDelivery, ScheduleClock, ScheduleFiringOutcome,
+    ScheduleId, ScheduleKind, ScheduleState, SubmissionEvidence,
 };
 use crate::envelope;
 use crate::rex::RexSnapshot;
@@ -22,11 +22,13 @@ use crate::store_renew::{
     active_renew_summary_for_incarnation, on_native_session_updated_tx, recover_clear_and_renew_tx,
     terminate_renews_for_incarnation_tx,
 };
+use crate::store_waiter::insert_ask_pull_cancellation_tx;
 
 const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_lifecycle_and_inspection.sql");
 const MIGRATION_003: &str = include_str!("../migrations/003_schedules.sql");
 const MIGRATION_004: &str = include_str!("../migrations/004_clear_and_renew.sql");
+const MIGRATION_005: &str = include_str!("../migrations/005_waiters_and_pull.sql");
 
 /// Default ask reminder cadence (45 minutes).
 pub const DEFAULT_REMIND_INTERVAL_MS: i64 = 45 * 60 * 1000;
@@ -365,7 +367,8 @@ pub struct DeclaredLaunch {
 pub struct QueuedMessage {
     pub message_id: MessageId,
     pub delivery_id: DeliveryId,
-    pub target_incarnation_id: IncarnationId,
+    pub target_incarnation_id: Option<IncarnationId>,
+    pub delivery_transport: DeliveryRowTransport,
 }
 
 /// Parameters for creating a repeating `tell` schedule in SQLite.
@@ -1241,22 +1244,22 @@ impl Store {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Resolve a live `Ready` agent by exact public alias.
+    /// Resolve an addressable live agent (`Ready` Rex incarnation or active `socket_inbox` waiter) by exact alias.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotFound`] if no `Ready` agent holds `name`.
+    /// Returns [`StoreError::NotFound`] if no addressable agent holds `name`.
     pub fn resolve_ready_by_name(&self, name: &str) -> Result<AgentRecord, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
-                    a.delivery_transport, a.archived_at_ms,
-                    i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
-                    i.native_session_id, i.pending_rename_name, i.backend_args_json,
-                    i.requested_model, i.requested_provider, i.requested_effort
-             FROM agents a
-             JOIN incarnations i ON i.agent_id = a.id
-             WHERE a.public_name = ?1 AND i.state = 'ready'",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "{AGENT_SELECT_LATEST}
+             WHERE a.public_name = ?1
+               AND (
+                   i.state = 'ready'
+                   OR (a.delivery_transport = 'socket_inbox'
+                       AND a.archived_at_ms IS NULL
+                       AND a.waiter_retired_at_ms IS NULL)
+               )"
+        ))?;
         let matches: Vec<AgentRecord> = stmt
             .query_map(params![name], map_agent_record)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1267,23 +1270,23 @@ impl Store {
             [one] => Ok(one.clone()),
             _ => Err(StoreError::Conflict {
                 code: "ambiguous_alias",
-                message: format!("multiple ready incarnations claim `{name}`"),
+                message: format!("multiple addressable agents claim `{name}`"),
             }),
         }
     }
 
-    /// Resolve an agent by exact `AgentId` (requiring a `Ready` incarnation when `require_ready`).
+    /// Resolve an agent by exact `AgentId` (requiring an addressable target when `require_ready`).
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotFound`] if absent or not `Ready`.
+    /// Returns [`StoreError::NotFound`] if absent or not addressable.
     pub fn resolve_by_id(
         &self,
         agent_id: AgentId,
         require_ready: bool,
     ) -> Result<AgentRecord, StoreError> {
         let rec = load_agent_by_id(&self.conn, agent_id)?;
-        if require_ready && rec.incarnation_state != Some(IncarnationState::Ready) {
+        if require_ready && !rec.addressable {
             return Err(StoreError::NotFound(format!(
                 "agent `{}` (id={agent_id}) is not ready",
                 rec.public_name
@@ -1477,7 +1480,9 @@ impl Store {
             .query_map(params![public_name, include_archived], |row| {
                 let has_ready: i64 = row.get(3)?;
                 let transport: DeliveryTransport = row.get(2)?;
-                let addressable = has_ready != 0;
+                let archived = row.get::<_, i64>(5)? != 0;
+                let addressable =
+                    has_ready != 0 || (transport == DeliveryTransport::SocketInbox && !archived);
                 Ok(NameClaimant {
                     agent_id: row.get(0)?,
                     created_at_ms: row.get(1)?,
@@ -1485,7 +1490,7 @@ impl Store {
                     has_ready_incarnation: has_ready != 0,
                     addressable,
                     unresolved_count: row.get(4)?,
-                    archived: row.get::<_, i64>(5)? != 0,
+                    archived,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1600,6 +1605,10 @@ impl Store {
             "WHERE EXISTS (
                  SELECT 1 FROM incarnations i
                  WHERE i.agent_id = a.id AND i.state IN ('starting', 'ready', 'retiring')
+             ) OR (
+                 a.delivery_transport = 'socket_inbox'
+                 AND a.archived_at_ms IS NULL
+                 AND a.waiter_retired_at_ms IS NULL
              )"
         } else {
             ""
@@ -2072,6 +2081,7 @@ impl Store {
              JOIN messages m ON m.id = d.message_id
              JOIN incarnations i ON i.id = d.target_incarnation_id
              WHERE d.outcome = 'queued'
+               AND d.delivery_transport = 'rex_prompt'
                AND d.scheduled_at_ms <= ?1
                AND i.state = 'ready'
                AND NOT EXISTS (
@@ -2497,10 +2507,14 @@ impl Store {
         }
         let waiting_ready = self.resolve_by_id(current.waiting_agent_id, true).is_ok();
         let owing_ready = self.resolve_by_id(current.owing_agent_id, true).is_ok();
-        let waiting_surfaced = i64::from(caller_id == current.waiting_agent_id || waiting_ready);
+        let pull_notify_waiter =
+            current.reply_delivery == ReplyDelivery::Pull && caller_id == current.owing_agent_id;
+        let waiting_surfaced =
+            i64::from(caller_id == current.waiting_agent_id || waiting_ready || pull_notify_waiter);
         let owing_surfaced = i64::from(caller_id == current.owing_agent_id || owing_ready);
 
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "UPDATE obligations
              SET state = 'cancelled',
                  cancelled_by_agent_id = ?1,
@@ -2520,6 +2534,26 @@ impl Store {
                 ask_message_id
             ],
         )?;
+        if pull_notify_waiter {
+            let ask_str = ask_message_id.to_string();
+            let waiting_rec = load_agent_by_id_tx(&tx, current.waiting_agent_id)?;
+            let env_text =
+                envelope::render_waiting_cancellation(&waiting_rec.public_name, &ask_str, reason)
+                    .map_err(|e| StoreError::Conflict {
+                    code: "envelope_error",
+                    message: e.to_string(),
+                })?;
+            insert_ask_pull_cancellation_tx(
+                &tx,
+                ask_message_id,
+                current.waiting_agent_id,
+                None,
+                reason,
+                &env_text,
+                now_ms,
+            )?;
+        }
+        tx.commit()?;
         let counterparty = if caller_id == current.waiting_agent_id {
             current.owing_agent_id
         } else {
@@ -2647,10 +2681,10 @@ impl Store {
             };
             let wait_rec = load_agent_by_id_tx(&tx, waiting_id)
                 .ok()
-                .filter(|r| r.incarnation_state == Some(IncarnationState::Ready));
+                .filter(|r| r.addressable);
             let owe_rec = load_agent_by_id_tx(&tx, owing_id)
                 .ok()
-                .filter(|r| r.incarnation_state == Some(IncarnationState::Ready));
+                .filter(|r| r.addressable);
             tx.execute(
                 "UPDATE obligations
                  SET state = 'orphaned',
@@ -2903,7 +2937,7 @@ impl Store {
     }
 }
 
-fn ensure_name_not_held_live_tx(
+pub(crate) fn ensure_name_not_held_live_tx(
     tx: &Transaction<'_>,
     public_name: &str,
     exempt_incarnation_id: Option<IncarnationId>,
@@ -2952,12 +2986,28 @@ fn ensure_name_not_held_live_tx(
     Ok(())
 }
 
-fn advance_obligation_on_accepted_tx(
+pub(crate) fn advance_obligation_on_accepted_tx(
     tx: &Transaction<'_>,
     delivery: &QueuedDelivery,
     now_ms: i64,
 ) -> Result<(), StoreError> {
-    match delivery.kind {
+    advance_obligation_on_accepted_ids_tx(
+        tx,
+        delivery.message_id,
+        delivery.kind,
+        delivery.reply_to_message_id,
+        now_ms,
+    )
+}
+
+pub(crate) fn advance_obligation_on_accepted_ids_tx(
+    tx: &Transaction<'_>,
+    message_id: MessageId,
+    kind: MessageKind,
+    reply_to_message_id: Option<MessageId>,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    match kind {
         MessageKind::Ask => {
             tx.execute(
                 "UPDATE obligations
@@ -2968,11 +3018,11 @@ fn advance_obligation_on_accepted_tx(
                  END,
                  last_activity_at_ms = ?1
                  WHERE ask_message_id = ?2 AND state IN ('open', 'in_progress')",
-                params![now_ms, delivery.message_id],
+                params![now_ms, message_id],
             )?;
         }
         MessageKind::ProgressReply => {
-            if let Some(ask_id) = delivery.reply_to_message_id {
+            if let Some(ask_id) = reply_to_message_id {
                 tx.execute(
                     "UPDATE obligations
                      SET state = CASE WHEN state = 'open' THEN 'in_progress' ELSE state END,
@@ -2988,14 +3038,16 @@ fn advance_obligation_on_accepted_tx(
             }
         }
         MessageKind::FinalReply => {
-            if let Some(ask_id) = delivery.reply_to_message_id {
+            if let Some(ask_id) = reply_to_message_id {
                 let updated = tx.execute(
                     "UPDATE obligations
                      SET state = 'resolved',
                          resolving_message_id = ?1,
+                         reminders_disabled = 1,
+                         next_reminder_at_ms = NULL,
                          last_activity_at_ms = ?2
                      WHERE ask_message_id = ?3 AND state IN ('open', 'in_progress')",
-                    params![delivery.message_id, now_ms, ask_id],
+                    params![message_id, now_ms, ask_id],
                 )?;
                 if updated > 0 {
                     let renew_id: Option<RenewId> = tx
@@ -3284,8 +3336,7 @@ fn sweep_one_tell_schedule_tx(
     }
 
     let target = load_agent_by_id(tx, sched.agent_id)?;
-    if target.incarnation_state != Some(IncarnationState::Ready) || target.incarnation_id.is_none()
-    {
+    if !target.addressable {
         tx.execute(
             "INSERT INTO schedule_firings (schedule_id, cycle, due_at_ms, fired_at_ms, outcome, detail)
              VALUES (?1, ?2, ?3, ?4, 'target_unavailable', 'target_unavailable')",
@@ -3369,12 +3420,18 @@ pub(crate) fn insert_message_and_delivery_in_tx<F>(
 where
     F: FnOnce(MessageId) -> Result<String, String>,
 {
-    let target_incarnation_id = spec.recipient.incarnation_id.ok_or_else(|| {
-        StoreError::NotFound(format!(
-            "recipient `{}` has no ready incarnation",
-            spec.recipient.public_name
-        ))
-    })?;
+    let (delivery_transport, target_incarnation_id) = match spec.recipient.delivery_transport {
+        DeliveryTransport::SocketInbox => (DeliveryRowTransport::SocketInbox, None),
+        DeliveryTransport::RexPrompt => {
+            let inc_id = spec.recipient.incarnation_id.ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "recipient `{}` has no ready incarnation",
+                    spec.recipient.public_name
+                ))
+            })?;
+            (DeliveryRowTransport::RexPrompt, Some(inc_id))
+        }
+    };
 
     tx.execute(
         "INSERT INTO messages (kind, sender_agent_id, recipient_agent_id, reply_to_message_id, body, envelope_text, created_at_ms)
@@ -3428,14 +3485,15 @@ where
 
     tx.execute(
         "INSERT INTO deliveries (
-             message_id, target_agent_id, target_incarnation_id, schedule_id,
-             scheduled_at_ms, outcome, submission_evidence, hold_reason,
+             message_id, target_agent_id, target_incarnation_id, delivery_transport,
+             schedule_id, scheduled_at_ms, outcome, submission_evidence, hold_reason,
              created_at_ms, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', 'unchecked', ?6, ?7, ?7)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 'unchecked', ?7, ?8, ?8)",
         params![
             message_id,
             spec.recipient.agent_id,
             target_incarnation_id,
+            delivery_transport,
             schedule_id,
             scheduled_at_ms,
             hold_reason,
@@ -3452,6 +3510,7 @@ where
         message_id,
         delivery_id,
         target_incarnation_id,
+        delivery_transport,
     })
 }
 
@@ -3552,6 +3611,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         (2, MIGRATION_002, true),
         (3, MIGRATION_003, true),
         (4, MIGRATION_004, true),
+        (5, MIGRATION_005, false),
     ];
 
     let has_table: bool = conn.query_row(
@@ -3631,33 +3691,27 @@ const OBLIGATION_SELECT: &str = "SELECT o.ask_message_id, o.waiting_agent_id, w.
  JOIN messages m ON m.id = o.ask_message_id";
 
 fn load_live_ready(conn: &Connection) -> Result<Vec<AgentRecord>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
-                a.delivery_transport, a.archived_at_ms,
-                i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
-                i.native_session_id, i.pending_rename_name, i.backend_args_json,
-                i.requested_model, i.requested_provider, i.requested_effort
-         FROM agents a
-         JOIN incarnations i ON i.agent_id = a.id
+    let mut stmt = conn.prepare(&format!(
+        "{AGENT_SELECT_LATEST}
          WHERE i.state = 'ready'
-         ORDER BY a.id ASC",
-    )?;
+            OR (a.delivery_transport = 'socket_inbox'
+                AND a.archived_at_ms IS NULL
+                AND a.waiter_retired_at_ms IS NULL)
+         ORDER BY a.id ASC"
+    ))?;
     let rows = stmt.query_map([], map_agent_record)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 fn load_live_ready_tx(tx: &Transaction<'_>) -> Result<Vec<AgentRecord>, StoreError> {
-    let mut stmt = tx.prepare(
-        "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
-                a.delivery_transport, a.archived_at_ms,
-                i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
-                i.native_session_id, i.pending_rename_name, i.backend_args_json,
-                i.requested_model, i.requested_provider, i.requested_effort
-         FROM agents a
-         JOIN incarnations i ON i.agent_id = a.id
+    let mut stmt = tx.prepare(&format!(
+        "{AGENT_SELECT_LATEST}
          WHERE i.state = 'ready'
-         ORDER BY a.id ASC",
-    )?;
+            OR (a.delivery_transport = 'socket_inbox'
+                AND a.archived_at_ms IS NULL
+                AND a.waiter_retired_at_ms IS NULL)
+         ORDER BY a.id ASC"
+    ))?;
     let rows = stmt.query_map([], map_agent_record)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
@@ -3676,7 +3730,10 @@ pub(crate) fn load_agent_by_id(
     rec.ok_or_else(|| StoreError::NotFound(format!("agent {agent_id} not found")))
 }
 
-fn load_agent_by_id_tx(tx: &Transaction<'_>, agent_id: AgentId) -> Result<AgentRecord, StoreError> {
+pub(crate) fn load_agent_by_id_tx(
+    tx: &Transaction<'_>,
+    agent_id: AgentId,
+) -> Result<AgentRecord, StoreError> {
     let rec: Option<AgentRecord> = tx
         .query_row(
             &format!("{AGENT_SELECT_LATEST} WHERE a.id = ?1"),
@@ -3690,11 +3747,14 @@ fn load_agent_by_id_tx(tx: &Transaction<'_>, agent_id: AgentId) -> Result<AgentR
 fn map_agent_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
     let parentless_i64: i64 = row.get(4)?;
     let transport: DeliveryTransport = row.get(5)?;
+    let archived_at_ms: Option<i64> = row.get(6)?;
     let inc_state: Option<IncarnationState> = row.get(8)?;
     let args_json: Option<String> = row.get(14)?;
     let backend_args: Vec<String> = args_json
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    let addressable = inc_state == Some(IncarnationState::Ready)
+        || (transport == DeliveryTransport::SocketInbox && archived_at_ms.is_none());
     Ok(AgentRecord {
         agent_id: row.get(0)?,
         public_name: row.get(1)?,
@@ -3702,8 +3762,8 @@ fn map_agent_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
         parent_agent_id: row.get(3)?,
         parentless: parentless_i64 != 0,
         delivery_transport: transport,
-        addressable: inc_state == Some(IncarnationState::Ready),
-        archived_at_ms: row.get(6)?,
+        addressable,
+        archived_at_ms,
         incarnation_id: row.get(7)?,
         incarnation_state: inc_state,
         rex_session_id: row.get(9)?,
@@ -3738,6 +3798,25 @@ fn map_obligation_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Obligation
         last_activity_at_ms: row.get(14)?,
         body: row.get(15)?,
     })
+}
+
+pub(crate) fn load_queued_delivery_tx(
+    tx: &Transaction<'_>,
+    delivery_id: DeliveryId,
+) -> Result<Option<QueuedDelivery>, StoreError> {
+    let rec = tx
+        .query_row(
+            "SELECT d.id, d.message_id, m.kind, m.reply_to_message_id, m.sender_agent_id,
+                    d.target_agent_id, i.id, i.rex_session_id, i.rex_block_id, m.envelope_text
+             FROM deliveries d
+             JOIN messages m ON m.id = d.message_id
+             JOIN incarnations i ON i.id = d.target_incarnation_id
+             WHERE d.id = ?1 AND d.outcome = 'queued' AND i.state = 'ready'",
+            params![delivery_id],
+            map_queued_delivery,
+        )
+        .optional()?;
+    Ok(rec)
 }
 
 fn map_queued_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedDelivery> {
@@ -3853,6 +3932,30 @@ mod tests {
         }
 
         let store = Store::open(&db).expect("migrate v1 -> latest");
+        let max_ver: i64 = store
+            .conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .expect("max ver");
+        assert_eq!(max_ver, 5);
+        let fk_violations = store
+            .conn
+            .prepare("PRAGMA foreign_key_check")
+            .expect("fk prep")
+            .query_map([], |_| Ok(1_i64))
+            .expect("fk map")
+            .count();
+        assert_eq!(fk_violations, 0);
+        let del_transport: String = store
+            .conn
+            .query_row(
+                "SELECT delivery_transport FROM deliveries WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("del transport");
+        assert_eq!(del_transport, "rex_prompt");
         let agents = store.list_agents(true).expect("list");
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0].incarnation_state, Some(IncarnationState::Retired));
@@ -3942,7 +4045,10 @@ mod tests {
                 },
             )
             .expect("ask");
-        assert_eq!(queued.target_incarnation_id, work_launch.incarnation_id);
+        assert_eq!(
+            queued.target_incarnation_id,
+            Some(work_launch.incarnation_id)
+        );
 
         store
             .reconcile_with_snapshot(&RexSnapshot::default(), 200)

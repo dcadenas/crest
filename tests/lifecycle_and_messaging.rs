@@ -1,7 +1,9 @@
 mod support;
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -1485,4 +1487,486 @@ fn renew_every_active_occupancy_only_advances_when_working() {
         &["renew-cancel", &renew_id, "--reason", "test done"],
     );
     assert_eq!(aborted["phase"], "aborted");
+}
+
+fn spawn_replies_in_bg(
+    daemon: &DaemonProcess,
+    sender_id: &str,
+    ask_id: &str,
+    lease_id: &str,
+) -> thread::JoinHandle<std::process::Output> {
+    let sock = daemon.socket_path.clone();
+    let rec = daemon.receipt_path.clone();
+    let sid = sender_id.to_string();
+    let aid = ask_id.to_string();
+    let lid = lease_id.to_string();
+    thread::spawn(move || {
+        Command::new(env!("CARGO_BIN_EXE_crest"))
+            .arg("--socket")
+            .arg(&sock)
+            .env("CREST_RECEIPT_PATH", &rec)
+            .args([
+                "--sender-id",
+                &sid,
+                "replies",
+                &aid,
+                "--after",
+                "0",
+                "--lease",
+                &lid,
+                "--timeout",
+                "5s",
+            ])
+            .output()
+            .expect("spawn crest replies")
+    })
+}
+
+fn claim_inbox_stream(sock: &Path, agent_id: i64) -> (UnixStream, BufReader<UnixStream>, Value) {
+    let mut writer = UnixStream::connect(sock).expect("connect daemon");
+    writer
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
+    let reader_sock = writer.try_clone().expect("clone sock");
+    let mut reader = BufReader::new(reader_sock);
+    let line = format!("{{\"method\":\"inbox.claim\",\"params\":{{\"agent_id\":{agent_id}}}}}\n");
+    writer.write_all(line.as_bytes()).expect("write claim");
+    writer.flush().expect("flush claim");
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).expect("read claim resp");
+    let resp: Value = serde_json::from_str(&resp_line).expect("claim resp json");
+    (writer, reader, resp)
+}
+
+fn read_ndjson_event(reader: &mut BufReader<UnixStream>) -> Value {
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read stream event");
+    serde_json::from_str(&line).expect("stream event json")
+}
+
+fn ack_stream_delivery(
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    delivery_id: i64,
+) -> Value {
+    let payload =
+        format!("{{\"method\":\"inbox.ack\",\"params\":{{\"delivery_id\":{delivery_id}}}}}\n");
+    writer.write_all(payload.as_bytes()).expect("write ack");
+    writer.flush().expect("flush ack");
+    read_ndjson_event(reader)
+}
+
+fn run_id_field(
+    daemon: &DaemonProcess,
+    envs: &[(&str, &str)],
+    args: &[&str],
+    field: &str,
+) -> String {
+    run_json(daemon, envs, args)[field]
+        .as_i64()
+        .expect("id field")
+        .to_string()
+}
+
+#[test]
+fn ask_pull_leases_and_long_poll() {
+    let dir = tempdir().expect("tempdir");
+    let (_rex, daemon, _worker) = setup_renew_coord_worker(&dir);
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    let coord_id = run_id_field(&daemon, &coord_env, &["whoami"], "agent_id");
+    let bot_id = run_id_field(
+        &daemon,
+        &[],
+        &["waiter-register", "--name", "sockbot", "--parentless"],
+        "agent_id",
+    );
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &[],
+        &[
+            "--sender-id",
+            &bot_id,
+            "ask",
+            "worker",
+            "--reply-delivery",
+            "pull",
+            "--body",
+            "nope",
+        ],
+    );
+    assert!(!ok && err.contains("invalid_reply_delivery"), "{err}");
+
+    let ask_id = run_id_field(
+        &daemon,
+        &coord_env,
+        &[
+            "ask",
+            "worker",
+            "--reply-delivery",
+            "pull",
+            "--body",
+            "compute",
+        ],
+        "message_id",
+    );
+    let l1 = run_id_field(&daemon, &coord_env, &["replies-claim", &ask_id], "lease_id");
+    let l2 = run_id_field(&daemon, &coord_env, &["replies-claim", &ask_id], "lease_id");
+    assert_ne!(l1, l2);
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &coord_env,
+        &["replies", &ask_id, "--after", "0", "--lease", &l1],
+    );
+    assert!(!ok && err.contains("stale_lease"), "{err}");
+
+    let empty = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "replies",
+            &ask_id,
+            "--after",
+            "0",
+            "--lease",
+            &l2,
+            "--timeout",
+            "60ms",
+        ],
+    );
+    assert_eq!(empty["status"], "pending");
+    assert_eq!(empty["next_cursor"], 0);
+
+    let bg_poll = spawn_replies_in_bg(&daemon, &coord_id, &ask_id, &l2);
+    thread::sleep(Duration::from_millis(40));
+    let _ = run_json(
+        &daemon,
+        &worker_env,
+        &["reply", &ask_id, "--progress", "--body", "step1"],
+    );
+    let poll_out = bg_poll.join().expect("join poll");
+    assert!(poll_out.status.success());
+    let poll_json: Value = serde_json::from_slice(&poll_out.stdout).expect("poll json");
+    assert_eq!(poll_json["events"][0]["event_kind"], "reply_progress");
+    assert_eq!(
+        run_json(&daemon, &coord_env, &["replies", &ask_id, "--after", "0"])["events"]
+            .as_array()
+            .expect("evs")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn ask_pull_progress_final_ack_and_cancel() {
+    let dir = tempdir().expect("tempdir");
+    let (rex, daemon, _worker) = setup_renew_coord_worker(&dir);
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    let ask_id = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "ask",
+            "worker",
+            "--reply-delivery",
+            "pull",
+            "--body",
+            "compute",
+        ],
+    )["message_id"]
+        .as_i64()
+        .expect("ask_id")
+        .to_string();
+    let l1 = run_json(&daemon, &coord_env, &["replies-claim", &ask_id])["lease_id"]
+        .as_i64()
+        .expect("l1")
+        .to_string();
+    let l2 = run_json(&daemon, &coord_env, &["replies-claim", &ask_id])["lease_id"]
+        .as_i64()
+        .expect("l2")
+        .to_string();
+
+    let prog_msg = run_json(
+        &daemon,
+        &worker_env,
+        &["reply", &ask_id, "--progress", "--body", "step1"],
+    )["receipt"]["message_id"]
+        .as_i64()
+        .expect("pmsg")
+        .to_string();
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &coord_env,
+        &["replies-ack", &ask_id, &prog_msg, "--lease", &l1],
+    );
+    assert!(!ok && err.contains("stale_lease"), "{err}");
+    let ack_prog = run_json(
+        &daemon,
+        &coord_env,
+        &["replies-ack", &ask_id, &prog_msg, "--lease", &l2],
+    );
+    assert_eq!(ack_prog["obligation_state"], "in_progress");
+
+    let fin = run_json(
+        &daemon,
+        &worker_env,
+        &["reply", &ask_id, "--final", "--body", "answer"],
+    );
+    assert_eq!(fin["obligation_state"], "in_progress");
+    let fin_msg = fin["receipt"]["message_id"]
+        .as_i64()
+        .expect("fmsg")
+        .to_string();
+    let ack_fin = run_json(
+        &daemon,
+        &coord_env,
+        &["replies-ack", &ask_id, &fin_msg, "--lease", &l2],
+    );
+    assert_eq!(ack_fin["obligation_state"], "resolved");
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &coord_env,
+        &["replies-ack", &ask_id, &fin_msg, "--lease", &l2],
+    );
+    assert!(!ok && err.contains("already_acked"), "{err}");
+
+    let ask2 = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "ask",
+            "worker",
+            "--reply-delivery",
+            "pull",
+            "--body",
+            "abortme",
+        ],
+    )["message_id"]
+        .as_i64()
+        .expect("ask2")
+        .to_string();
+    let pastes_before = rex.pastes("block:coord").len();
+    let _ = run_json(&daemon, &worker_env, &["cancel", &ask2, "--reason", "cant"]);
+    assert_eq!(rex.pastes("block:coord").len(), pastes_before);
+    assert_eq!(
+        run_json(&daemon, &coord_env, &["replies", &ask2, "--after", "0"])["events"][0]["event_kind"],
+        "cancelled"
+    );
+}
+
+#[test]
+fn socket_waiter_inbox_stream_and_reconnect() {
+    let dir = tempdir().expect("tempdir");
+    let (_rex, daemon, _worker) = setup_renew_coord_worker(&dir);
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+
+    let bot = run_json(
+        &daemon,
+        &[],
+        &["waiter-register", "--name", "bot", "--parentless"],
+    );
+    let bot_id = bot["agent_id"].as_i64().expect("bid");
+    let bot_id_str = bot_id.to_string();
+    assert_eq!(bot["delivery_transport"], "socket_inbox");
+    assert!(
+        run_json(&daemon, &[], &["report", "--active"])["agents"]
+            .as_array()
+            .expect("agents")
+            .iter()
+            .any(|a| a["public_name"] == "bot")
+    );
+
+    let _ = run_json(
+        &daemon,
+        &[],
+        &["tell", "bot", "--from-operator", "--body", "hi op"],
+    );
+    let _ = run_json(
+        &daemon,
+        &[],
+        &[
+            "tell",
+            "bot",
+            "--from-operator",
+            "--due-in",
+            "70ms",
+            "--body",
+            "later",
+        ],
+    );
+    let ask_id = run_json(
+        &daemon,
+        &[],
+        &[
+            "--sender-id",
+            &bot_id_str,
+            "ask",
+            "worker",
+            "--body",
+            "do job",
+        ],
+    )["message_id"]
+        .as_i64()
+        .expect("ask")
+        .to_string();
+    let _ = run_json(
+        &daemon,
+        &worker_env,
+        &["reply", &ask_id, "--final", "--body", "all done"],
+    );
+
+    {
+        let (writer, mut reader, claim) = claim_inbox_stream(&daemon.socket_path, bot_id);
+        assert_eq!(claim["ok"], true);
+        let events = [
+            read_ndjson_event(&mut reader),
+            read_ndjson_event(&mut reader),
+            read_ndjson_event(&mut reader),
+        ];
+        let bodies: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e["delivery"]["body"].as_str())
+            .collect();
+        assert!(
+            bodies.contains(&"hi op") && bodies.contains(&"all done") && bodies.contains(&"later")
+        );
+        drop(writer);
+    }
+    assert_eq!(
+        run_json(&daemon, &[], &["ask-info", &ask_id])["state"],
+        "open"
+    );
+
+    let (mut writer, mut reader, _) = claim_inbox_stream(&daemon.socket_path, bot_id);
+    let mut delivery_ids = Vec::new();
+    for _ in 0..3 {
+        let ev = read_ndjson_event(&mut reader);
+        delivery_ids.push(ev["delivery"]["delivery_id"].as_i64().expect("did"));
+    }
+    for did in delivery_ids {
+        assert_eq!(
+            ack_stream_delivery(&mut writer, &mut reader, did)["ok"],
+            true
+        );
+    }
+    assert_eq!(
+        run_json(&daemon, &[], &["ask-info", &ask_id])["state"],
+        "resolved"
+    );
+}
+
+#[test]
+fn socket_waiter_retire_cancels_asks_and_rejects_operator_ask() {
+    let dir = tempdir().expect("tempdir");
+    let (rex, daemon, _worker) = setup_renew_coord_worker(&dir);
+    let bot_id = run_json(
+        &daemon,
+        &[],
+        &["waiter-register", "--name", "bot", "--parentless"],
+    )["agent_id"]
+        .as_i64()
+        .expect("bid");
+    let bot_id_str = bot_id.to_string();
+
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &[],
+        &["ask", "worker", "--from-operator", "--body", "bad"],
+    );
+    assert!(
+        !ok && err.contains("ask cannot use --from-operator"),
+        "{err}"
+    );
+
+    let ask2 = run_json(
+        &daemon,
+        &[],
+        &[
+            "--sender-id",
+            &bot_id_str,
+            "ask",
+            "worker",
+            "--body",
+            "open2",
+        ],
+    )["message_id"]
+        .as_i64()
+        .expect("ask2")
+        .to_string();
+    let ret = run_json(&daemon, &[], &["waiter-retire", "bot"]);
+    assert_eq!(ret["targeting_ended"], true);
+    assert_eq!(ret["cancelled_asks"], 1);
+    wait_until(
+        || {
+            rex.pastes("block:worker")
+                .iter()
+                .any(|p| p.contains(&format!("cancelled-ask={ask2}")))
+        },
+        "worker notified of waiter retire cancellation",
+    );
+    let (_, _, claim_err) = claim_inbox_stream(&daemon.socket_path, bot_id);
+    assert_eq!(claim_err["ok"], false);
+}
+
+#[test]
+fn socket_waiter_grace_expiry_retires_disconnected_waiter() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        None,
+        None,
+        &["--waiter-grace-ms", "150"],
+    );
+    daemon.wait_socket_ready();
+
+    let bot = run_json(
+        &daemon,
+        &[],
+        &["waiter-register", "--name", "ephemeral", "--parentless"],
+    );
+    let bot_id = bot["agent_id"].as_i64().expect("bid");
+    assert!(
+        run_json(&daemon, &[], &["who"])["agents"]
+            .as_array()
+            .expect("agents")
+            .iter()
+            .any(|a| a["public_name"] == "ephemeral")
+    );
+
+    wait_until(
+        || {
+            !run_json(&daemon, &[], &["who"])["agents"]
+                .as_array()
+                .expect("agents")
+                .iter()
+                .any(|a| a["public_name"] == "ephemeral")
+        },
+        "disconnected waiter auto-retired after grace",
+    );
+    let (_, _, claim_err) = claim_inbox_stream(&daemon.socket_path, bot_id);
+    assert_eq!(claim_err["ok"], false);
 }

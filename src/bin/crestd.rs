@@ -36,7 +36,7 @@ enum ParsedAction {
     Help,
     Version,
     Run {
-        config: DaemonConfig,
+        config: Box<DaemonConfig>,
         migrate_only: bool,
         rex_wait_ms: u64,
     },
@@ -98,6 +98,9 @@ fn parse_cli(
             "--renew-abandon-ms" => {
                 config.renew_abandon = parse_ms_flag(&mut iter, "--renew-abandon-ms", false)?;
             }
+            "--waiter-grace-ms" => {
+                config.waiter_grace = parse_ms_flag(&mut iter, "--waiter-grace-ms", false)?;
+            }
             "--migrate-only" => migrate_only = true,
             "--version" | "-V" => return Ok(ParsedAction::Version),
             "--help" | "-h" => return Ok(ParsedAction::Help),
@@ -106,7 +109,7 @@ fn parse_cli(
     }
 
     Ok(ParsedAction::Run {
-        config,
+        config: Box::new(config),
         migrate_only,
         rex_wait_ms,
     })
@@ -178,7 +181,7 @@ fn main() -> ExitCode {
         }
         ParsedAction::Help => {
             println!(
-                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--ask-orphan-grace-ms MS] [--archive-grace-ms MS] [--migrate-only]"
+                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--ask-orphan-grace-ms MS] [--archive-grace-ms MS] [--clear-settle-ms MS] [--renew-silence-ms MS] [--renew-abandon-ms MS] [--waiter-grace-ms MS] [--migrate-only]"
             );
             return ExitCode::SUCCESS;
         }

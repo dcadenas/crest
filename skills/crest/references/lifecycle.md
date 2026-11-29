@@ -74,6 +74,16 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
 
   Soft `retire` marks the incarnation `retired`, leaves the Rex block open (allowing later `adopt` or continuation), and transitions active obligations owed by that agent to `orphaned`. Passing `--close-block` declares retirement intent, calls Rex `block.close` on the exact `(rex_session_id, rex_block_id)`, and handles transport ambiguity via `unknown` + `recover`.
 
+- `waiter-register` and `waiter-retire`: manage `socket_inbox` logical agents with no Rex terminal block:
+
+  ```sh
+  crest waiter-register --name bot --parentless
+  crest waiter-retire bot
+  crest waiter-retire --logical-id 9
+  ```
+
+  `waiter-register` allocates a `socket_inbox` logical agent (`addressable: true`, `incarnation_id: null`). Socket clients connect to `crestd.sock`, send `{"method":"inbox.claim","params":{"agent_id":ID}}`, receive due `queued` deliveries as `inbox.delivery` NDJSON events, and acknowledge them with `{"method":"inbox.ack","params":{"delivery_id":ID}}`. Disconnecting preserves queued deliveries and starts `--waiter-grace-ms` expiry; `waiter-retire` ends targeting, marks queued socket deliveries `target_unavailable`, cancels open waiter-waiting asks, and notifies owing Rex blocks.
+
 - `clear`, `renew`, and `renew-cancel`: reset harness context or schedule prepare/clear/resume cycles:
 
   ```sh

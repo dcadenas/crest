@@ -120,6 +120,7 @@ define_id!(NoticeId, "notice");
 define_id!(ScheduleId, "schedule");
 define_id!(RenewId, "renew");
 define_id!(ClearId, "clear");
+define_id!(LeaseId, "lease");
 
 macro_rules! define_enum {
     ($name:ident, $label:literal, { $($variant:ident => $wire:literal),+ $(,)? }) => {
@@ -243,6 +244,21 @@ pub enum DeliveryTransport {
 define_enum!(DeliveryTransport, "delivery_transport", {
     RexPrompt => "rex_prompt",
     SocketInbox => "socket_inbox",
+});
+
+/// Per-delivery transport path recorded on each `deliveries` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryRowTransport {
+    RexPrompt,
+    SocketInbox,
+    AskPull,
+}
+
+define_enum!(DeliveryRowTransport, "delivery_row_transport", {
+    RexPrompt => "rex_prompt",
+    SocketInbox => "socket_inbox",
+    AskPull => "ask_pull",
 });
 
 /// Ask reply delivery mode chosen by the waiting agent at ask creation.

@@ -31,11 +31,16 @@ crest name-info reviewer
 crest attribution reviewer [--refresh]
 crest report [--live] [--active]
 crest tell coordinator --file ./update.md
+crest tell worker --from-operator --body "manual ping"
 crest tell worker --due-in 15m --body "follow-up"
 crest tell worker --every 30m --body "status check"
 crest schedules [--agent worker] [--all]
 crest schedule-cancel <schedule-id> --reason "no longer needed"
 crest ask reviewer --file ./task.md
+crest ask reviewer --reply-delivery pull --file ./task.md
+crest replies-claim <ask-id>
+crest replies <ask-id> --after 0 [--lease ID] [--timeout 30s]
+crest replies-ack <ask-id> <message-id> --lease ID
 crest reply <ask-id> --progress --body "started"
 crest reply <ask-id> --final --file ./answer.md
 crest ask-info <ask-id>
@@ -45,6 +50,8 @@ crest reminder-interval <ask-id> --every 2h
 crest reminder-disable <ask-id>
 crest cancel <ask-id> --reason "no longer needed"
 crest retire reviewer [--close-block]
+crest waiter-register --name bot --parentless
+crest waiter-retire bot
 crest clear [reviewer | --agent-id ID | --incarnation ID]
 crest renew [--agent-id ID --incarnation-id ID] --prepare-prompt TEXT --prompt TEXT --on-timeout abort|proceed [--prepare-timeout DUR] [--every DUR]
 crest renew-cancel <renew-id> --reason "no longer needed"

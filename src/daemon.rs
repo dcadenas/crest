@@ -15,14 +15,15 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::domain::{
-    AgentId, ClearId, ClearState, DeliveryId, DeliveryOutcome, IncarnationId, MessageId,
+    AgentId, ClearId, ClearState, DeliveryId, DeliveryOutcome, IncarnationId, LeaseId, MessageId,
     OperationId, OscState,
 };
 use crate::rex::{PromptInjectionResult, RexClient, RexError, RexSnapshot};
 use crate::rex_exec::{RexEvent, RexExec, RexJob, RexJobResult};
 use crate::service::{
-    CrestService, DeliveryReceipt, PreparedAdopt, PreparedCancel, PreparedClear, PreparedRename,
-    PreparedRetire, PreparedStart, PreparedTell, RpcRequest, RpcResponse, ServiceError,
+    CrestService, DeliveryReceipt, InboxAckParams, PreparedAdopt, PreparedAsk, PreparedCancel,
+    PreparedClear, PreparedRename, PreparedReply, PreparedRetire, PreparedStart, PreparedTell,
+    RpcRequest, RpcResponse, ServiceError,
 };
 use crate::store::{
     DEFAULT_ARCHIVE_GRACE_MS, DEFAULT_ASK_ORPHAN_GRACE_MS, DeclaredLaunch, QueuedDelivery,
@@ -32,6 +33,7 @@ use crate::store_renew::{
     ClearRecord, DEFAULT_CLEAR_SETTLE_MS, DEFAULT_RENEW_ABANDON_MS, DEFAULT_RENEW_SILENCE_MS,
     RenewClearWork, RenewInjectWork,
 };
+use crate::store_waiter::DEFAULT_WAITER_GRACE_MS;
 use crate::test_fault;
 
 const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -62,6 +64,7 @@ pub struct DaemonConfig {
     pub clear_settle: Duration,
     pub renew_silence: Duration,
     pub renew_abandon: Duration,
+    pub waiter_grace: Duration,
 }
 
 impl DaemonConfig {
@@ -93,6 +96,9 @@ impl DaemonConfig {
             renew_abandon: Duration::from_millis(
                 u64::try_from(DEFAULT_RENEW_ABANDON_MS).unwrap_or(300_000),
             ),
+            waiter_grace: Duration::from_millis(
+                u64::try_from(DEFAULT_WAITER_GRACE_MS).unwrap_or(300_000),
+            ),
         }
     }
 }
@@ -102,6 +108,7 @@ enum ClientPhase {
     ReadingRequest,
     WaitingResponse,
     WritingThenClose,
+    InboxStream { agent_id: AgentId },
 }
 
 struct ClientConn {
@@ -139,9 +146,25 @@ impl ClientConn {
         self.phase = ClientPhase::WritingThenClose;
     }
 
+    fn queue_stream_value<T: serde::Serialize>(&mut self, payload: &T) {
+        if let Ok(mut encoded) = serde_json::to_vec(payload) {
+            encoded.push(b'\n');
+            self.write_buf.extend_from_slice(&encoded);
+        }
+    }
+
     fn done_writing(&self) -> bool {
         self.phase == ClientPhase::WritingThenClose && self.write_pos >= self.write_buf.len()
     }
+}
+
+struct ParkedReplyPoll {
+    req: RpcRequest,
+    caller_id: AgentId,
+    ask_id: MessageId,
+    after: i64,
+    lease_id: Option<LeaseId>,
+    deadline: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -286,12 +309,15 @@ struct DaemonState {
     active_blocks: HashSet<(String, String)>,
     queued_block_tasks: HashMap<(String, String), VecDeque<DeliveryTask>>,
     parked_clears: HashMap<ClearId, (u64, RpcRequest)>,
+    parked_reply_polls: HashMap<u64, ParkedReplyPoll>,
+    offered_socket_deliveries: HashMap<u64, HashSet<DeliveryId>>,
     tick_snapshot_in_flight: bool,
     ask_orphan_grace_ms: i64,
     archive_grace_ms: i64,
     clear_settle_ms: i64,
     renew_silence_ms: i64,
     renew_abandon_ms: i64,
+    waiter_grace_ms: i64,
     tick_ms: i64,
 }
 
@@ -309,6 +335,8 @@ impl DaemonState {
             active_blocks: HashSet::new(),
             queued_block_tasks: HashMap::new(),
             parked_clears: HashMap::new(),
+            parked_reply_polls: HashMap::new(),
+            offered_socket_deliveries: HashMap::new(),
             tick_snapshot_in_flight: false,
             ask_orphan_grace_ms: i64::try_from(config.ask_orphan_grace.as_millis())
                 .unwrap_or(i64::MAX),
@@ -316,6 +344,7 @@ impl DaemonState {
             clear_settle_ms: i64::try_from(config.clear_settle.as_millis()).unwrap_or(1_500),
             renew_silence_ms: i64::try_from(config.renew_silence.as_millis()).unwrap_or(60_000),
             renew_abandon_ms: i64::try_from(config.renew_abandon.as_millis()).unwrap_or(300_000),
+            waiter_grace_ms: i64::try_from(config.waiter_grace.as_millis()).unwrap_or(300_000),
             tick_ms: i64::try_from(config.tick_interval.as_millis()).unwrap_or(100),
         }
     }
@@ -437,10 +466,158 @@ impl DaemonState {
                 self.dispatch_message_rpc(client_id, req, now_ms);
             }
             "retire" => self.dispatch_retire(client_id, req, now_ms),
+            "waiter_retire" => self.dispatch_waiter_retire(client_id, &req, now_ms),
+            "replies_poll" | "replies.poll" => self.dispatch_replies_poll(client_id, req),
+            "inbox_claim" | "inbox.claim" => self.dispatch_inbox_claim(client_id, &req, now_ms),
             other => self.send_client_response(
                 client_id,
                 &RpcResponse::failure("unknown_method", format!("unknown Crest method `{other}`")),
             ),
+        }
+    }
+
+    fn dispatch_waiter_retire(&mut self, client_id: u64, req: &RpcRequest, now_ms: i64) {
+        match self.service.handle_waiter_retire(&req.params, now_ms) {
+            Ok(outcome) => {
+                let agent_id = outcome.agent_id;
+                let response_json = serde_json::json!({
+                    "agent_id": agent_id,
+                    "targeting_ended": outcome.targeting_ended,
+                    "cancelled_asks": outcome.cancelled_asks,
+                    "owing_deliveries": outcome.owing_deliveries.len(),
+                });
+                self.send_client_result(client_id, req, Ok(response_json));
+                self.finish_waiter_retire_effects(outcome, now_ms);
+            }
+            Err(err) => self.send_client_result(client_id, req, Err(err)),
+        }
+    }
+
+    fn finish_waiter_retire_effects(
+        &mut self,
+        outcome: crate::store_waiter::WaiterRetireOutcome,
+        now_ms: i64,
+    ) {
+        if outcome.targeting_ended {
+            for client in &mut self.clients {
+                if client.phase
+                    == (ClientPhase::InboxStream {
+                        agent_id: outcome.agent_id,
+                    })
+                {
+                    client.phase = ClientPhase::WritingThenClose;
+                }
+            }
+        }
+        for sock_agent_id in outcome.socket_notified_agents {
+            self.push_socket_inbox(sock_agent_id, now_ms);
+        }
+        for (item, recipient_name) in outcome.owing_deliveries {
+            self.enqueue_delivery(DeliveryTask {
+                client_id: None,
+                req: None,
+                item,
+                recipient_name,
+                reply_mode: DeliveryReplyMode::Receipt,
+            });
+        }
+    }
+
+    fn dispatch_replies_poll(&mut self, client_id: u64, req: RpcRequest) {
+        match self.service.prepare_replies_poll(&req.caller, &req.params) {
+            Ok(prep) => {
+                if !prep.result.events.is_empty() || prep.timeout_ms == 0 {
+                    self.send_client_result(
+                        client_id,
+                        &req,
+                        Ok(serde_json::to_value(prep.result).unwrap_or(Value::Null)),
+                    );
+                } else {
+                    self.parked_reply_polls.insert(
+                        client_id,
+                        ParkedReplyPoll {
+                            req,
+                            caller_id: prep.caller_id,
+                            ask_id: prep.ask_id,
+                            after: prep.after,
+                            lease_id: prep.lease_id,
+                            deadline: Instant::now() + Duration::from_millis(prep.timeout_ms),
+                        },
+                    );
+                }
+            }
+            Err(err) => self.send_client_result(client_id, &req, Err(err)),
+        }
+    }
+
+    fn dispatch_inbox_claim(&mut self, client_id: u64, req: &RpcRequest, now_ms: i64) {
+        match self.service.claim_socket_inbox(&req.params, now_ms) {
+            Ok(agent) => {
+                let agent_id = agent.agent_id;
+                let resp =
+                    RpcResponse::success(serde_json::to_value(&agent).unwrap_or(Value::Null));
+                if let Some(client) = self.clients.iter_mut().find(|c| c.id == client_id) {
+                    client.phase = ClientPhase::InboxStream { agent_id };
+                    client.queue_stream_value(&resp);
+                }
+                self.push_socket_inbox(agent_id, now_ms);
+            }
+            Err(err) => self.send_client_result(client_id, req, Err(err)),
+        }
+    }
+
+    fn push_socket_inbox(&mut self, agent_id: AgentId, now_ms: i64) {
+        let Ok(due) = self.service.list_due_socket_deliveries(agent_id, now_ms) else {
+            return;
+        };
+        if due.is_empty() {
+            return;
+        }
+        for client in &mut self.clients {
+            if client.phase != (ClientPhase::InboxStream { agent_id }) {
+                continue;
+            }
+            let offered = self.offered_socket_deliveries.entry(client.id).or_default();
+            for item in &due {
+                if offered.insert(item.delivery_id) {
+                    client.queue_stream_value(&serde_json::json!({
+                        "event": "inbox.delivery",
+                        "delivery": item,
+                    }));
+                }
+            }
+        }
+    }
+
+    fn wake_parked_reply_polls(&mut self, ask_id: MessageId) {
+        let matching_ids: Vec<u64> = self
+            .parked_reply_polls
+            .iter()
+            .filter(|(_, p)| p.ask_id == ask_id)
+            .map(|(cid, _)| *cid)
+            .collect();
+        for client_id in matching_ids {
+            let Some(parked) = self.parked_reply_polls.remove(&client_id) else {
+                continue;
+            };
+            match self.service.poll_ask_pull_events(
+                parked.ask_id,
+                parked.caller_id,
+                parked.after,
+                parked.lease_id,
+            ) {
+                Ok(res) if res.events.is_empty() => {
+                    self.parked_reply_polls.insert(client_id, parked);
+                }
+                Ok(res) => {
+                    self.send_client_result(
+                        client_id,
+                        &parked.req,
+                        Ok(serde_json::to_value(res).unwrap_or(Value::Null)),
+                    );
+                }
+                Err(err) => self.send_client_result(client_id, &parked.req, Err(err)),
+            }
         }
     }
 
@@ -508,58 +685,104 @@ impl DaemonState {
                         reply_mode: DeliveryReplyMode::Receipt,
                     });
                 }
+                Ok(PreparedTell::SocketInbox {
+                    agent_id,
+                    response_json,
+                }) => {
+                    self.send_client_result(client_id, &req, Ok(response_json));
+                    self.push_socket_inbox(agent_id, now_ms);
+                }
                 Ok(PreparedTell::Deferred(val)) => {
                     self.send_client_result(client_id, &req, Ok(val));
                 }
                 Err(err) => self.send_client_result(client_id, &req, Err(err)),
             },
             "ask" => match self.service.prepare_ask(&req.caller, &req.params, now_ms) {
-                Ok((item, recipient_name)) => self.enqueue_delivery(DeliveryTask {
-                    client_id: Some(client_id),
-                    req: Some(req),
-                    item,
-                    recipient_name,
-                    reply_mode: DeliveryReplyMode::Receipt,
-                }),
-                Err(err) => self.send_client_result(client_id, &req, Err(err)),
-            },
-            "reply" => match self.service.prepare_reply(&req.caller, &req.params, now_ms) {
-                Ok((item, recipient_name, ask_id)) => self.enqueue_delivery(DeliveryTask {
-                    client_id: Some(client_id),
-                    req: Some(req),
-                    item,
-                    recipient_name,
-                    reply_mode: DeliveryReplyMode::Reply { ask_id },
-                }),
-                Err(err) => self.send_client_result(client_id, &req, Err(err)),
-            },
-            "cancel" => match self
-                .service
-                .prepare_cancel(&req.caller, &req.params, now_ms)
-            {
-                Ok(PreparedCancel {
-                    updated_json,
-                    delivery: Some((item, recipient_name)),
-                }) => self.enqueue_delivery(DeliveryTask {
-                    client_id: Some(client_id),
-                    req: Some(req),
-                    item,
-                    recipient_name,
-                    reply_mode: DeliveryReplyMode::Cancel { updated_json },
-                }),
-                Ok(PreparedCancel {
-                    updated_json,
-                    delivery: None,
-                }) => {
-                    let value = serde_json::json!({
-                        "obligation": updated_json,
-                        "notification_receipt": Value::Null,
+                Ok(PreparedAsk::RexInject(item, recipient_name)) => {
+                    self.enqueue_delivery(DeliveryTask {
+                        client_id: Some(client_id),
+                        req: Some(req),
+                        item,
+                        recipient_name,
+                        reply_mode: DeliveryReplyMode::Receipt,
                     });
-                    self.send_client_result(client_id, &req, Ok(value));
+                }
+                Ok(PreparedAsk::SocketInbox {
+                    agent_id,
+                    response_json,
+                }) => {
+                    self.send_client_result(client_id, &req, Ok(response_json));
+                    self.push_socket_inbox(agent_id, now_ms);
                 }
                 Err(err) => self.send_client_result(client_id, &req, Err(err)),
             },
+            "reply" => match self.service.prepare_reply(&req.caller, &req.params, now_ms) {
+                Ok(PreparedReply::RexInject(item, recipient_name, ask_id)) => {
+                    self.enqueue_delivery(DeliveryTask {
+                        client_id: Some(client_id),
+                        req: Some(req),
+                        item,
+                        recipient_name,
+                        reply_mode: DeliveryReplyMode::Reply { ask_id },
+                    });
+                }
+                Ok(PreparedReply::SocketInbox {
+                    agent_id,
+                    response_json,
+                }) => {
+                    self.send_client_result(client_id, &req, Ok(response_json));
+                    self.push_socket_inbox(agent_id, now_ms);
+                }
+                Ok(PreparedReply::AskPull {
+                    ask_id,
+                    response_json,
+                }) => {
+                    self.send_client_result(client_id, &req, Ok(response_json));
+                    self.wake_parked_reply_polls(ask_id);
+                }
+                Err(err) => self.send_client_result(client_id, &req, Err(err)),
+            },
+            "cancel" => self.dispatch_cancel_rpc(client_id, req, now_ms),
             _ => unreachable!(),
+        }
+    }
+
+    fn dispatch_cancel_rpc(&mut self, client_id: u64, req: RpcRequest, now_ms: i64) {
+        match self
+            .service
+            .prepare_cancel(&req.caller, &req.params, now_ms)
+        {
+            Ok(PreparedCancel {
+                updated_json,
+                delivery: Some((item, recipient_name)),
+                ..
+            }) => self.enqueue_delivery(DeliveryTask {
+                client_id: Some(client_id),
+                req: Some(req),
+                item,
+                recipient_name,
+                reply_mode: DeliveryReplyMode::Cancel { updated_json },
+            }),
+            Ok(PreparedCancel {
+                updated_json,
+                delivery: None,
+                socket_agent_id,
+                pull_ask_id,
+                notification_receipt,
+            }) => {
+                let value = serde_json::json!({
+                    "obligation": updated_json,
+                    "notification_receipt": notification_receipt,
+                });
+                self.send_client_result(client_id, &req, Ok(value));
+                if let Some(aid) = socket_agent_id {
+                    self.push_socket_inbox(aid, now_ms);
+                }
+                if let Some(ask_id) = pull_ask_id {
+                    self.wake_parked_reply_polls(ask_id);
+                }
+            }
+            Err(err) => self.send_client_result(client_id, &req, Err(err)),
         }
     }
 
@@ -1386,6 +1609,30 @@ impl DaemonState {
             }
         }
         self.timers = remaining;
+        self.sweep_parked_reply_polls(now);
+    }
+
+    fn sweep_parked_reply_polls(&mut self, now: Instant) {
+        let expired: Vec<u64> = self
+            .parked_reply_polls
+            .iter()
+            .filter(|(_, p)| p.deadline <= now)
+            .map(|(cid, _)| *cid)
+            .collect();
+        for client_id in expired {
+            if let Some(parked) = self.parked_reply_polls.remove(&client_id) {
+                let res = self
+                    .service
+                    .poll_ask_pull_events(
+                        parked.ask_id,
+                        parked.caller_id,
+                        parked.after,
+                        parked.lease_id,
+                    )
+                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null));
+                self.send_client_result(client_id, &parked.req, res);
+            }
+        }
     }
 
     fn tick(&mut self) {
@@ -1399,6 +1646,25 @@ impl DaemonState {
         );
         self.dispatch_due_renew_work(now_ms);
         self.drain_queued_deliveries(now_ms);
+
+        let connected_waiters: Vec<AgentId> = self
+            .clients
+            .iter()
+            .filter_map(|c| match c.phase {
+                ClientPhase::InboxStream { agent_id } => Some(agent_id),
+                _ => None,
+            })
+            .collect();
+        let connected_set: HashSet<AgentId> = connected_waiters.iter().copied().collect();
+        for aid in &connected_set {
+            self.push_socket_inbox(*aid, now_ms);
+        }
+        let expired =
+            self.service
+                .sweep_expired_waiters(&connected_set, self.waiter_grace_ms, now_ms);
+        for outcome in expired {
+            self.finish_waiter_retire_effects(outcome, now_ms);
+        }
 
         if !self.tick_snapshot_in_flight {
             let needs_snapshot = !self.service.list_due_reminders(now_ms).is_empty()
@@ -1734,52 +2000,29 @@ impl DaemonState {
     fn poll_client_reads(&mut self, drop_clients: &mut HashSet<u64>) -> bool {
         let mut did_work = false;
         let mut ready_requests: Vec<(u64, String)> = Vec::new();
+        let mut inbox_lines: Vec<(u64, AgentId, String)> = Vec::new();
         let mut buf = [0_u8; 8192];
 
         for client in &mut self.clients {
-            if client.phase != ClientPhase::ReadingRequest {
-                continue;
-            }
-            if client.accepted_at.elapsed() >= CLIENT_READ_IDLE_TIMEOUT {
-                drop_clients.insert(client.id);
-                continue;
-            }
-            loop {
-                match client.stream.read(&mut buf) {
-                    Ok(0) => {
-                        if client.read_buf.is_empty() {
-                            drop_clients.insert(client.id);
-                        } else {
-                            let line = String::from_utf8_lossy(&client.read_buf).into_owned();
-                            ready_requests.push((client.id, line));
-                            client.phase = ClientPhase::WaitingResponse;
-                        }
-                        break;
-                    }
-                    Ok(n) => {
-                        did_work = true;
-                        client.read_buf.extend_from_slice(&buf[..n]);
-                        if client.read_buf.len() > MAX_REQUEST_LINE_BYTES {
-                            client.queue_response(&RpcResponse::failure(
-                                "request_too_large",
-                                "NDJSON request exceeds maximum size",
-                            ));
-                            break;
-                        }
-                        if let Some(nl_pos) = client.read_buf.iter().position(|b| *b == b'\n') {
-                            let line_bytes: Vec<u8> = client.read_buf.drain(..=nl_pos).collect();
-                            let line = String::from_utf8_lossy(&line_bytes).into_owned();
-                            client.phase = ClientPhase::WaitingResponse;
-                            ready_requests.push((client.id, line));
-                            break;
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        drop_clients.insert(client.id);
-                        break;
-                    }
+            match client.phase {
+                ClientPhase::ReadingRequest => {
+                    did_work |= poll_one_request_client(
+                        client,
+                        &mut buf,
+                        drop_clients,
+                        &mut ready_requests,
+                    );
                 }
+                ClientPhase::InboxStream { agent_id } => {
+                    did_work |= poll_one_inbox_client(
+                        client,
+                        agent_id,
+                        &mut buf,
+                        drop_clients,
+                        &mut inbox_lines,
+                    );
+                }
+                ClientPhase::WaitingResponse | ClientPhase::WritingThenClose => {}
             }
         }
 
@@ -1800,7 +2043,76 @@ impl DaemonState {
                 }
             }
         }
+        for (client_id, agent_id, line) in inbox_lines {
+            did_work = true;
+            self.process_inbox_stream_line(client_id, agent_id, &line);
+        }
         did_work
+    }
+
+    fn process_inbox_stream_line(&mut self, client_id: u64, agent_id: AgentId, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let resp = match serde_json::from_str::<RpcRequest>(trimmed) {
+            Ok(req) if req.method == "inbox_ack" || req.method == "inbox.ack" => {
+                match serde_json::from_value::<InboxAckParams>(req.params) {
+                    Ok(p) => {
+                        let now_ms = Store::now_ms();
+                        match self
+                            .service
+                            .ack_socket_delivery(agent_id, p.delivery_id, now_ms)
+                        {
+                            Ok(val) => {
+                                if let Some(offered) =
+                                    self.offered_socket_deliveries.get_mut(&client_id)
+                                {
+                                    offered.remove(&p.delivery_id);
+                                }
+                                RpcResponse::success(val)
+                            }
+                            Err(err) => RpcResponse::failure(err.code(), err.to_string()),
+                        }
+                    }
+                    Err(err) => RpcResponse::failure("invalid_params", err.to_string()),
+                }
+            }
+            Ok(req) => RpcResponse::failure(
+                "unsupported_stream_method",
+                format!(
+                    "`{}` is not supported on an `inbox.claim` stream; use `inbox.ack`",
+                    req.method
+                ),
+            ),
+            Err(err) => RpcResponse::failure("malformed_request", err.to_string()),
+        };
+        if let Some(client) = self.clients.iter_mut().find(|c| c.id == client_id) {
+            client.queue_stream_value(&resp);
+        }
+    }
+
+    fn cleanup_dropped_clients(&mut self, drop_clients: &HashSet<u64>, now_ms: i64) {
+        let mut closed_waiters = Vec::new();
+        for client in &self.clients {
+            if drop_clients.contains(&client.id) {
+                self.offered_socket_deliveries.remove(&client.id);
+                self.parked_reply_polls.remove(&client.id);
+                if let ClientPhase::InboxStream { agent_id } = client.phase {
+                    closed_waiters.push(agent_id);
+                }
+            }
+        }
+        self.clients.retain(|c| !drop_clients.contains(&c.id));
+        for agent_id in closed_waiters {
+            let still_connected = self
+                .clients
+                .iter()
+                .any(|c| c.phase == (ClientPhase::InboxStream { agent_id }));
+            if !still_connected {
+                self.service.touch_waiter_contact(agent_id, now_ms);
+            }
+        }
     }
 
     fn flush_client_writes(&mut self, drop_clients: &mut HashSet<u64>) -> bool {
@@ -1817,6 +2129,8 @@ impl DaemonState {
                             did_work = true;
                             client.write_pos += n;
                             if client.write_pos >= client.write_buf.len() {
+                                client.write_buf.clear();
+                                client.write_pos = 0;
                                 break;
                             }
                         }
@@ -1834,6 +2148,97 @@ impl DaemonState {
         }
         did_work
     }
+}
+
+fn poll_one_request_client(
+    client: &mut ClientConn,
+    buf: &mut [u8],
+    drop_clients: &mut HashSet<u64>,
+    ready_requests: &mut Vec<(u64, String)>,
+) -> bool {
+    if client.accepted_at.elapsed() >= CLIENT_READ_IDLE_TIMEOUT {
+        drop_clients.insert(client.id);
+        return false;
+    }
+    let mut did_work = false;
+    loop {
+        match client.stream.read(buf) {
+            Ok(0) => {
+                if client.read_buf.is_empty() {
+                    drop_clients.insert(client.id);
+                } else {
+                    let line = String::from_utf8_lossy(&client.read_buf).into_owned();
+                    ready_requests.push((client.id, line));
+                    client.phase = ClientPhase::WaitingResponse;
+                }
+                break;
+            }
+            Ok(n) => {
+                did_work = true;
+                client.read_buf.extend_from_slice(&buf[..n]);
+                if client.read_buf.len() > MAX_REQUEST_LINE_BYTES {
+                    client.queue_response(&RpcResponse::failure(
+                        "request_too_large",
+                        "NDJSON request exceeds maximum size",
+                    ));
+                    break;
+                }
+                if let Some(nl_pos) = client.read_buf.iter().position(|b| *b == b'\n') {
+                    let line_bytes: Vec<u8> = client.read_buf.drain(..=nl_pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes).into_owned();
+                    client.phase = ClientPhase::WaitingResponse;
+                    ready_requests.push((client.id, line));
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => {
+                drop_clients.insert(client.id);
+                break;
+            }
+        }
+    }
+    did_work
+}
+
+fn poll_one_inbox_client(
+    client: &mut ClientConn,
+    agent_id: AgentId,
+    buf: &mut [u8],
+    drop_clients: &mut HashSet<u64>,
+    inbox_lines: &mut Vec<(u64, AgentId, String)>,
+) -> bool {
+    let mut did_work = false;
+    loop {
+        match client.stream.read(buf) {
+            Ok(0) => {
+                drop_clients.insert(client.id);
+                break;
+            }
+            Ok(n) => {
+                did_work = true;
+                client.read_buf.extend_from_slice(&buf[..n]);
+                if client.read_buf.len() > MAX_REQUEST_LINE_BYTES {
+                    drop_clients.insert(client.id);
+                    break;
+                }
+                while let Some(nl_pos) = client.read_buf.iter().position(|b| *b == b'\n') {
+                    let line_bytes: Vec<u8> = client.read_buf.drain(..=nl_pos).collect();
+                    inbox_lines.push((
+                        client.id,
+                        agent_id,
+                        String::from_utf8_lossy(&line_bytes).into_owned(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => {
+                drop_clients.insert(client.id);
+                break;
+            }
+        }
+    }
+    did_work
 }
 
 /// Run the foreground daemon loop until `shutdown` becomes true.
@@ -1881,7 +2286,7 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
         did_work |= state.flush_client_writes(&mut drop_clients);
 
         if !drop_clients.is_empty() {
-            state.clients.retain(|c| !drop_clients.contains(&c.id));
+            state.cleanup_dropped_clients(&drop_clients, Store::now_ms());
         }
 
         if !did_work {

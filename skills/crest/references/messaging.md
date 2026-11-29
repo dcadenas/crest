@@ -37,8 +37,12 @@ Contents: [Method details](#method-details); [Delivery outcomes and holds](#deli
 
   ```sh
   crest ask reviewer --file ./task.md
+  crest ask reviewer --reply-delivery pull --file ./task.md
   crest ask reviewer --remind-after-ms 900000 --file ./urgent.md
   crest ask reviewer --no-remind --file ./whenever.md
+  crest replies-claim <ask-id>
+  crest replies <ask-id> --after 0 [--lease ID] [--timeout 30s]
+  crest replies-ack <ask-id> <message-id> --lease ID
   ```
 
   Envelope written into the target Rex block:
@@ -49,7 +53,9 @@ Contents: [Method details](#method-details); [Delivery outcomes and holds](#deli
   </crest>
   ```
 
-  Default reminder interval is `2700000` ms (45 minutes). Save the returned `message_id` (`5` above) for tracking, cancellation, or `crest ask-info 5`.
+  Default reminder interval is `2700000` ms (45 minutes). Save the returned `message_id` (`5` above) for tracking, cancellation, or `crest ask-info 5`. Use `--reply-delivery pull` (`rex_prompt` callers only) to route replies and owing-side cancellations into an ask-scoped pull sink instead of injecting the waiting Rex block: claim/rotate an exclusive lease via `replies-claim`, non-destructively read/long-poll via `replies --after CURSOR` (up to `60s`), and resolve `final_reply` exact-once via `replies-ack --lease ID` (`stale_lease` on old leases).
+
+  For one-way operator messages without a Rex block, pass `--from-operator` to `crest tell` or `crest start --tell` (`ask` requires an identified agent sender).
 
 - `reply`: answer an active ask (`--final` or `--progress`, never both):
 

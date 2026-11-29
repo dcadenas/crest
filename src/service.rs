@@ -1,5 +1,6 @@
 //! Coordination service wiring SQLite durability with Rex runtime operations.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -7,9 +8,10 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::domain::{
-    AgentId, ClearId, DeliveryId, DeliveryOutcome, IncarnationId, IncarnationState, MessageId,
-    MessageKind, OperationId, OperationOutcome, PlacementMode, RenewId, ReplyDelivery, ScheduleId,
-    SplitDirection, SplitSide, SubmissionEvidence, TimeoutDisposition,
+    AgentId, ClearId, DeliveryId, DeliveryOutcome, DeliveryTransport, IncarnationId,
+    IncarnationState, LeaseId, MessageId, MessageKind, OperationId, OperationOutcome,
+    PlacementMode, RenewId, ReplyDelivery, ScheduleId, SplitDirection, SplitSide,
+    SubmissionEvidence, TimeoutDisposition,
 };
 use crate::envelope;
 use crate::name::{aligned_live_name, is_default_rex_label, valid_crest_name};
@@ -20,6 +22,9 @@ use crate::store::{
     TellScheduleSpec,
 };
 use crate::store_renew::{ClearRecord, RenewClearWork, RenewInjectWork, RenewSpec};
+use crate::store_waiter::{
+    AskPullPollResult, NewAskPullReply, SocketInboxDelivery, WaiterRetireOutcome,
+};
 use crate::test_fault;
 use crate::workspace_trust;
 
@@ -175,6 +180,9 @@ pub struct PreparedRename {
 pub struct PreparedCancel {
     pub updated_json: Value,
     pub delivery: Option<(QueuedDelivery, String)>,
+    pub socket_agent_id: Option<AgentId>,
+    pub pull_ask_id: Option<MessageId>,
+    pub notification_receipt: Option<Value>,
 }
 
 /// Result of preparing `retire`.
@@ -193,11 +201,39 @@ pub enum PreparedRetire {
     },
 }
 
-/// Result of preparing a `tell` (`Immediate` vs `Deferred` delayed/scheduled receipt).
+/// Result of preparing a `tell` (`Immediate` Rex, `SocketInbox`, or `Deferred` delayed/scheduled receipt).
 #[derive(Debug)]
 pub enum PreparedTell {
     Immediate(QueuedDelivery, String),
+    SocketInbox {
+        agent_id: AgentId,
+        response_json: Value,
+    },
     Deferred(Value),
+}
+
+/// Result of preparing an `ask`.
+#[derive(Debug)]
+pub enum PreparedAsk {
+    RexInject(QueuedDelivery, String),
+    SocketInbox {
+        agent_id: AgentId,
+        response_json: Value,
+    },
+}
+
+/// Result of preparing a `reply`.
+#[derive(Debug)]
+pub enum PreparedReply {
+    RexInject(QueuedDelivery, String, MessageId),
+    SocketInbox {
+        agent_id: AgentId,
+        response_json: Value,
+    },
+    AskPull {
+        ask_id: MessageId,
+        response_json: Value,
+    },
 }
 
 /// Result of preparing a standalone backend clear before dispatching Rex I/O.
@@ -263,6 +299,8 @@ struct StartParams {
     no_remind: bool,
     #[serde(default)]
     reply_delivery: ReplyDelivery,
+    #[serde(default)]
+    from_operator: bool,
     #[serde(default = "default_settle_ms")]
     settle_ms: u64,
 }
@@ -386,6 +424,8 @@ struct TellParams {
     recipient_id: Option<AgentId>,
     body: String,
     #[serde(default)]
+    from_operator: bool,
+    #[serde(default)]
     due_in_ms: Option<i64>,
     #[serde(default)]
     due_at_ms: Option<i64>,
@@ -462,6 +502,71 @@ struct AskParams {
     remind_after_ms: Option<i64>,
     #[serde(default)]
     no_remind: bool,
+    #[serde(default)]
+    reply_delivery: ReplyDelivery,
+    #[serde(default)]
+    from_operator: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WaiterRegisterParams {
+    name: String,
+    #[serde(default)]
+    parentless: bool,
+    #[serde(default)]
+    parent_id: Option<AgentId>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct WaiterRetireParams {
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    logical_id: Option<AgentId>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepliesClaimParams {
+    ask_id: MessageId,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepliesPollParams {
+    ask_id: MessageId,
+    after: i64,
+    #[serde(default)]
+    lease_id: Option<LeaseId>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+/// Result of validating and immediately executing `replies.poll`.
+#[derive(Debug, Clone)]
+pub struct PreparedRepliesPoll {
+    pub result: AskPullPollResult,
+    pub caller_id: AgentId,
+    pub ask_id: MessageId,
+    pub after: i64,
+    pub lease_id: Option<LeaseId>,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepliesAckParams {
+    ask_id: MessageId,
+    message_id: MessageId,
+    #[serde(rename = "lease_id")]
+    lease: LeaseId,
+}
+
+#[derive(Debug, Deserialize)]
+struct InboxClaimParams {
+    agent_id: AgentId,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InboxAckParams {
+    pub delivery_id: DeliveryId,
 }
 
 #[derive(Debug, Deserialize)]
@@ -599,6 +704,10 @@ impl CrestService {
                 | "pending"
                 | "notices"
                 | "schedule_list"
+                | "replies_poll"
+                | "replies.poll"
+                | "inbox_claim"
+                | "inbox.claim"
         )
     }
 
@@ -719,8 +828,14 @@ impl CrestService {
                 Some(self.handle_schedule_cancel(&req.caller, &req.params, now_ms))
             }
             "renew_cancel" => Some(self.handle_renew_cancel(&req.caller, &req.params, now_ms)),
+            "waiter_register" => Some(self.handle_waiter_register(&req.params, now_ms)),
+            "replies_claim" => Some(self.handle_replies_claim(&req.caller, &req.params, now_ms)),
+            "replies_ack" => Some(self.handle_replies_ack(&req.caller, &req.params, now_ms)),
             "session_report" | "renew" | "clear" | "who" | "recover" | "adopt" | "start"
-            | "handoff" | "rename" | "tell" | "ask" | "reply" | "cancel" | "retire" => None,
+            | "handoff" | "rename" | "tell" | "ask" | "reply" | "cancel" | "retire"
+            | "waiter_retire" | "replies_poll" | "replies.poll" | "inbox_claim" | "inbox.claim" => {
+                None
+            }
             other => Some(Err(ServiceError::Invalid {
                 code: "unknown_method",
                 message: format!("unknown Crest method `{other}`"),
@@ -1086,8 +1201,26 @@ impl CrestService {
                 code: "missing_body",
                 message: "--tell/--ask requires a message body (--body, --file, or --stdin)".into(),
             })?;
+        if kind == MessageKind::Ask && p.from_operator {
+            return Err(ServiceError::Invalid {
+                code: "sender_required",
+                message: "start --ask cannot use --from-operator; asks require an agent sender"
+                    .into(),
+            });
+        }
         let sender = if kind == MessageKind::Ask {
-            Some(self.resolve_required_caller(caller)?)
+            let rec = self.resolve_required_caller(caller)?;
+            if p.reply_delivery == ReplyDelivery::Pull
+                && rec.delivery_transport == DeliveryTransport::SocketInbox
+            {
+                return Err(ServiceError::Invalid {
+                    code: "invalid_reply_delivery",
+                    message: "socket_inbox agents cannot request --reply-delivery pull".into(),
+                });
+            }
+            Some(rec)
+        } else if p.from_operator {
+            None
         } else {
             self.resolve_optional_caller(caller)?
         };
@@ -1569,7 +1702,11 @@ impl CrestService {
     ) -> Result<PreparedTell, ServiceError> {
         let p: TellParams = parse_params(params)?;
         validate_tell_timing(&p)?;
-        let sender = self.resolve_optional_caller(caller)?;
+        let sender = if p.from_operator {
+            None
+        } else {
+            self.resolve_optional_caller(caller)?
+        };
         let sender_name = sender
             .as_ref()
             .map_or_else(|| "operator".to_string(), |a| a.public_name.clone());
@@ -1645,6 +1782,18 @@ impl CrestService {
                     .map_err(|e| e.to_string())
             },
         )?;
+        if recipient.delivery_transport == DeliveryTransport::SocketInbox {
+            return Ok(PreparedTell::SocketInbox {
+                agent_id: recipient.agent_id,
+                response_json: json!({
+                    "message_id": queued.message_id,
+                    "delivery_id": queued.delivery_id,
+                    "recipient": recipient.public_name,
+                    "delivery_transport": "socket_inbox",
+                    "outcome": "queued",
+                }),
+            });
+        }
         let item = self.load_queued_or_err(queued.delivery_id)?;
         Ok(PreparedTell::Immediate(item, recipient.public_name))
     }
@@ -1659,9 +1808,23 @@ impl CrestService {
         caller: &CallerContext,
         params: &Value,
         now_ms: i64,
-    ) -> Result<(QueuedDelivery, String), ServiceError> {
+    ) -> Result<PreparedAsk, ServiceError> {
         let p: AskParams = parse_params(params)?;
+        if p.from_operator {
+            return Err(ServiceError::Invalid {
+                code: "sender_required",
+                message: "ask cannot use --from-operator; asks require an agent sender".into(),
+            });
+        }
         let sender = self.resolve_required_caller(caller)?;
+        if p.reply_delivery == ReplyDelivery::Pull
+            && sender.delivery_transport == DeliveryTransport::SocketInbox
+        {
+            return Err(ServiceError::Invalid {
+                code: "invalid_reply_delivery",
+                message: "socket_inbox agents cannot request --reply-delivery pull".into(),
+            });
+        }
         let recipient = self.resolve_target(p.recipient.as_deref(), p.recipient_id)?;
 
         let remind_interval = if p.no_remind {
@@ -1682,7 +1845,7 @@ impl CrestService {
                 reply_to_message_id: None,
                 body: &p.body,
                 remind_interval_ms: remind_interval,
-                reply_delivery: ReplyDelivery::Inject,
+                reply_delivery: p.reply_delivery,
                 now_ms,
             },
             |msg_id| {
@@ -1690,8 +1853,21 @@ impl CrestService {
                     .map_err(|e| e.to_string())
             },
         )?;
+        if recipient.delivery_transport == DeliveryTransport::SocketInbox {
+            return Ok(PreparedAsk::SocketInbox {
+                agent_id: recipient.agent_id,
+                response_json: json!({
+                    "message_id": queued.message_id,
+                    "delivery_id": queued.delivery_id,
+                    "recipient": recipient.public_name,
+                    "delivery_transport": "socket_inbox",
+                    "reply_delivery": p.reply_delivery,
+                    "outcome": "queued",
+                }),
+            });
+        }
         let item = self.load_queued_or_err(queued.delivery_id)?;
-        Ok((item, recipient.public_name))
+        Ok(PreparedAsk::RexInject(item, recipient.public_name))
     }
 
     /// Persist a `reply` (`--progress` or `--final`) before dispatching Rex I/O.
@@ -1704,7 +1880,7 @@ impl CrestService {
         caller: &CallerContext,
         params: &Value,
         now_ms: i64,
-    ) -> Result<(QueuedDelivery, String, MessageId), ServiceError> {
+    ) -> Result<PreparedReply, ServiceError> {
         let p: ReplyParams = parse_params(params)?;
         if p.progress == p.r#final {
             return Err(ServiceError::Invalid {
@@ -1730,13 +1906,17 @@ impl CrestService {
             });
         }
 
+        let ask_str = ob.ask_message_id.to_string();
+        if ob.reply_delivery == ReplyDelivery::Pull {
+            return self.prepare_ask_pull_reply(&ob, &sender, p.r#final, &p.body, now_ms);
+        }
+
         let recipient = self.store.resolve_by_id(ob.waiting_agent_id, true)?;
         let kind = if p.r#final {
             MessageKind::FinalReply
         } else {
             MessageKind::ProgressReply
         };
-        let ask_str = ob.ask_message_id.to_string();
 
         let queued = self.store.create_message_and_delivery(
             NewMessageSpec {
@@ -1760,8 +1940,73 @@ impl CrestService {
                 }
             },
         )?;
+        if recipient.delivery_transport == DeliveryTransport::SocketInbox {
+            let updated = self.store.get_obligation(ob.ask_message_id)?;
+            return Ok(PreparedReply::SocketInbox {
+                agent_id: recipient.agent_id,
+                response_json: json!({
+                    "receipt": {
+                        "delivery_id": queued.delivery_id,
+                        "message_id": queued.message_id,
+                        "recipient": recipient.public_name,
+                        "delivery_transport": "socket_inbox",
+                        "outcome": "queued",
+                    },
+                    "obligation_state": updated.state,
+                }),
+            });
+        }
         let item = self.load_queued_or_err(queued.delivery_id)?;
-        Ok((item, recipient.public_name, ob.ask_message_id))
+        Ok(PreparedReply::RexInject(
+            item,
+            recipient.public_name,
+            ob.ask_message_id,
+        ))
+    }
+
+    fn prepare_ask_pull_reply(
+        &mut self,
+        ob: &ObligationRecord,
+        sender: &AgentRecord,
+        is_final: bool,
+        body: &str,
+        now_ms: i64,
+    ) -> Result<PreparedReply, ServiceError> {
+        let recipient = self.store.resolve_by_id(ob.waiting_agent_id, false)?;
+        let ask_str = ob.ask_message_id.to_string();
+        let preview_env = if is_final {
+            envelope::render_final(&sender.public_name, &ask_str, "pull", body)
+        } else {
+            envelope::render_progress(&sender.public_name, &ask_str, "pull", body)
+        }
+        .map_err(|e| ServiceError::Invalid {
+            code: "envelope_error",
+            message: e.to_string(),
+        })?;
+        let (message_id, delivery_id, seq, state) =
+            self.store.create_ask_pull_reply(NewAskPullReply {
+                ask_id: ob.ask_message_id,
+                sender_agent_id: sender.agent_id,
+                waiting_agent: &recipient,
+                is_final,
+                body,
+                envelope_text: &preview_env,
+                now_ms,
+            })?;
+        Ok(PreparedReply::AskPull {
+            ask_id: ob.ask_message_id,
+            response_json: json!({
+                "receipt": {
+                    "delivery_id": delivery_id,
+                    "message_id": message_id,
+                    "recipient": recipient.public_name,
+                    "delivery_transport": "ask_pull",
+                    "outcome": "queued",
+                    "seq": seq,
+                },
+                "obligation_state": state,
+            }),
+        })
     }
 
     /// Format the `reply` RPC response once delivery finishes.
@@ -1798,9 +2043,25 @@ impl CrestService {
             self.store
                 .cancel_obligation(p.ask_id, caller_rec.agent_id, &p.reason, now_ms)?;
 
-        let delivery = if let Ok(counterparty) = self.store.resolve_by_id(counterparty_id, true) {
+        let waiting_cancelled = caller_rec.agent_id == updated.waiting_agent_id;
+        if updated.reply_delivery == ReplyDelivery::Pull && !waiting_cancelled {
+            return Ok(PreparedCancel {
+                updated_json: serde_json::to_value(updated).unwrap_or(Value::Null),
+                delivery: None,
+                socket_agent_id: None,
+                pull_ask_id: Some(p.ask_id),
+                notification_receipt: Some(json!({
+                    "delivery_transport": "ask_pull",
+                    "outcome": "queued",
+                })),
+            });
+        }
+
+        let mut delivery = None;
+        let mut socket_agent_id = None;
+        let mut notification_receipt = None;
+        if let Ok(counterparty) = self.store.resolve_by_id(counterparty_id, true) {
             let ask_str = updated.ask_message_id.to_string();
-            let waiting_cancelled = caller_rec.agent_id == updated.waiting_agent_id;
             let queued = self.store.create_message_and_delivery(
                 NewMessageSpec {
                     kind: MessageKind::SystemCancellation,
@@ -1829,15 +2090,27 @@ impl CrestService {
                     .map_err(|e| e.to_string())
                 },
             )?;
-            let item = self.load_queued_or_err(queued.delivery_id)?;
-            Some((item, counterparty.public_name))
-        } else {
-            None
-        };
+            if counterparty.delivery_transport == DeliveryTransport::SocketInbox {
+                socket_agent_id = Some(counterparty.agent_id);
+                notification_receipt = Some(json!({
+                    "message_id": queued.message_id,
+                    "delivery_id": queued.delivery_id,
+                    "recipient": counterparty.public_name,
+                    "delivery_transport": "socket_inbox",
+                    "outcome": "queued",
+                }));
+            } else {
+                let item = self.load_queued_or_err(queued.delivery_id)?;
+                delivery = Some((item, counterparty.public_name));
+            }
+        }
 
         Ok(PreparedCancel {
             updated_json: serde_json::to_value(updated).unwrap_or(Value::Null),
             delivery,
+            socket_agent_id,
+            pull_ask_id: None,
+            notification_receipt,
         })
     }
 
@@ -2168,7 +2441,9 @@ impl CrestService {
             let reason = ob
                 .cancellation_reason
                 .unwrap_or_else(|| "party no longer running".into());
-            if let Some(waiter) = wait_rec {
+            if let Some(waiter) = wait_rec
+                && ob.reply_delivery != ReplyDelivery::Pull
+            {
                 let _ = self.store.create_message_and_delivery(
                     NewMessageSpec {
                         kind: MessageKind::SystemCancellation,
@@ -2796,6 +3071,184 @@ impl CrestService {
         let p: NoticesParams = parse_params_or_default(params)?;
         let notices = self.store.list_notices(p.limit)?;
         Ok(json!({ "notices": notices }))
+    }
+
+    fn handle_waiter_register(
+        &mut self,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        let p: WaiterRegisterParams = parse_params(params)?;
+        let rec = self
+            .store
+            .register_waiter(&p.name, p.parent_id, p.parentless, now_ms)?;
+        Ok(serde_json::to_value(rec).unwrap_or(Value::Null))
+    }
+
+    /// Retire a `socket_inbox` waiter and return owing-side cancellation work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on missing/invalid/ambiguous target or SQLite error.
+    pub fn handle_waiter_retire(
+        &mut self,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<WaiterRetireOutcome, ServiceError> {
+        let p: WaiterRetireParams = parse_params(params)?;
+        let agent = match (p.target.as_deref(), p.logical_id) {
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(ServiceError::Invalid {
+                    code: "invalid_target",
+                    message: "waiter-retire requires exactly one of <alias> or --logical-id".into(),
+                });
+            }
+            (Some(alias), None) => self.store.resolve_ready_by_name(alias)?,
+            (None, Some(id)) => self.store.resolve_by_id(id, false)?,
+        };
+        Ok(self.store.retire_waiter(agent.agent_id, now_ms)?)
+    }
+
+    fn handle_replies_claim(
+        &mut self,
+        caller: &CallerContext,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        let p: RepliesClaimParams = parse_params(params)?;
+        let caller_rec = self.resolve_pull_caller(caller)?;
+        let res = self
+            .store
+            .claim_ask_pull_lease(p.ask_id, caller_rec.agent_id, now_ms)?;
+        Ok(serde_json::to_value(res).unwrap_or(Value::Null))
+    }
+
+    /// Parse & execute `replies.poll`; returns [`PreparedRepliesPoll`] so the daemon can park long-polls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on bad params, unauthorized caller, stale lease, or non-pull ask.
+    pub fn prepare_replies_poll(
+        &self,
+        caller: &CallerContext,
+        params: &Value,
+    ) -> Result<PreparedRepliesPoll, ServiceError> {
+        let p: RepliesPollParams = parse_params(params)?;
+        let timeout_ms = p.timeout_ms.unwrap_or(0).min(60_000);
+        let caller_rec = self.resolve_pull_caller(caller)?;
+        let result =
+            self.store
+                .poll_ask_pull_events(p.ask_id, caller_rec.agent_id, p.after, p.lease_id)?;
+        Ok(PreparedRepliesPoll {
+            result,
+            caller_id: caller_rec.agent_id,
+            ask_id: p.ask_id,
+            after: p.after,
+            lease_id: p.lease_id,
+            timeout_ms,
+        })
+    }
+
+    /// Re-run `ask_pull_events` poll for an already authorized caller (used to wake long-polls).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on stale lease or SQLite error.
+    pub fn poll_ask_pull_events(
+        &self,
+        ask_id: MessageId,
+        caller_id: AgentId,
+        after: i64,
+        lease_id: Option<LeaseId>,
+    ) -> Result<AskPullPollResult, ServiceError> {
+        Ok(self
+            .store
+            .poll_ask_pull_events(ask_id, caller_id, after, lease_id)?)
+    }
+
+    fn handle_replies_ack(
+        &mut self,
+        caller: &CallerContext,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        let p: RepliesAckParams = parse_params(params)?;
+        let caller_rec = self.resolve_pull_caller(caller)?;
+        let res = self.store.ack_ask_pull_event(
+            p.ask_id,
+            p.message_id,
+            p.lease,
+            caller_rec.agent_id,
+            now_ms,
+        )?;
+        Ok(serde_json::to_value(res).unwrap_or(Value::Null))
+    }
+
+    /// Parse & validate `inbox.claim` and mark waiter contact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] if `agent_id` is not an active `socket_inbox` waiter.
+    pub fn claim_socket_inbox(
+        &mut self,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<AgentRecord, ServiceError> {
+        let p: InboxClaimParams = parse_params(params)?;
+        Ok(self.store.claim_socket_inbox(p.agent_id, now_ms)?)
+    }
+
+    /// Touch last-contact timestamp for `agent_id`.
+    pub fn touch_waiter_contact(&mut self, agent_id: AgentId, now_ms: i64) {
+        let _ = self.store.touch_waiter_contact(agent_id, now_ms);
+    }
+
+    /// Fetch due queued `socket_inbox` deliveries for `agent_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite error.
+    pub fn list_due_socket_deliveries(
+        &self,
+        agent_id: AgentId,
+        now_ms: i64,
+    ) -> Result<Vec<SocketInboxDelivery>, ServiceError> {
+        Ok(self.store.list_due_socket_deliveries(agent_id, now_ms)?)
+    }
+
+    /// Acknowledge a queued `socket_inbox` delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] if delivery does not match waiter or SQLite fails.
+    pub fn ack_socket_delivery(
+        &mut self,
+        agent_id: AgentId,
+        delivery_id: DeliveryId,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        Ok(self
+            .store
+            .ack_socket_delivery(agent_id, delivery_id, now_ms)?)
+    }
+
+    /// Auto-retire disconnected `socket_inbox` waiters past `grace_ms`.
+    pub fn sweep_expired_waiters(
+        &mut self,
+        connected: &HashSet<AgentId>,
+        grace_ms: i64,
+        now_ms: i64,
+    ) -> Vec<WaiterRetireOutcome> {
+        self.store
+            .sweep_expired_waiters(connected, grace_ms, now_ms)
+            .unwrap_or_default()
+    }
+
+    fn resolve_pull_caller(&self, caller: &CallerContext) -> Result<AgentRecord, ServiceError> {
+        if let Some(id) = caller.sender_id {
+            return Ok(self.store.resolve_by_id(id, false)?);
+        }
+        self.resolve_required_caller(caller)
     }
 
     fn resolve_or_derive_name(

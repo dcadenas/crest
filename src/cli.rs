@@ -185,6 +185,11 @@ fn dispatch_subcommand(sub: &str, tail: &[String]) -> Result<(&'static str, Valu
         "clear" => Ok(("clear", parse_clear(tail)?)),
         "renew" => Ok(("renew", parse_renew(tail)?)),
         "renew-cancel" => Ok(("renew_cancel", parse_renew_cancel(tail)?)),
+        "waiter-register" => Ok(("waiter_register", parse_waiter_register(tail)?)),
+        "waiter-retire" => Ok(("waiter_retire", parse_waiter_retire(tail)?)),
+        "replies-claim" => Ok(("replies_claim", parse_replies_claim(tail)?)),
+        "replies" => Ok(("replies_poll", parse_replies(tail)?)),
+        "replies-ack" => Ok(("replies_ack", parse_replies_ack(tail)?)),
         "notices" => Ok(("notices", parse_notices(tail)?)),
         "recover" => Ok(("recover", json!({}))),
         other => Err(CliError::Usage(format!(
@@ -325,8 +330,14 @@ fn send_rpc(socket_path: &Path, request: &RpcRequest) -> Result<RpcResponse, Cli
         path: socket_path.display().to_string(),
         source,
     })?;
+    let extra_wait_ms = request
+        .params
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .map_or(0, |ms| ms.min(60_000) + 10_000);
+    let read_timeout = Duration::from_millis(extra_wait_ms.max(30_000));
     stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
+        .set_read_timeout(Some(read_timeout))
         .map_err(|source| CliError::Transport {
             path: socket_path.display().to_string(),
             source,
@@ -440,6 +451,8 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
     let mut body = BodySource::default();
     let mut remind_after_ms: Option<i64> = None;
     let mut no_remind = false;
+    let mut reply_delivery: Option<String> = None;
+    let mut from_operator = false;
     let mut settle_ms: u64 = 500;
     let mut backend_args = Vec::new();
 
@@ -566,6 +579,17 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
                 );
             }
             "--no-remind" => no_remind = true,
+            "--reply-delivery" => {
+                i += 1;
+                let val = take_arg(args, i, "--reply-delivery")?;
+                if val != "inject" && val != "pull" {
+                    return Err(CliError::Usage(format!(
+                        "--reply-delivery must be inject or pull, not `{val}`"
+                    )));
+                }
+                reply_delivery = Some(val);
+            }
+            "--from-operator" => from_operator = true,
             "--settle-ms" => {
                 i += 1;
                 let raw = take_arg(args, i, "--settle-ms")?;
@@ -591,6 +615,22 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
     if parentless && parent_id.is_some() {
         return Err(CliError::Usage(
             "specify either --parentless or --parent-id, not both".into(),
+        ));
+    }
+
+    if reply_delivery.is_some() && initial_kind.as_deref() != Some("ask") {
+        return Err(CliError::Usage(
+            "start --reply-delivery is only valid with --ask".into(),
+        ));
+    }
+    if from_operator && initial_kind.as_deref() == Some("ask") {
+        return Err(CliError::Usage(
+            "start --ask cannot use --from-operator; asks require an agent sender".into(),
+        ));
+    }
+    if from_operator && initial_kind.is_none() {
+        return Err(CliError::Usage(
+            "start --from-operator requires --tell".into(),
         ));
     }
 
@@ -635,6 +675,8 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
         "initial_body": initial_body,
         "remind_after_ms": remind_after_ms,
         "no_remind": no_remind,
+        "reply_delivery": reply_delivery.unwrap_or_else(|| "inject".to_string()),
+        "from_operator": from_operator,
         "settle_ms": settle_ms,
     }))
 }
@@ -954,6 +996,7 @@ fn parse_tell(args: &[String]) -> Result<Value, CliError> {
     let mut recipient: Option<String> = None;
     let mut recipient_id: Option<AgentId> = None;
     let mut body = BodySource::default();
+    let mut from_operator = false;
     let mut due_in_ms: Option<i64> = None;
     let mut due_at_ms: Option<i64> = None;
     let mut every_ms: Option<i64> = None;
@@ -968,6 +1011,12 @@ fn parse_tell(args: &[String]) -> Result<Value, CliError> {
                     raw.parse::<AgentId>()
                         .map_err(|e| CliError::Usage(e.to_string()))?,
                 );
+            }
+            "--from-operator" => from_operator = true,
+            "--reply-delivery" => {
+                return Err(CliError::Usage(
+                    "tell does not accept --reply-delivery".into(),
+                ));
             }
             "--due-in" => {
                 if due_in_ms.is_some() || due_at_ms.is_some() {
@@ -1037,6 +1086,7 @@ fn parse_tell(args: &[String]) -> Result<Value, CliError> {
         "recipient": recipient,
         "recipient_id": recipient_id,
         "body": body_text,
+        "from_operator": from_operator,
         "due_in_ms": due_in_ms,
         "due_at_ms": due_at_ms,
         "every_ms": every_ms,
@@ -1141,6 +1191,7 @@ fn parse_ask(args: &[String]) -> Result<Value, CliError> {
     let mut body = BodySource::default();
     let mut remind_after_ms: Option<i64> = None;
     let mut no_remind = false;
+    let mut reply_delivery = "inject".to_string();
 
     let mut i = 0;
     while i < args.len() {
@@ -1162,6 +1213,21 @@ fn parse_ask(args: &[String]) -> Result<Value, CliError> {
                 );
             }
             "--no-remind" => no_remind = true,
+            "--reply-delivery" => {
+                i += 1;
+                let val = take_arg(args, i, "--reply-delivery")?;
+                if val != "inject" && val != "pull" {
+                    return Err(CliError::Usage(format!(
+                        "--reply-delivery must be inject or pull, not `{val}`"
+                    )));
+                }
+                reply_delivery = val;
+            }
+            "--from-operator" => {
+                return Err(CliError::Usage(
+                    "ask cannot use --from-operator; asks require an agent sender".into(),
+                ));
+            }
             "--body" => {
                 i += 1;
                 body.set_inline(take_arg(args, i, "--body")?)?;
@@ -1189,6 +1255,7 @@ fn parse_ask(args: &[String]) -> Result<Value, CliError> {
         "body": body_text,
         "remind_after_ms": remind_after_ms,
         "no_remind": no_remind,
+        "reply_delivery": reply_delivery,
     }))
 }
 
@@ -1621,6 +1688,222 @@ fn parse_renew_due_flag(
     Ok(())
 }
 
+fn parse_waiter_register(args: &[String]) -> Result<Value, CliError> {
+    let mut name: Option<String> = None;
+    let mut parentless = false;
+    let mut parent_id: Option<AgentId> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                i += 1;
+                name = Some(take_arg(args, i, "--name")?);
+            }
+            "--parentless" => parentless = true,
+            "--parent-id" => {
+                i += 1;
+                let raw = take_arg(args, i, "--parent-id")?;
+                parent_id = Some(
+                    raw.parse::<AgentId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `waiter-register` arg `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let name = name.ok_or_else(|| CliError::Usage("waiter-register requires --name".into()))?;
+    if parentless == parent_id.is_some() {
+        return Err(CliError::Usage(
+            "waiter-register requires exactly one of --parentless or --parent-id".into(),
+        ));
+    }
+    Ok(json!({
+        "name": name,
+        "parentless": parentless,
+        "parent_id": parent_id,
+    }))
+}
+
+fn parse_waiter_retire(args: &[String]) -> Result<Value, CliError> {
+    let mut target: Option<String> = None;
+    let mut logical_id: Option<AgentId> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--logical-id" => {
+                i += 1;
+                let raw = take_arg(args, i, "--logical-id")?;
+                logical_id = Some(
+                    raw.parse::<AgentId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `waiter-retire` flag `{other}`"
+                )));
+            }
+            pos if target.is_none() => target = Some(pos.to_string()),
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `waiter-retire` arg `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    if target.is_some() == logical_id.is_some() {
+        return Err(CliError::Usage(
+            "waiter-retire requires exactly one of <alias> or --logical-id".into(),
+        ));
+    }
+    Ok(json!({
+        "target": target,
+        "logical_id": logical_id,
+    }))
+}
+
+fn parse_replies_claim(args: &[String]) -> Result<Value, CliError> {
+    let [ask_raw] = args else {
+        return Err(CliError::Usage(
+            "replies-claim requires exactly one <ASK_ID>".into(),
+        ));
+    };
+    let ask_id = ask_raw
+        .parse::<MessageId>()
+        .map_err(|e| CliError::Usage(e.to_string()))?;
+    Ok(json!({ "ask_id": ask_id }))
+}
+
+fn parse_replies(args: &[String]) -> Result<Value, CliError> {
+    let mut ask_id: Option<MessageId> = None;
+    let mut after: Option<i64> = None;
+    let mut lease_id: Option<crate::domain::LeaseId> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--after" => {
+                i += 1;
+                let raw = take_arg(args, i, "--after")?;
+                let cursor: i64 = raw
+                    .parse()
+                    .map_err(|_| CliError::Usage(format!("invalid --after cursor `{raw}`")))?;
+                if cursor < 0 {
+                    return Err(CliError::Usage("--after cursor must be >= 0".into()));
+                }
+                after = Some(cursor);
+            }
+            "--lease" => {
+                i += 1;
+                let raw = take_arg(args, i, "--lease")?;
+                lease_id = Some(
+                    raw.parse()
+                        .map_err(|e: crate::domain::DomainError| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--timeout" => {
+                i += 1;
+                let raw = take_arg(args, i, "--timeout")?;
+                let ms = if raw == "0" || raw == "0s" {
+                    0
+                } else {
+                    let parsed = parse_duration_ms(&raw)?;
+                    if parsed > 60_000 {
+                        return Err(CliError::Usage(
+                            "replies --timeout must be at most 60s".into(),
+                        ));
+                    }
+                    u64::try_from(parsed).unwrap_or(60_000)
+                };
+                timeout_ms = Some(ms);
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `replies` flag `{other}`"
+                )));
+            }
+            pos if ask_id.is_none() => {
+                ask_id = Some(
+                    pos.parse::<MessageId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `replies` arg `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let ask_id = ask_id.ok_or_else(|| CliError::Usage("replies requires <ASK_ID>".into()))?;
+    let after = after.ok_or_else(|| CliError::Usage("replies requires --after CURSOR".into()))?;
+    Ok(json!({
+        "ask_id": ask_id,
+        "after": after,
+        "lease_id": lease_id,
+        "timeout_ms": timeout_ms,
+    }))
+}
+
+fn parse_replies_ack(args: &[String]) -> Result<Value, CliError> {
+    let mut ask_id: Option<MessageId> = None;
+    let mut message_id: Option<MessageId> = None;
+    let mut lease_id: Option<crate::domain::LeaseId> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lease" => {
+                i += 1;
+                let raw = take_arg(args, i, "--lease")?;
+                lease_id = Some(
+                    raw.parse()
+                        .map_err(|e: crate::domain::DomainError| CliError::Usage(e.to_string()))?,
+                );
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `replies-ack` flag `{other}`"
+                )));
+            }
+            pos if ask_id.is_none() => {
+                ask_id = Some(
+                    pos.parse::<MessageId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            pos if message_id.is_none() => {
+                message_id = Some(
+                    pos.parse::<MessageId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `replies-ack` arg `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let ask_id = ask_id.ok_or_else(|| CliError::Usage("replies-ack requires <ASK_ID>".into()))?;
+    let message_id =
+        message_id.ok_or_else(|| CliError::Usage("replies-ack requires <MESSAGE_ID>".into()))?;
+    let lease_id =
+        lease_id.ok_or_else(|| CliError::Usage("replies-ack requires --lease ID".into()))?;
+    Ok(json!({
+        "ask_id": ask_id,
+        "message_id": message_id,
+        "lease_id": lease_id,
+    }))
+}
+
 fn parse_renew_cancel(args: &[String]) -> Result<Value, CliError> {
     let mut renew_id: Option<crate::domain::RenewId> = None;
     let mut reason: Option<String> = None;
@@ -1772,7 +2055,7 @@ fn help_text() -> &'static str {
         "        [--logical-id ID] [--requested-model M] [--requested-provider P] [--requested-effort E]\n",
         "        [--placement split|window|detached] [--split-direction horizontal|vertical]\n",
         "        [--split-side before|after] [--anchor-block ID|--window-id ID] [--ratio F] [--focus]\n",
-        "        [(--tell|--ask) (--body TEXT|--file PATH|--stdin)] [-- arg...]\n",
+        "        [(--tell|--ask) (--body TEXT|--file PATH|--stdin)] [--reply-delivery inject|pull] [--from-operator] [-- arg...]\n",
         "  handoff --replace INCARNATION-ID|ALIAS <start flags...>\n",
         "  adopt [--name N] [--backend B] [--logical-id ID] [--parentless|--parent-id ID]\n",
         "  rename [ALIAS] --name NEW-NAME\n",
@@ -1782,11 +2065,11 @@ fn help_text() -> &'static str {
         "  name-info <ALIAS>\n",
         "  attribution [ALIAS | --rex-block ID | --agent-id ID | --incarnation-id ID] [--refresh]\n",
         "  report [--live] [--active]\n",
-        "  tell <TARGET> (--body TEXT | --file PATH | --stdin)\n",
+        "  tell <TARGET> (--body TEXT | --file PATH | --stdin) [--from-operator]\n",
         "       [--due-in DUR | --due-at RFC3339 | --due-at-ms MS] [--every DUR]\n",
         "  schedules [--agent NAME | --agent-id ID] [--all]\n",
         "  schedule-cancel (<SCHEDULE_ID> | --delivery-id ID) --reason TEXT\n",
-        "  ask <TARGET> (--body TEXT | --file PATH | --stdin) [--remind-after-ms MS | --no-remind]\n",
+        "  ask <TARGET> (--body TEXT | --file PATH | --stdin) [--reply-delivery inject|pull] [--remind-after-ms MS | --no-remind]\n",
         "  reply <ASK_ID> (--progress | --final) (--body TEXT | --file PATH | --stdin)\n",
         "  ask-info <ASK_ID>\n",
         "  pending [--agent NAME | --mine]\n",
@@ -1799,6 +2082,11 @@ fn help_text() -> &'static str {
         "  renew [--agent-id ID --incarnation-id ID] --prepare-prompt TEXT --prompt TEXT\n",
         "        --on-timeout abort|proceed [--prepare-timeout DUR] [--due-in DUR|--due-at RFC3339|--due-at-ms MS] [--every DUR]\n",
         "  renew-cancel <RENEW_ID> --reason TEXT\n",
+        "  waiter-register --name NAME (--parentless | --parent-id ID)\n",
+        "  waiter-retire (<ALIAS> | --logical-id ID)\n",
+        "  replies-claim <ASK_ID>\n",
+        "  replies <ASK_ID> --after CURSOR [--lease ID] [--timeout DUR]\n",
+        "  replies-ack <ASK_ID> <MESSAGE_ID> --lease ID\n",
         "  notice (--body TEXT | --file PATH | --stdin)\n",
         "  notices [--limit N]\n",
         "  recover\n"
