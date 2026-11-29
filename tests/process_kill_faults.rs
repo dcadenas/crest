@@ -316,3 +316,293 @@ fn kill_after_rename_write_recovers_and_commits_new_name_from_rex() {
     assert_eq!(agents[0]["public_name"], "worker-renamed");
     assert_eq!(agents[0]["incarnation_state"], "ready");
 }
+
+fn run_crest_ok(daemon: &DaemonProcess, env: &[(&str, &str)], args: &[&str]) {
+    let (ok, _, err) = run_crest(daemon, env, args);
+    assert!(ok, "crest {args:?} failed: {err}");
+}
+
+fn spawn_clear_bg(daemon: &DaemonProcess, target: &str) -> thread::JoinHandle<bool> {
+    let sock = daemon.socket_path.clone();
+    let rec = daemon.receipt_path.clone();
+    let name = target.to_string();
+    thread::spawn(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_crest"))
+            .arg("--socket")
+            .arg(&sock)
+            .env("CREST_RECEIPT_PATH", &rec)
+            .args(["clear", &name])
+            .output()
+            .expect("crest clear")
+            .status
+            .success()
+    })
+}
+
+fn wait_first_pending_ask(daemon: &DaemonProcess, env: &[(&str, &str)]) -> String {
+    for _ in 0..35 {
+        let (_, pending_out, _) = run_crest(daemon, env, &["pending", "--mine"]);
+        let v: Value = serde_json::from_str(&pending_out).expect("pending json");
+        if let Some(id) = v["obligations"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|o| o["ask_message_id"].as_i64())
+        {
+            return id.to_string();
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for pending ask");
+}
+
+fn wait_until_fault(mut pred: impl FnMut() -> bool, msg: &str) {
+    for _ in 0..35 {
+        if pred() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(pred(), "{msg}");
+}
+
+fn prepare_worker_for_clear_fault(daemon: &DaemonProcess, worker_env: &[(&str, &str)]) {
+    run_crest_ok(
+        daemon,
+        worker_env,
+        &["adopt", "--name", "worker", "--backend", "claude"],
+    );
+    run_crest_ok(
+        daemon,
+        worker_env,
+        &[
+            "session-report",
+            "--session-id",
+            "s1",
+            "--backend",
+            "claude",
+        ],
+    );
+    run_crest_ok(
+        daemon,
+        worker_env,
+        &[
+            "renew",
+            "--prepare-prompt",
+            "save",
+            "--prompt",
+            "resume once after kill",
+            "--on-timeout",
+            "abort",
+        ],
+    );
+    let prep_id = wait_first_pending_ask(daemon, worker_env);
+    run_crest_ok(
+        daemon,
+        worker_env,
+        &["reply", &prep_id, "--final", "--body", "go"],
+    );
+}
+
+#[test]
+fn kill_after_renew_clear_write_finishes_resume_once_after_rotation() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let fault_sock = dir.path().join("fault.sock");
+    let fault_listener = UnixListener::bind(&fault_sock).expect("bind fault sock");
+    let mut daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        Some("daemon_bound,clear_after_write_before_response"),
+        Some(&fault_sock),
+        &["--clear-settle-ms", "30"],
+    );
+    release_fault(accept_fault(&fault_listener, "daemon_bound"));
+    daemon.wait_socket_ready();
+
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    prepare_worker_for_clear_fault(&daemon, &worker_env);
+
+    let _paused = accept_fault(&fault_listener, "clear_after_write_before_response");
+    daemon.child.kill().expect("sigkill after clear write");
+    let _ = daemon.child.wait();
+    assert_eq!(
+        rex.pastes("block:worker")
+            .iter()
+            .filter(|p| *p == "/clear")
+            .count(),
+        1
+    );
+
+    let daemon2 = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        None,
+        None,
+        &["--clear-settle-ms", "30"],
+    );
+    daemon2.wait_socket_ready();
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        rex.pastes("block:worker")
+            .iter()
+            .filter(|p| *p == "/clear")
+            .count(),
+        1
+    );
+    assert!(
+        !rex.pastes("block:worker")
+            .iter()
+            .any(|p| p.contains("<crest-system renew=") && p.contains("resume once after kill"))
+    );
+
+    run_crest_ok(
+        &daemon2,
+        &worker_env,
+        &[
+            "session-report",
+            "--session-id",
+            "s2",
+            "--backend",
+            "claude",
+        ],
+    );
+    wait_until_fault(
+        || {
+            rex.pastes("block:worker")
+                .iter()
+                .any(|p| p.contains("<crest-system renew=") && p.contains("resume once after kill"))
+        },
+        "recovered renew should inject resume prompt once after rotation",
+    );
+    assert_eq!(
+        rex.pastes("block:worker")
+            .iter()
+            .filter(|p| p.contains("<crest-system renew="))
+            .count(),
+        1
+    );
+    assert_eq!(
+        rex.pastes("block:worker")
+            .iter()
+            .filter(|p| *p == "/clear")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn kill_after_standalone_clear_refuses_until_rotation() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    let init = DaemonProcess::spawn(dir.path(), &rex_sock, 35, 100, None, None);
+    init.wait_socket_ready();
+    run_crest_ok(
+        &init,
+        &worker_env,
+        &["adopt", "--name", "worker", "--backend", "claude"],
+    );
+    run_crest_ok(
+        &init,
+        &worker_env,
+        &[
+            "session-report",
+            "--session-id",
+            "s1",
+            "--backend",
+            "claude",
+        ],
+    );
+    drop(init);
+
+    let fault_sock = dir.path().join("fault.sock");
+    let fault_listener = UnixListener::bind(&fault_sock).expect("bind fault sock");
+    let mut daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        Some("daemon_bound,clear_after_write_before_response"),
+        Some(&fault_sock),
+        &["--clear-settle-ms", "20"],
+    );
+    release_fault(accept_fault(&fault_listener, "daemon_bound"));
+
+    let first_clear = spawn_clear_bg(&daemon, "worker");
+    let _paused = accept_fault(&fault_listener, "clear_after_write_before_response");
+    daemon.child.kill().expect("sigkill clear");
+    let _ = daemon.child.wait();
+    assert!(!first_clear.join().expect("join"));
+
+    let daemon2 = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        None,
+        None,
+        &["--clear-settle-ms", "20"],
+    );
+    daemon2.wait_socket_ready();
+    let (ok, _, err) = run_crest(&daemon2, &[], &["clear", "worker"]);
+    assert!(
+        !ok && err.contains("clear_unproven"),
+        "expected clear_unproven refusal: {err}"
+    );
+
+    run_crest_ok(
+        &daemon2,
+        &worker_env,
+        &[
+            "session-report",
+            "--session-id",
+            "s2",
+            "--backend",
+            "claude",
+        ],
+    );
+    let second_clear = spawn_clear_bg(&daemon2, "worker");
+    wait_until_fault(
+        || {
+            rex.pastes("block:worker")
+                .iter()
+                .filter(|p| *p == "/clear")
+                .count()
+                >= 2
+        },
+        "second /clear should reach rex",
+    );
+    run_crest_ok(
+        &daemon2,
+        &worker_env,
+        &[
+            "session-report",
+            "--session-id",
+            "s3",
+            "--backend",
+            "claude",
+        ],
+    );
+    assert!(
+        second_clear.join().expect("join clear2"),
+        "clear after rotation should succeed"
+    );
+}

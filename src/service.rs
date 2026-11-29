@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::domain::{
-    AgentId, DeliveryId, DeliveryOutcome, IncarnationId, IncarnationState, MessageId, MessageKind,
-    OperationId, OperationOutcome, PlacementMode, ReplyDelivery, ScheduleId, SplitDirection,
-    SplitSide, SubmissionEvidence,
+    AgentId, ClearId, DeliveryId, DeliveryOutcome, IncarnationId, IncarnationState, MessageId,
+    MessageKind, OperationId, OperationOutcome, PlacementMode, RenewId, ReplyDelivery, ScheduleId,
+    SplitDirection, SplitSide, SubmissionEvidence, TimeoutDisposition,
 };
 use crate::envelope;
 use crate::name::{aligned_live_name, is_default_rex_label, valid_crest_name};
@@ -19,6 +19,7 @@ use crate::store::{
     NewMessageSpec, ObligationRecord, QueuedDelivery, RecoveryReport, Store, StoreError,
     TellScheduleSpec,
 };
+use crate::store_renew::{ClearRecord, RenewClearWork, RenewInjectWork, RenewSpec};
 use crate::test_fault;
 use crate::workspace_trust;
 
@@ -197,6 +198,13 @@ pub enum PreparedRetire {
 pub enum PreparedTell {
     Immediate(QueuedDelivery, String),
     Deferred(Value),
+}
+
+/// Result of preparing a standalone backend clear before dispatching Rex I/O.
+#[derive(Debug, Clone)]
+pub struct PreparedClear {
+    pub clear: ClearRecord,
+    pub remaining_settle_ms: i64,
 }
 
 /// Optional queued initial delivery and settle delay returned by `commit_start_ready`.
@@ -401,6 +409,45 @@ struct ScheduleCancelParams {
     schedule_id: Option<ScheduleId>,
     #[serde(default)]
     delivery_id: Option<DeliveryId>,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ClearParams {
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    agent_id: Option<AgentId>,
+    #[serde(default)]
+    incarnation_id: Option<IncarnationId>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenewParams {
+    #[serde(default)]
+    agent_id: Option<AgentId>,
+    #[serde(default)]
+    incarnation_id: Option<IncarnationId>,
+    prepare_prompt: String,
+    resume_prompt: String,
+    on_timeout: TimeoutDisposition,
+    #[serde(default = "default_renew_prepare_timeout_ms")]
+    prepare_timeout_ms: i64,
+    #[serde(default)]
+    due_in_ms: Option<i64>,
+    #[serde(default)]
+    due_at_ms: Option<i64>,
+    #[serde(default)]
+    every_ms: Option<i64>,
+}
+
+const fn default_renew_prepare_timeout_ms() -> i64 {
+    15 * 60 * 1000
+}
+
+#[derive(Debug, Deserialize)]
+struct RenewCancelParams {
+    renew_id: RenewId,
     reason: String,
 }
 
@@ -630,7 +677,6 @@ impl CrestService {
         now_ms: i64,
     ) -> Option<Result<Value, ServiceError>> {
         match req.method.as_str() {
-            "session_report" => Some(self.handle_session_report(&req.caller, &req.params)),
             "whoami" => Some(self.handle_whoami(&req.caller)),
             "name_info" => Some(self.handle_name_info(&req.params)),
             "attribution" => {
@@ -672,8 +718,9 @@ impl CrestService {
             "schedule_cancel" => {
                 Some(self.handle_schedule_cancel(&req.caller, &req.params, now_ms))
             }
-            "who" | "recover" | "adopt" | "start" | "handoff" | "rename" | "tell" | "ask"
-            | "reply" | "cancel" | "retire" => None,
+            "renew_cancel" => Some(self.handle_renew_cancel(&req.caller, &req.params, now_ms)),
+            "session_report" | "renew" | "clear" | "who" | "recover" | "adopt" | "start"
+            | "handoff" | "rename" | "tell" | "ask" | "reply" | "cancel" | "retire" => None,
             other => Some(Err(ServiceError::Invalid {
                 code: "unknown_method",
                 message: format!("unknown Crest method `{other}`"),
@@ -2178,6 +2225,18 @@ impl CrestService {
         Ok(self.store.sweep_due_tell_schedules(now_ms)?)
     }
 
+    /// Return an active `clear` or `renew` delivery hold reason for `incarnation_id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn incarnation_clear_or_renew_hold(
+        &self,
+        incarnation_id: IncarnationId,
+    ) -> Result<Option<&'static str>, StoreError> {
+        self.store.incarnation_clear_or_renew_hold(incarnation_id)
+    }
+
     /// Fetch queued deliveries that are due (`scheduled_at_ms <= now_ms`) and target a `Ready` incarnation.
     ///
     /// # Errors
@@ -2203,11 +2262,17 @@ impl CrestService {
         })
     }
 
-    fn handle_session_report(
+    /// Record native session binding and return any standalone `ClearId`s whose rotation just completed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on missing seat or native session conflict.
+    pub fn handle_session_report_with_clears(
         &mut self,
         caller: &CallerContext,
         params: &Value,
-    ) -> Result<Value, ServiceError> {
+        now_ms: i64,
+    ) -> Result<(Value, Vec<ClearId>), ServiceError> {
         let p: SessionReportParams = parse_params(params)?;
         if p.native_session_id.trim().is_empty() {
             return Err(ServiceError::Invalid {
@@ -2230,13 +2295,17 @@ impl CrestService {
                 message: "session-report requires --rex-block or ambient $REX_BLOCK".into(),
             })?;
 
-        let rec = self.store.record_native_session(
+        let (rec, completed_clears) = self.store.record_native_session(
             &session_id,
             &block_id,
             &p.backend,
             &p.native_session_id,
+            now_ms,
         )?;
-        Ok(serde_json::to_value(rec).unwrap_or(Value::Null))
+        Ok((
+            serde_json::to_value(rec).unwrap_or(Value::Null),
+            completed_clears,
+        ))
     }
 
     fn handle_whoami(&self, caller: &CallerContext) -> Result<Value, ServiceError> {
@@ -2316,6 +2385,334 @@ impl CrestService {
                 message: "specify exactly one of <schedule_id> or --delivery-id".into(),
             }),
         }
+    }
+
+    /// Declare a standalone `clear` after validating target, runtime compatibility, and settle gap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on validation, incompatibility, or SQLite failure.
+    pub fn prepare_clear(
+        &mut self,
+        caller: &CallerContext,
+        params: &Value,
+        idempotency_key: Option<&str>,
+        settle_gap_ms: i64,
+        now_ms: i64,
+    ) -> Result<PreparedClear, ServiceError> {
+        let p: ClearParams = parse_params_or_default(params)?;
+        let selector_count = usize::from(p.target.is_some())
+            + usize::from(p.agent_id.is_some())
+            + usize::from(p.incarnation_id.is_some());
+        if selector_count > 1 {
+            return Err(ServiceError::Invalid {
+                code: "conflicting_target",
+                message: "specify at most one of <target>, --agent-id, or --incarnation-id".into(),
+            });
+        }
+        let target = if let Some(name) = p.target {
+            self.store.resolve_ready_by_name(&name)?
+        } else if let Some(id) = p.agent_id {
+            self.store.resolve_by_id(id, true)?
+        } else if let Some(inc_id) = p.incarnation_id {
+            let rec = self.store.resolve_by_incarnation_id(inc_id)?;
+            if rec.incarnation_state != Some(IncarnationState::Ready) {
+                return Err(ServiceError::Invalid {
+                    code: "not_ready",
+                    message: format!("incarnation {inc_id} is not `ready`"),
+                });
+            }
+            rec
+        } else {
+            self.resolve_required_caller(caller)?
+        };
+        let clear = self
+            .store
+            .declare_clear(&target, settle_gap_ms, idempotency_key, now_ms)?;
+        let remaining_settle_ms =
+            self.store
+                .remaining_prompt_settle_ms(clear.incarnation_id, settle_gap_ms, now_ms)?;
+        Ok(PreparedClear {
+            clear,
+            remaining_settle_ms,
+        })
+    }
+
+    /// Persist `submitted` intent for a standalone clear before sending Rex frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite failure.
+    pub fn mark_clear_submitted(
+        &mut self,
+        clear_id: ClearId,
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
+        Ok(self.store.mark_clear_submitted(clear_id, now_ms)?)
+    }
+
+    /// Complete a standalone clear after Rex accepted `/clear` or `/new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite failure.
+    pub fn complete_clear_after_rex(
+        &mut self,
+        clear_id: ClearId,
+        now_ms: i64,
+    ) -> Result<ClearRecord, ServiceError> {
+        Ok(self.store.complete_clear_after_rex(clear_id, now_ms)?)
+    }
+
+    /// Fail/reject a standalone clear when Rex blocked or rejected it prior to damage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite failure.
+    pub fn fail_clear(
+        &mut self,
+        clear_id: ClearId,
+        rejected: bool,
+        detail: &str,
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
+        Ok(self.store.fail_clear(clear_id, rejected, detail, now_ms)?)
+    }
+
+    /// Record `unknown` outcome and operator notice for an interrupted standalone clear.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite failure.
+    pub fn mark_clear_unknown(
+        &mut self,
+        clear_id: ClearId,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
+        Ok(self.store.mark_clear_unknown(clear_id, reason, now_ms)?)
+    }
+
+    /// Fetch a standalone `clear` record by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on lookup or SQLite error.
+    pub fn get_clear(&self, clear_id: ClearId) -> Result<ClearRecord, ServiceError> {
+        Ok(self.store.get_clear(clear_id)?)
+    }
+
+    /// Create a durable context `renew` cycle or recurring policy using `settle_gap_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on validation, backend incompatibility, duplicate active renew,
+    /// or SQLite failure.
+    pub fn handle_renew(
+        &mut self,
+        caller: &CallerContext,
+        params: &Value,
+        settle_gap_ms: i64,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        let p: RenewParams = parse_params(params)?;
+        if p.prepare_prompt.trim().is_empty() || p.resume_prompt.trim().is_empty() {
+            return Err(ServiceError::Invalid {
+                code: "invalid_prompt",
+                message: "renew requires non-empty --prepare-prompt and --prompt".into(),
+            });
+        }
+        if p.due_in_ms.is_some() && p.due_at_ms.is_some() {
+            return Err(ServiceError::Invalid {
+                code: "conflicting_due_flags",
+                message: "specify at most one of --due-in or --due-at/--due-at-ms".into(),
+            });
+        }
+        if p.due_in_ms.is_some_and(|d| d <= 0) {
+            return Err(ServiceError::Invalid {
+                code: "invalid_due",
+                message: "--due-in must be positive".into(),
+            });
+        }
+        let requester_id = self.resolve_optional_caller_id(caller)?;
+        let (agent_id, incarnation_id) = match (p.agent_id, p.incarnation_id) {
+            (Some(aid), Some(iid)) => (aid, iid),
+            (None, None) => {
+                let caller_rec = self.resolve_required_caller(caller)?;
+                let inc_id = caller_rec
+                    .incarnation_id
+                    .ok_or_else(|| ServiceError::Invalid {
+                        code: "caller_not_ready",
+                        message: "calling agent has no ready incarnation".into(),
+                    })?;
+                (caller_rec.agent_id, inc_id)
+            }
+            _ => {
+                return Err(ServiceError::Invalid {
+                    code: "incomplete_target",
+                    message: "renew requires both --agent-id and --incarnation-id, or neither"
+                        .into(),
+                });
+            }
+        };
+        let scheduled_at_ms = p
+            .due_in_ms
+            .map(|d| now_ms.saturating_add(d))
+            .or(p.due_at_ms)
+            .unwrap_or(now_ms);
+        let rec = self.store.create_renew(RenewSpec {
+            agent_id,
+            incarnation_id,
+            requester_agent_id: requester_id,
+            prepare_prompt: &p.prepare_prompt,
+            resume_prompt: &p.resume_prompt,
+            on_timeout: p.on_timeout,
+            prepare_timeout_ms: p.prepare_timeout_ms,
+            every_ms: p.every_ms,
+            scheduled_at_ms,
+            settle_gap_ms,
+            now_ms,
+        })?;
+        Ok(serde_json::to_value(rec).unwrap_or(Value::Null))
+    }
+
+    fn handle_renew_cancel(
+        &mut self,
+        caller: &CallerContext,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        let p: RenewCancelParams = parse_params(params)?;
+        let caller_id = self.resolve_optional_caller_id(caller)?;
+        let updated = self
+            .store
+            .cancel_renew(p.renew_id, caller_id, &p.reason, now_ms)?;
+        Ok(serde_json::to_value(updated).unwrap_or(Value::Null))
+    }
+
+    /// Tick active-occupancy counters on scheduled `--every` renews from a live snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite error.
+    pub fn tick_renew_occupancy(
+        &mut self,
+        snapshot: &RexSnapshot,
+        max_sample_allowance_ms: i64,
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
+        Ok(self
+            .store
+            .tick_renew_occupancy(snapshot, max_sample_allowance_ms, now_ms)?)
+    }
+
+    /// Advance due renews to `Preparing` and resolve expired prepare deadlines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite error.
+    pub fn sweep_renew_prepare_and_timeouts(&mut self, now_ms: i64) -> Result<(), ServiceError> {
+        Ok(self.store.sweep_renew_prepare_and_timeouts(now_ms)?)
+    }
+
+    /// Emit bounded clear-unproven silence notices and abandon post-injection unproven cycles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite error.
+    pub fn sweep_renew_silence_and_abandon(
+        &mut self,
+        silence_ms: i64,
+        abandon_ms: i64,
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
+        Ok(self
+            .store
+            .sweep_renew_silence_and_abandon(silence_ms, abandon_ms, now_ms)?)
+    }
+
+    /// Claim the next `Ready` renew eligible for clear command dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite error.
+    pub fn claim_next_renew_clear(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<Option<RenewClearWork>, ServiceError> {
+        Ok(self.store.claim_next_renew_clear(now_ms)?)
+    }
+
+    /// Revert `Clearing -> Ready` when blocked before bytes were written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite error.
+    pub fn revert_renew_clear_blocked(
+        &mut self,
+        renew_id: RenewId,
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
+        Ok(self.store.revert_renew_clear_blocked(renew_id, now_ms)?)
+    }
+
+    /// Commit clear command outcome for an active renew cycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite error.
+    pub fn commit_renew_clear_result(
+        &mut self,
+        renew_id: RenewId,
+        agent_id: AgentId,
+        incarnation_id: IncarnationId,
+        outcome: &str,
+        detail: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
+        Ok(self.store.commit_renew_clear_result(
+            renew_id,
+            agent_id,
+            incarnation_id,
+            outcome,
+            detail,
+            now_ms,
+        )?)
+    }
+
+    /// Claim the next `Clearing` renew eligible for resume prompt injection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite error.
+    pub fn claim_next_renew_inject(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<Option<RenewInjectWork>, ServiceError> {
+        Ok(self.store.claim_next_renew_inject(now_ms)?)
+    }
+
+    /// Commit resume prompt injection outcome for an active renew cycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite error.
+    pub fn commit_renew_inject_result(
+        &mut self,
+        work: &RenewInjectWork,
+        outcome: DeliveryOutcome,
+        detail: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
+        Ok(self
+            .store
+            .commit_renew_inject_result(work, outcome, detail, now_ms)?)
+    }
+
+    /// Return whether any scheduled `--every` renew needs occupancy sampling.
+    #[must_use]
+    pub fn has_active_occupancy_renews(&self) -> bool {
+        self.store.has_active_occupancy_renews()
     }
 
     fn handle_pending(

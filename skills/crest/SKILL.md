@@ -45,6 +45,9 @@ crest reminder-interval <ask-id> --every 2h
 crest reminder-disable <ask-id>
 crest cancel <ask-id> --reason "no longer needed"
 crest retire reviewer [--close-block]
+crest clear [reviewer | --agent-id ID | --incarnation ID]
+crest renew [--agent-id ID --incarnation-id ID] --prepare-prompt TEXT --prompt TEXT --on-timeout abort|proceed [--prepare-timeout DUR] [--every DUR]
+crest renew-cancel <renew-id> --reason "no longer needed"
 crest notice --body "context note"
 crest notices
 crest recover

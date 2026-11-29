@@ -983,3 +983,506 @@ fn missed_oneshot_schedule_marks_unknown_across_restart() {
             .any(|n| n["kind"] == "missed_scheduled_delivery")
     );
 }
+
+fn wait_until(mut pred: impl FnMut() -> bool, msg: &str) {
+    for _ in 0..40 {
+        if pred() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(pred(), "{msg}");
+}
+
+fn adopt_claude_and_report(
+    daemon: &DaemonProcess,
+    env: &[(&str, &str)],
+    name: &str,
+    session_id: &str,
+) -> Value {
+    let rec = run_json(
+        daemon,
+        env,
+        &["adopt", "--name", name, "--backend", "claude"],
+    );
+    let _ = run_json(
+        daemon,
+        env,
+        &[
+            "session-report",
+            "--session-id",
+            session_id,
+            "--backend",
+            "claude",
+        ],
+    );
+    rec
+}
+
+fn spawn_clear_in_bg(
+    daemon: &DaemonProcess,
+    target: &str,
+) -> thread::JoinHandle<std::process::Output> {
+    let sock = daemon.socket_path.clone();
+    let rec = daemon.receipt_path.clone();
+    let name = target.to_string();
+    thread::spawn(move || {
+        Command::new(env!("CARGO_BIN_EXE_crest"))
+            .arg("--socket")
+            .arg(&sock)
+            .env("CREST_RECEIPT_PATH", &rec)
+            .args(["clear", &name])
+            .output()
+            .expect("crest clear")
+    })
+}
+
+#[test]
+fn standalone_clear_protocols_parking_and_settle_gap() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:sh", "", "/tmp/repo");
+    rex.add_block("session:main", "block:claude", "", "/tmp/repo");
+    rex.add_block("session:main", "block:opencode", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        None,
+        None,
+        &["--clear-settle-ms", "60"],
+    );
+    daemon.wait_socket_ready();
+
+    let claude_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:claude"),
+    ];
+    let _ = run_json(
+        &daemon,
+        &[("REX_SESSION", "session:main"), ("REX_BLOCK", "block:sh")],
+        &["adopt", "--name", "shworker", "--backend", "sh"],
+    );
+    let _ = adopt_claude_and_report(&daemon, &claude_env, "cworker", "claude-s1");
+    let _ = run_json(
+        &daemon,
+        &[
+            ("REX_SESSION", "session:main"),
+            ("REX_BLOCK", "block:opencode"),
+        ],
+        &["adopt", "--name", "oworker", "--backend", "opencode"],
+    );
+
+    let (ok, _, err) = run_crest(&daemon, &[], &["clear", "shworker"]);
+    assert!(!ok && err.contains("incompatible_runtime"), "{err}");
+
+    let oc = run_json(&daemon, &[], &["clear", "oworker"]);
+    assert_eq!(oc["state"], "succeeded");
+    assert_eq!(oc["command"], "/clear");
+
+    let clear_handle = spawn_clear_in_bg(&daemon, "cworker");
+    wait_until(
+        || rex.pastes("block:claude").iter().any(|p| p == "/clear"),
+        "/clear missing",
+    );
+
+    let _ = run_json(&daemon, &[], &["notices"]);
+    let _ = run_json(
+        &daemon,
+        &claude_env,
+        &[
+            "session-report",
+            "--session-id",
+            "claude-s1",
+            "--backend",
+            "claude",
+        ],
+    );
+    thread::sleep(Duration::from_millis(40));
+    assert!(
+        !clear_handle.is_finished(),
+        "same session id must not complete OnClear"
+    );
+
+    let _ = run_json(
+        &daemon,
+        &claude_env,
+        &[
+            "session-report",
+            "--session-id",
+            "claude-s2",
+            "--backend",
+            "claude",
+        ],
+    );
+    let out = clear_handle.join().expect("join clear");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cleared: Value = serde_json::from_slice(&out.stdout).expect("clear json");
+    assert_eq!(cleared["state"], "succeeded");
+    assert_eq!(cleared["post_clear_native_session_id"], "claude-s2");
+}
+
+fn setup_renew_coord_worker(dir: &tempfile::TempDir) -> (FakeRexServer, DaemonProcess, Value) {
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        None,
+        None,
+        &["--clear-settle-ms", "40"],
+    );
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coord"]);
+    let worker = adopt_claude_and_report(&daemon, &worker_env, "worker", "s1");
+    (rex, daemon, worker)
+}
+
+fn wait_first_pending_ask_id(daemon: &DaemonProcess, env: &[(&str, &str)]) -> String {
+    wait_until(
+        || {
+            !run_json(daemon, env, &["pending", "--mine"])["obligations"]
+                .as_array()
+                .expect("o")
+                .is_empty()
+        },
+        "prepare ask created",
+    );
+    run_json(daemon, env, &["pending", "--mine"])["obligations"][0]["ask_message_id"]
+        .as_i64()
+        .expect("ask_id")
+        .to_string()
+}
+
+#[test]
+fn renew_lifecycle_delivery_hold_and_report() {
+    let dir = tempdir().expect("tempdir");
+    let (rex, daemon, worker) = setup_renew_coord_worker(&dir);
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    let wid = worker["agent_id"].as_i64().expect("wid").to_string();
+    let winc = worker["incarnation_id"].as_i64().expect("winc").to_string();
+    let renew = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "renew",
+            "--agent-id",
+            &wid,
+            "--incarnation-id",
+            &winc,
+            "--prepare-prompt",
+            "save state",
+            "--prompt",
+            "continue task verbatim",
+            "--on-timeout",
+            "abort",
+            "--prepare-timeout",
+            "30s",
+        ],
+    );
+    let renew_id = renew["renew_id"].as_i64().expect("rid").to_string();
+
+    let prep_ask_id = wait_first_pending_ask_id(&daemon, &worker_env);
+    wait_until(
+        || {
+            rex.pastes("block:worker")
+                .iter()
+                .any(|p| p.contains("save state"))
+        },
+        "prepare pasted",
+    );
+    let rep = run_json(&daemon, &[], &["report", "--active"]);
+    assert!(rep["agents"].as_array().expect("a").iter().any(|a| {
+        a["incarnations"]
+            .as_array()
+            .is_some_and(|incs| incs.iter().any(|i| i["renew"]["renew_id"].is_i64()))
+    }));
+
+    let _ = run_json(
+        &daemon,
+        &worker_env,
+        &["reply", &prep_ask_id, "--final", "--body", "ready"],
+    );
+    wait_until(
+        || rex.pastes("block:worker").iter().any(|p| p == "/clear"),
+        "/clear sent",
+    );
+
+    let _ = run_json(
+        &daemon,
+        &coord_env,
+        &["tell", "worker", "--body", "held during clear"],
+    );
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &coord_env,
+        &["renew-cancel", &renew_id, "--reason", "stop"],
+    );
+    assert!(!ok && err.contains("renew_clearing_active"), "{err}");
+    thread::sleep(Duration::from_millis(60));
+    assert!(
+        !rex.pastes("block:worker")
+            .iter()
+            .any(|p| p.contains("held during clear"))
+    );
+
+    let _ = run_json(
+        &daemon,
+        &worker_env,
+        &[
+            "session-report",
+            "--session-id",
+            "s2",
+            "--backend",
+            "claude",
+        ],
+    );
+    wait_until(
+        || {
+            let pastes = rex.pastes("block:worker");
+            pastes
+                .iter()
+                .any(|p| p.contains("continue task verbatim") && p.contains("<crest-system renew="))
+                && pastes.iter().any(|p| p.contains("held during clear"))
+        },
+        "resume continuation and held tell after rotation",
+    );
+}
+
+#[test]
+fn renew_prepare_guards_and_abort_timeout() {
+    let dir = tempdir().expect("tempdir");
+    let (rex, daemon, worker) = setup_renew_coord_worker(&dir);
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &coord_env,
+        &[
+            "renew",
+            "worker",
+            "--prepare-prompt",
+            "save",
+            "--prompt",
+            "go",
+            "--on-timeout",
+            "abort",
+        ],
+    );
+    assert!(!ok && err.contains("exact --agent-id"), "{err}");
+
+    let wid = worker["agent_id"].as_i64().expect("wid").to_string();
+    let winc = worker["incarnation_id"].as_i64().expect("winc").to_string();
+    let _ = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "renew",
+            "--agent-id",
+            &wid,
+            "--incarnation-id",
+            &winc,
+            "--prepare-prompt",
+            "save",
+            "--prompt",
+            "never inject",
+            "--on-timeout",
+            "abort",
+            "--prepare-timeout",
+            "50ms",
+        ],
+    );
+    let prep_id = wait_first_pending_ask_id(&daemon, &worker_env);
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &worker_env,
+        &["cancel", &prep_id, "--reason", "bypass"],
+    );
+    assert!(!ok && err.contains("renew_prepare_ask"), "{err}");
+    wait_until(
+        || {
+            run_json(&daemon, &[], &["notices"])["notices"]
+                .as_array()
+                .expect("n")
+                .iter()
+                .any(|n| n["kind"] == "renew_prepare_timeout")
+        },
+        "abort timeout notice recorded",
+    );
+    assert!(!rex.pastes("block:worker").iter().any(|p| p == "/clear"));
+}
+
+#[test]
+fn renew_prepare_proceed_timeout() {
+    let dir = tempdir().expect("tempdir");
+    let (rex, daemon, worker) = setup_renew_coord_worker(&dir);
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    let wid = worker["agent_id"].as_i64().expect("wid").to_string();
+    let winc = worker["incarnation_id"].as_i64().expect("winc").to_string();
+
+    let _ = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "renew",
+            "--agent-id",
+            &wid,
+            "--incarnation-id",
+            &winc,
+            "--prepare-prompt",
+            "save 2",
+            "--prompt",
+            "proceed after timeout",
+            "--on-timeout",
+            "proceed",
+            "--prepare-timeout",
+            "50ms",
+        ],
+    );
+    wait_until(
+        || rex.pastes("block:worker").iter().any(|p| p == "/clear"),
+        "proceed timeout triggers clear",
+    );
+    let _ = run_json(
+        &daemon,
+        &worker_env,
+        &[
+            "session-report",
+            "--session-id",
+            "s2",
+            "--backend",
+            "claude",
+        ],
+    );
+    wait_until(
+        || {
+            rex.pastes("block:worker")
+                .iter()
+                .any(|p| p.contains("proceed after timeout"))
+        },
+        "proceed timeout resumes",
+    );
+}
+
+#[test]
+fn renew_every_active_occupancy_only_advances_when_working() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        None,
+        None,
+        &["--clear-settle-ms", "40"],
+    );
+    daemon.wait_socket_ready();
+
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    let worker = run_json(
+        &daemon,
+        &worker_env,
+        &["adopt", "--name", "worker", "--backend", "claude"],
+    );
+    let wid = worker["agent_id"].as_i64().expect("wid").to_string();
+    let winc = worker["incarnation_id"].as_i64().expect("winc").to_string();
+
+    rex.set_osc_status("block:worker", "idle", None, true);
+    let renew = run_json(
+        &daemon,
+        &worker_env,
+        &[
+            "renew",
+            "--agent-id",
+            &wid,
+            "--incarnation-id",
+            &winc,
+            "--prepare-prompt",
+            "wrap up",
+            "--prompt",
+            "resume",
+            "--on-timeout",
+            "proceed",
+            "--every",
+            "140ms",
+        ],
+    );
+    let renew_id = renew["renew_id"].as_i64().expect("rid").to_string();
+
+    // Idle for 200ms: active-occupancy clock MUST NOT fire prepare ask!
+    thread::sleep(Duration::from_millis(200));
+    let pending = run_json(&daemon, &worker_env, &["pending", "--mine"]);
+    assert!(pending["obligations"].as_array().expect("obs").is_empty());
+
+    // Mark block working: active-occupancy drains 140ms and fires Preparing!
+    rex.set_osc_status("block:worker", "working", None, true);
+    let mut triggered = false;
+    for _ in 0..40 {
+        let pending = run_json(&daemon, &worker_env, &["pending", "--mine"]);
+        if !pending["obligations"].as_array().expect("obs").is_empty() {
+            triggered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(triggered, "working occupancy should trigger --every renew");
+
+    let aborted = run_json(
+        &daemon,
+        &worker_env,
+        &["renew-cancel", &renew_id, "--reason", "test done"],
+    );
+    assert_eq!(aborted["phase"], "aborted");
+}

@@ -73,51 +73,30 @@ fn parse_cli(
                 );
             }
             "--tick-ms" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "--tick-ms requires a positive integer".to_string())?;
-                let ms = raw
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|v| *v > 0)
-                    .ok_or_else(|| "--tick-ms requires a positive integer".to_string())?;
-                config.tick_interval = Duration::from_millis(ms);
+                config.tick_interval = parse_ms_flag(&mut iter, "--tick-ms", false)?;
             }
             "--observe-ms" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "--observe-ms requires an integer >= 0".to_string())?;
-                let ms = raw
-                    .parse::<u64>()
-                    .map_err(|_| "--observe-ms requires an integer >= 0".to_string())?;
-                config.observe_timeout = Duration::from_millis(ms);
+                config.observe_timeout = parse_ms_flag(&mut iter, "--observe-ms", true)?;
             }
             "--rex-wait-ms" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "--rex-wait-ms requires an integer >= 0".to_string())?;
-                rex_wait_ms = raw
-                    .parse::<u64>()
-                    .map_err(|_| "--rex-wait-ms requires an integer >= 0".to_string())?;
+                rex_wait_ms =
+                    u64::try_from(parse_ms_flag(&mut iter, "--rex-wait-ms", true)?.as_millis())
+                        .unwrap_or(u64::MAX);
             }
             "--ask-orphan-grace-ms" => {
-                let raw = iter.next().ok_or_else(|| {
-                    "--ask-orphan-grace-ms requires a positive integer".to_string()
-                })?;
-                let ms = raw.parse::<u64>().ok().filter(|v| *v > 0).ok_or_else(|| {
-                    "--ask-orphan-grace-ms requires a positive integer".to_string()
-                })?;
-                config.ask_orphan_grace = Duration::from_millis(ms);
+                config.ask_orphan_grace = parse_ms_flag(&mut iter, "--ask-orphan-grace-ms", false)?;
             }
             "--archive-grace-ms" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "--archive-grace-ms requires a positive integer".to_string())?;
-                let ms =
-                    raw.parse::<u64>().ok().filter(|v| *v > 0).ok_or_else(|| {
-                        "--archive-grace-ms requires a positive integer".to_string()
-                    })?;
-                config.archive_grace = Duration::from_millis(ms);
+                config.archive_grace = parse_ms_flag(&mut iter, "--archive-grace-ms", false)?;
+            }
+            "--clear-settle-ms" => {
+                config.clear_settle = parse_ms_flag(&mut iter, "--clear-settle-ms", true)?;
+            }
+            "--renew-silence-ms" => {
+                config.renew_silence = parse_ms_flag(&mut iter, "--renew-silence-ms", false)?;
+            }
+            "--renew-abandon-ms" => {
+                config.renew_abandon = parse_ms_flag(&mut iter, "--renew-abandon-ms", false)?;
             }
             "--migrate-only" => migrate_only = true,
             "--version" | "-V" => return Ok(ParsedAction::Version),
@@ -131,6 +110,27 @@ fn parse_cli(
         migrate_only,
         rex_wait_ms,
     })
+}
+
+fn parse_ms_flag(
+    iter: &mut impl Iterator<Item = String>,
+    flag: &str,
+    allow_zero: bool,
+) -> Result<Duration, String> {
+    let requirement = if allow_zero {
+        "an integer >= 0"
+    } else {
+        "a positive integer"
+    };
+    let raw = iter
+        .next()
+        .ok_or_else(|| format!("{flag} requires {requirement}"))?;
+    let ms = raw
+        .parse::<u64>()
+        .ok()
+        .filter(|v| allow_zero || *v > 0)
+        .ok_or_else(|| format!("{flag} requires {requirement}"))?;
+    Ok(Duration::from_millis(ms))
 }
 
 fn wait_for_rex_socket(

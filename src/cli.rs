@@ -182,6 +182,9 @@ fn dispatch_subcommand(sub: &str, tail: &[String]) -> Result<(&'static str, Valu
         )),
         "cancel" => Ok(("cancel", parse_cancel(tail)?)),
         "retire" => Ok(("retire", parse_retire(tail)?)),
+        "clear" => Ok(("clear", parse_clear(tail)?)),
+        "renew" => Ok(("renew", parse_renew(tail)?)),
+        "renew-cancel" => Ok(("renew_cancel", parse_renew_cancel(tail)?)),
         "notices" => Ok(("notices", parse_notices(tail)?)),
         "recover" => Ok(("recover", json!({}))),
         other => Err(CliError::Usage(format!(
@@ -359,12 +362,19 @@ fn send_rpc(socket_path: &Path, request: &RpcRequest) -> Result<RpcResponse, Cli
 }
 
 fn persist_receipt(receipt_path: &Path, response: &RpcResponse) -> Result<(), CliError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = receipt_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp = receipt_path.with_extension("tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = receipt_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
     let mut line = serde_json::to_vec(response)?;
     line.push(b'\n');
     fs::write(&tmp, &line)?;
@@ -1436,6 +1446,220 @@ fn parse_retire(args: &[String]) -> Result<Value, CliError> {
     }))
 }
 
+fn parse_clear(args: &[String]) -> Result<Value, CliError> {
+    let mut target: Option<String> = None;
+    let mut agent_id: Option<AgentId> = None;
+    let mut incarnation_id: Option<IncarnationId> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--agent-id" => {
+                i += 1;
+                let raw = take_arg(args, i, "--agent-id")?;
+                agent_id = Some(
+                    raw.parse::<AgentId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--incarnation-id" | "--incarnation" => {
+                i += 1;
+                let raw = take_arg(args, i, "--incarnation-id")?;
+                incarnation_id = Some(
+                    raw.parse::<IncarnationId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `clear` flag `{other}`"
+                )));
+            }
+            pos if target.is_none() => target = Some(pos.to_string()),
+            other => {
+                return Err(CliError::Usage(format!("unexpected `clear` arg `{other}`")));
+            }
+        }
+        i += 1;
+    }
+    Ok(json!({
+        "target": target,
+        "agent_id": agent_id,
+        "incarnation_id": incarnation_id,
+    }))
+}
+
+fn parse_renew(args: &[String]) -> Result<Value, CliError> {
+    let mut agent_id: Option<AgentId> = None;
+    let mut incarnation_id: Option<IncarnationId> = None;
+    let mut prepare_prompt: Option<String> = None;
+    let mut resume_prompt: Option<String> = None;
+    let mut on_timeout: Option<crate::domain::TimeoutDisposition> = None;
+    let mut prepare_timeout_ms: Option<i64> = None;
+    let mut due_in_ms: Option<i64> = None;
+    let mut due_at_ms: Option<i64> = None;
+    let mut every_ms: Option<i64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--agent-id" => {
+                i += 1;
+                let raw = take_arg(args, i, "--agent-id")?;
+                agent_id = Some(
+                    raw.parse::<AgentId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--incarnation-id" | "--incarnation" => {
+                i += 1;
+                let raw = take_arg(args, i, "--incarnation-id")?;
+                incarnation_id = Some(
+                    raw.parse::<IncarnationId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--prepare-prompt" => {
+                i += 1;
+                prepare_prompt = Some(take_arg(args, i, "--prepare-prompt")?);
+            }
+            "--prompt" | "--resume-prompt" => {
+                i += 1;
+                resume_prompt = Some(take_arg(args, i, "--prompt")?);
+            }
+            "--on-timeout" => {
+                i += 1;
+                let raw = take_arg(args, i, "--on-timeout")?;
+                on_timeout = Some(
+                    raw.parse()
+                        .map_err(|e: crate::domain::DomainError| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--prepare-timeout" => {
+                i += 1;
+                let raw = take_arg(args, i, "--prepare-timeout")?;
+                prepare_timeout_ms = Some(parse_duration_ms(&raw)?);
+            }
+            "--due-in" | "--due-at" | "--due-at-ms" => {
+                parse_renew_due_flag(args, &mut i, &mut due_in_ms, &mut due_at_ms)?;
+            }
+            "--every" => {
+                i += 1;
+                every_ms = Some(parse_duration_ms(&take_arg(args, i, "--every")?)?);
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `renew` flag `{other}`"
+                )));
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "renew requires exact --agent-id and --incarnation-id (not alias `{other}`)"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let prepare_prompt = prepare_prompt
+        .ok_or_else(|| CliError::Usage("renew requires --prepare-prompt TEXT".into()))?;
+    let resume_prompt =
+        resume_prompt.ok_or_else(|| CliError::Usage("renew requires --prompt TEXT".into()))?;
+    let on_timeout = on_timeout
+        .ok_or_else(|| CliError::Usage("renew requires --on-timeout abort|proceed".into()))?;
+    if agent_id.is_some() != incarnation_id.is_some() {
+        return Err(CliError::Usage(
+            "renew requires both --agent-id and --incarnation-id, or omit both to target self"
+                .into(),
+        ));
+    }
+
+    Ok(json!({
+        "agent_id": agent_id,
+        "incarnation_id": incarnation_id,
+        "prepare_prompt": prepare_prompt,
+        "resume_prompt": resume_prompt,
+        "on_timeout": on_timeout,
+        "prepare_timeout_ms": prepare_timeout_ms.unwrap_or(15 * 60 * 1000),
+        "due_in_ms": due_in_ms,
+        "due_at_ms": due_at_ms,
+        "every_ms": every_ms,
+    }))
+}
+
+fn parse_renew_due_flag(
+    args: &[String],
+    index: &mut usize,
+    due_in_ms: &mut Option<i64>,
+    due_at_ms: &mut Option<i64>,
+) -> Result<(), CliError> {
+    if due_in_ms.is_some() || due_at_ms.is_some() {
+        return Err(CliError::Usage(
+            "renew allows at most one of --due-in, --due-at, or --due-at-ms".into(),
+        ));
+    }
+    let flag = args[*index].as_str();
+    *index += 1;
+    let raw = take_arg(args, *index, flag)?;
+    match flag {
+        "--due-in" => *due_in_ms = Some(parse_duration_ms(&raw)?),
+        "--due-at" => {
+            *due_at_ms = Some(crate::time::parse_rfc3339_ms(&raw).map_err(CliError::Usage)?);
+        }
+        "--due-at-ms" => {
+            let ms: i64 = raw
+                .parse()
+                .map_err(|_| CliError::Usage(format!("invalid --due-at-ms `{raw}`")))?;
+            if ms < 0 {
+                return Err(CliError::Usage(
+                    "--due-at-ms must be a non-negative integer".into(),
+                ));
+            }
+            *due_at_ms = Some(ms);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_renew_cancel(args: &[String]) -> Result<Value, CliError> {
+    let mut renew_id: Option<crate::domain::RenewId> = None;
+    let mut reason: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--reason" => {
+                i += 1;
+                reason = Some(take_arg(args, i, "--reason")?);
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `renew-cancel` flag `{other}`"
+                )));
+            }
+            pos if renew_id.is_none() => {
+                renew_id = Some(
+                    pos.parse()
+                        .map_err(|e: crate::domain::DomainError| CliError::Usage(e.to_string()))?,
+                );
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `renew-cancel` arg `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let renew_id =
+        renew_id.ok_or_else(|| CliError::Usage("renew-cancel requires <RENEW_ID>".into()))?;
+    let reason =
+        reason.ok_or_else(|| CliError::Usage("renew-cancel requires --reason TEXT".into()))?;
+    Ok(json!({
+        "renew_id": renew_id,
+        "reason": reason,
+    }))
+}
+
 fn parse_notices(args: &[String]) -> Result<Value, CliError> {
     let mut limit: usize = 50;
     let mut i = 0;
@@ -1571,6 +1795,10 @@ fn help_text() -> &'static str {
         "  reminder-disable <ASK_ID>\n",
         "  cancel <ASK_ID> --reason TEXT\n",
         "  retire (<TARGET> | --agent-id ID | --incarnation ID) [--close-block]\n",
+        "  clear [<TARGET> | --agent-id ID | --incarnation ID]\n",
+        "  renew [--agent-id ID --incarnation-id ID] --prepare-prompt TEXT --prompt TEXT\n",
+        "        --on-timeout abort|proceed [--prepare-timeout DUR] [--due-in DUR|--due-at RFC3339|--due-at-ms MS] [--every DUR]\n",
+        "  renew-cancel <RENEW_ID> --reason TEXT\n",
         "  notice (--body TEXT | --file PATH | --stdin)\n",
         "  notices [--limit N]\n",
         "  recover\n"

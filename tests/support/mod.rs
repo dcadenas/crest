@@ -599,6 +599,26 @@ impl DaemonProcess {
         fault_points: Option<&str>,
         fault_socket: Option<&Path>,
     ) -> Self {
+        Self::spawn_with_args(
+            dir,
+            rex_socket,
+            tick_ms,
+            observe_ms,
+            fault_points,
+            fault_socket,
+            &[],
+        )
+    }
+
+    pub fn spawn_with_args(
+        dir: &Path,
+        rex_socket: &Path,
+        tick_ms: u64,
+        observe_ms: u64,
+        fault_points: Option<&str>,
+        fault_socket: Option<&Path>,
+        extra_args: &[&str],
+    ) -> Self {
         let socket_path = dir.join("crest.sock");
         let db_path = dir.join("crest.sqlite3");
         let receipt_path = dir.join("last-response.ndjson");
@@ -614,6 +634,7 @@ impl DaemonProcess {
             .arg(tick_ms.to_string())
             .arg("--observe-ms")
             .arg(observe_ms.to_string())
+            .args(extra_args)
             .env("CREST_DISABLE_WORKSPACE_TRUST", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

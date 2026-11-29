@@ -14,16 +14,23 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::domain::{AgentId, DeliveryId, IncarnationId, MessageId, OperationId, OscState};
+use crate::domain::{
+    AgentId, ClearId, ClearState, DeliveryId, DeliveryOutcome, IncarnationId, MessageId,
+    OperationId, OscState,
+};
 use crate::rex::{PromptInjectionResult, RexClient, RexError, RexSnapshot};
 use crate::rex_exec::{RexEvent, RexExec, RexJob, RexJobResult};
 use crate::service::{
-    CrestService, DeliveryReceipt, PreparedAdopt, PreparedCancel, PreparedRename, PreparedRetire,
-    PreparedStart, PreparedTell, RpcRequest, RpcResponse, ServiceError,
+    CrestService, DeliveryReceipt, PreparedAdopt, PreparedCancel, PreparedClear, PreparedRename,
+    PreparedRetire, PreparedStart, PreparedTell, RpcRequest, RpcResponse, ServiceError,
 };
 use crate::store::{
     DEFAULT_ARCHIVE_GRACE_MS, DEFAULT_ASK_ORPHAN_GRACE_MS, DeclaredLaunch, QueuedDelivery,
     RecoveryReport, Store, StoreError,
+};
+use crate::store_renew::{
+    ClearRecord, DEFAULT_CLEAR_SETTLE_MS, DEFAULT_RENEW_ABANDON_MS, DEFAULT_RENEW_SILENCE_MS,
+    RenewClearWork, RenewInjectWork,
 };
 use crate::test_fault;
 
@@ -52,6 +59,9 @@ pub struct DaemonConfig {
     pub observe_timeout: Duration,
     pub ask_orphan_grace: Duration,
     pub archive_grace: Duration,
+    pub clear_settle: Duration,
+    pub renew_silence: Duration,
+    pub renew_abandon: Duration,
 }
 
 impl DaemonConfig {
@@ -73,6 +83,15 @@ impl DaemonConfig {
             ),
             archive_grace: Duration::from_millis(
                 u64::try_from(DEFAULT_ARCHIVE_GRACE_MS).unwrap_or(600_000),
+            ),
+            clear_settle: Duration::from_millis(
+                u64::try_from(DEFAULT_CLEAR_SETTLE_MS).unwrap_or(1_500),
+            ),
+            renew_silence: Duration::from_millis(
+                u64::try_from(DEFAULT_RENEW_SILENCE_MS).unwrap_or(60_000),
+            ),
+            renew_abandon: Duration::from_millis(
+                u64::try_from(DEFAULT_RENEW_ABANDON_MS).unwrap_or(300_000),
             ),
         }
     }
@@ -214,6 +233,17 @@ enum PendingJob {
     DeliveryInject {
         task: DeliveryTask,
     },
+    ClearBlock {
+        client_id: u64,
+        req: RpcRequest,
+        clear: ClearRecord,
+    },
+    RenewClear {
+        work: RenewClearWork,
+    },
+    RenewInject {
+        work: RenewInjectWork,
+    },
     TickSnapshot,
     BackgroundLabelRepair,
 }
@@ -236,6 +266,12 @@ enum DaemonTimer {
         item: QueuedDelivery,
         recipient_name: String,
     },
+    ClearSettle {
+        at: Instant,
+        client_id: u64,
+        req: RpcRequest,
+        clear: ClearRecord,
+    },
 }
 
 struct DaemonState {
@@ -249,18 +285,18 @@ struct DaemonState {
     active_deliveries: HashSet<DeliveryId>,
     active_blocks: HashSet<(String, String)>,
     queued_block_tasks: HashMap<(String, String), VecDeque<DeliveryTask>>,
+    parked_clears: HashMap<ClearId, (u64, RpcRequest)>,
     tick_snapshot_in_flight: bool,
     ask_orphan_grace_ms: i64,
     archive_grace_ms: i64,
+    clear_settle_ms: i64,
+    renew_silence_ms: i64,
+    renew_abandon_ms: i64,
+    tick_ms: i64,
 }
 
 impl DaemonState {
-    fn new(
-        service: CrestService,
-        exec: RexExec,
-        ask_orphan_grace_ms: i64,
-        archive_grace_ms: i64,
-    ) -> Self {
+    fn new(service: CrestService, exec: RexExec, config: &DaemonConfig) -> Self {
         Self {
             service,
             exec,
@@ -272,9 +308,15 @@ impl DaemonState {
             active_deliveries: HashSet::new(),
             active_blocks: HashSet::new(),
             queued_block_tasks: HashMap::new(),
+            parked_clears: HashMap::new(),
             tick_snapshot_in_flight: false,
-            ask_orphan_grace_ms,
-            archive_grace_ms,
+            ask_orphan_grace_ms: i64::try_from(config.ask_orphan_grace.as_millis())
+                .unwrap_or(i64::MAX),
+            archive_grace_ms: i64::try_from(config.archive_grace.as_millis()).unwrap_or(i64::MAX),
+            clear_settle_ms: i64::try_from(config.clear_settle.as_millis()).unwrap_or(1_500),
+            renew_silence_ms: i64::try_from(config.renew_silence.as_millis()).unwrap_or(60_000),
+            renew_abandon_ms: i64::try_from(config.renew_abandon.as_millis()).unwrap_or(300_000),
+            tick_ms: i64::try_from(config.tick_interval.as_millis()).unwrap_or(100),
         }
     }
 
@@ -361,6 +403,35 @@ impl DaemonState {
                 is_handoff: true,
                 now_ms,
             }),
+            "session_report" => match self.service.handle_session_report_with_clears(
+                &req.caller,
+                &req.params,
+                now_ms,
+            ) {
+                Ok((val, completed_clears)) => {
+                    self.send_client_result(client_id, &req, Ok(val));
+                    for clear_id in completed_clears {
+                        if let Some((cid, creq)) = self.parked_clears.remove(&clear_id) {
+                            let res = self
+                                .service
+                                .get_clear(clear_id)
+                                .map(|c| serde_json::to_value(c).unwrap_or(Value::Null));
+                            self.send_client_result(cid, &creq, res);
+                        }
+                    }
+                }
+                Err(err) => self.send_client_result(client_id, &req, Err(err)),
+            },
+            "renew" => {
+                let res = self.service.handle_renew(
+                    &req.caller,
+                    &req.params,
+                    self.clear_settle_ms,
+                    now_ms,
+                );
+                self.send_client_result(client_id, &req, res);
+            }
+            "clear" => self.dispatch_clear(client_id, req, now_ms),
             "rename" => self.dispatch_rename(client_id, req, now_ms),
             "tell" | "ask" | "reply" | "cancel" => {
                 self.dispatch_message_rpc(client_id, req, now_ms);
@@ -545,6 +616,17 @@ impl DaemonState {
     }
 
     fn enqueue_delivery(&mut self, task: DeliveryTask) {
+        if let Ok(Some(reason)) = self
+            .service
+            .incarnation_clear_or_renew_hold(task.item.target_incarnation_id)
+        {
+            let now_ms = Store::now_ms();
+            let res =
+                self.service
+                    .hold_delivery(&task.item, &task.recipient_name, reason, None, now_ms);
+            self.reply_for_delivery_task(task, res);
+            return;
+        }
         if !self.active_deliveries.insert(task.item.delivery_id) {
             return;
         }
@@ -781,6 +863,13 @@ impl DaemonState {
             PendingJob::DeliveryInject { task } => {
                 self.on_delivery_inject(task, ev.result, now_ms);
             }
+            PendingJob::ClearBlock {
+                client_id,
+                req,
+                clear,
+            } => self.on_clear_block(client_id, &req, &clear, ev.result, now_ms),
+            PendingJob::RenewClear { work } => self.on_renew_clear(&work, ev.result, now_ms),
+            PendingJob::RenewInject { work } => self.on_renew_inject(&work, ev.result, now_ms),
         }
     }
 
@@ -809,6 +898,10 @@ impl DaemonState {
             return;
         };
         self.reconcile_and_repair(snapshot, now_ms);
+        let max_allowance = (self.tick_ms.saturating_mul(2)).max(5_000);
+        let _ = self
+            .service
+            .tick_renew_occupancy(snapshot, max_allowance, now_ms);
         self.service
             .sweep_orphan_asks(now_ms, self.ask_orphan_grace_ms);
         self.service
@@ -1129,6 +1222,20 @@ impl DaemonState {
                 );
             }
             Ok(_) => {
+                if let Ok(Some(reason)) = self
+                    .service
+                    .incarnation_clear_or_renew_hold(task.item.target_incarnation_id)
+                {
+                    let res = self.service.hold_delivery(
+                        &task.item,
+                        &task.recipient_name,
+                        reason,
+                        None,
+                        now_ms,
+                    );
+                    self.complete_delivery_task(task, res, true, Some(reason), None, now_ms);
+                    return;
+                }
                 if let Err(err) = self
                     .service
                     .begin_delivery_inject(task.item.delivery_id, now_ms)
@@ -1259,6 +1366,23 @@ impl DaemonState {
                         });
                     }
                 }
+                DaemonTimer::ClearSettle {
+                    at,
+                    client_id,
+                    req,
+                    clear,
+                } => {
+                    if at <= now {
+                        self.submit_clear_rex(client_id, req, &clear, Store::now_ms());
+                    } else {
+                        remaining.push(DaemonTimer::ClearSettle {
+                            at,
+                            client_id,
+                            req,
+                            clear,
+                        });
+                    }
+                }
             }
         }
         self.timers = remaining;
@@ -1267,15 +1391,297 @@ impl DaemonState {
     fn tick(&mut self) {
         let now_ms = Store::now_ms();
         let _ = self.service.sweep_due_tell_schedules(now_ms);
+        let _ = self.service.sweep_renew_prepare_and_timeouts(now_ms);
+        let _ = self.service.sweep_renew_silence_and_abandon(
+            self.renew_silence_ms,
+            self.renew_abandon_ms,
+            now_ms,
+        );
+        self.dispatch_due_renew_work(now_ms);
         self.drain_queued_deliveries(now_ms);
 
         if !self.tick_snapshot_in_flight {
             let needs_snapshot = !self.service.list_due_reminders(now_ms).is_empty()
+                || self.service.has_active_occupancy_renews()
                 || self.ask_orphan_grace_ms <= 5_000
                 || now_ms % 5_000 < 200;
             if needs_snapshot {
                 self.tick_snapshot_in_flight = true;
                 self.submit_snapshot_job(PendingJob::TickSnapshot);
+            }
+        }
+    }
+
+    fn dispatch_clear(&mut self, client_id: u64, req: RpcRequest, now_ms: i64) {
+        match self.service.prepare_clear(
+            &req.caller,
+            &req.params,
+            req.idempotency_key.as_deref(),
+            self.clear_settle_ms,
+            now_ms,
+        ) {
+            Ok(PreparedClear {
+                clear,
+                remaining_settle_ms,
+            }) => {
+                if remaining_settle_ms > 0 {
+                    let wait = u64::try_from(remaining_settle_ms).unwrap_or(0);
+                    self.timers.push(DaemonTimer::ClearSettle {
+                        at: Instant::now() + Duration::from_millis(wait),
+                        client_id,
+                        req,
+                        clear,
+                    });
+                } else {
+                    self.submit_clear_rex(client_id, req, &clear, now_ms);
+                }
+            }
+            Err(err) => self.send_client_result(client_id, &req, Err(err)),
+        }
+    }
+
+    fn submit_clear_rex(
+        &mut self,
+        client_id: u64,
+        req: RpcRequest,
+        clear: &ClearRecord,
+        now_ms: i64,
+    ) {
+        if let Err(err) = self.service.mark_clear_submitted(clear.clear_id, now_ms) {
+            self.send_client_result(client_id, &req, Err(err));
+            return;
+        }
+        let job_id = self.alloc_job_id();
+        let session_id = clear.rex_session_id.clone();
+        let block_id = clear.rex_block_id.clone();
+        let command = clear.command.clone();
+        self.pending_jobs.insert(
+            job_id,
+            PendingJob::ClearBlock {
+                client_id,
+                req,
+                clear: clear.clone(),
+            },
+        );
+        self.exec.submit(RexJob::ClearBlock {
+            job_id,
+            session_id,
+            block_id,
+            command,
+        });
+    }
+
+    fn on_clear_block(
+        &mut self,
+        client_id: u64,
+        req: &RpcRequest,
+        clear: &ClearRecord,
+        result: Result<RexJobResult, RexError>,
+        now_ms: i64,
+    ) {
+        match result {
+            Ok(RexJobResult::Prompt(PromptInjectionResult::HeldInteractiveBlocked { kind })) => {
+                let reason = format!(
+                    "target block is blocked in interactive modal ({})",
+                    kind.map_or("modal", |k| match k {
+                        crate::domain::OscBlockedKind::Permission => "permission",
+                        crate::domain::OscBlockedKind::Question => "question",
+                        crate::domain::OscBlockedKind::Auth => "auth",
+                    })
+                );
+                let _ = self
+                    .service
+                    .fail_clear(clear.clear_id, true, &reason, now_ms);
+                self.send_client_result(
+                    client_id,
+                    req,
+                    Err(ServiceError::Invalid {
+                        code: "interactive_blocked",
+                        message: reason,
+                    }),
+                );
+            }
+            Ok(RexJobResult::Prompt(_)) => {
+                match self
+                    .service
+                    .complete_clear_after_rex(clear.clear_id, now_ms)
+                {
+                    Ok(rec) if rec.state == ClearState::Succeeded => {
+                        self.send_client_result(
+                            client_id,
+                            req,
+                            Ok(serde_json::to_value(rec).unwrap_or(Value::Null)),
+                        );
+                    }
+                    Ok(rec) => {
+                        self.parked_clears
+                            .insert(rec.clear_id, (client_id, req.clone()));
+                    }
+                    Err(err) => self.send_client_result(client_id, req, Err(err)),
+                }
+            }
+            Ok(_) => {
+                let msg = "unexpected Rex result for clear";
+                let _ = self.service.mark_clear_unknown(clear.clear_id, msg, now_ms);
+                self.send_client_result(
+                    client_id,
+                    req,
+                    Err(ServiceError::Invalid {
+                        code: "unknown_outcome",
+                        message: msg.into(),
+                    }),
+                );
+            }
+            Err(err @ RexError::Rejected { .. }) => {
+                let msg = err.to_string();
+                let _ = self.service.fail_clear(clear.clear_id, true, &msg, now_ms);
+                self.send_client_result(client_id, req, Err(err.into()));
+            }
+            Err(err) => {
+                let _ = self
+                    .service
+                    .mark_clear_unknown(clear.clear_id, &err.to_string(), now_ms);
+                self.send_client_result(client_id, req, Err(err.into()));
+            }
+        }
+    }
+
+    fn dispatch_due_renew_work(&mut self, now_ms: i64) {
+        if let Ok(Some(work)) = self.service.claim_next_renew_clear(now_ms) {
+            let job_id = self.alloc_job_id();
+            let session_id = work.rex_session_id.clone();
+            let block_id = work.rex_block_id.clone();
+            let command = work.command.clone();
+            self.pending_jobs
+                .insert(job_id, PendingJob::RenewClear { work });
+            self.exec.submit(RexJob::ClearBlock {
+                job_id,
+                session_id,
+                block_id,
+                command,
+            });
+        }
+        if let Ok(Some(work)) = self.service.claim_next_renew_inject(now_ms) {
+            let job_id = self.alloc_job_id();
+            let session_id = work.rex_session_id.clone();
+            let block_id = work.rex_block_id.clone();
+            let text = work.envelope_text.clone();
+            let observe_timeout = self.service.observe_timeout();
+            self.pending_jobs
+                .insert(job_id, PendingJob::RenewInject { work });
+            self.exec.submit(RexJob::InjectPrompt {
+                job_id,
+                session_id,
+                block_id,
+                text,
+                observe_timeout,
+            });
+        }
+    }
+
+    fn on_renew_clear(
+        &mut self,
+        work: &RenewClearWork,
+        result: Result<RexJobResult, RexError>,
+        now_ms: i64,
+    ) {
+        match result {
+            Ok(RexJobResult::Prompt(PromptInjectionResult::HeldInteractiveBlocked { .. })) => {
+                let _ = self
+                    .service
+                    .revert_renew_clear_blocked(work.renew_id, now_ms);
+            }
+            Ok(RexJobResult::Prompt(_)) => {
+                let _ = self.service.commit_renew_clear_result(
+                    work.renew_id,
+                    work.agent_id,
+                    work.incarnation_id,
+                    "accepted",
+                    None,
+                    now_ms,
+                );
+            }
+            Ok(_) => {
+                let _ = self.service.commit_renew_clear_result(
+                    work.renew_id,
+                    work.agent_id,
+                    work.incarnation_id,
+                    "unknown",
+                    Some("unexpected Rex result"),
+                    now_ms,
+                );
+            }
+            Err(RexError::Rejected { message, .. }) => {
+                let _ = self.service.commit_renew_clear_result(
+                    work.renew_id,
+                    work.agent_id,
+                    work.incarnation_id,
+                    "rejected",
+                    Some(&message),
+                    now_ms,
+                );
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = self.service.commit_renew_clear_result(
+                    work.renew_id,
+                    work.agent_id,
+                    work.incarnation_id,
+                    "unknown",
+                    Some(&msg),
+                    now_ms,
+                );
+            }
+        }
+    }
+
+    fn on_renew_inject(
+        &mut self,
+        work: &RenewInjectWork,
+        result: Result<RexJobResult, RexError>,
+        now_ms: i64,
+    ) {
+        match result {
+            Ok(RexJobResult::Prompt(PromptInjectionResult::HeldInteractiveBlocked { .. })) => {
+                let _ = self.service.commit_renew_inject_result(
+                    work,
+                    DeliveryOutcome::Queued,
+                    Some("interactive_blocked"),
+                    now_ms,
+                );
+            }
+            Ok(RexJobResult::Prompt(PromptInjectionResult::Delivered { .. })) => {
+                let _ = self.service.commit_renew_inject_result(
+                    work,
+                    DeliveryOutcome::Accepted,
+                    None,
+                    now_ms,
+                );
+            }
+            Ok(_) => {
+                let _ = self.service.commit_renew_inject_result(
+                    work,
+                    DeliveryOutcome::Unknown,
+                    Some("unexpected Rex result"),
+                    now_ms,
+                );
+            }
+            Err(RexError::Rejected { message, .. }) => {
+                let _ = self.service.commit_renew_inject_result(
+                    work,
+                    DeliveryOutcome::Failed,
+                    Some(&message),
+                    now_ms,
+                );
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = self.service.commit_renew_inject_result(
+                    work,
+                    DeliveryOutcome::Unknown,
+                    Some(&msg),
+                    now_ms,
+                );
             }
         }
     }
@@ -1452,10 +1858,7 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     test_fault::pause("daemon_bound");
 
     let exec = RexExec::spawn(rex);
-    let ask_orphan_grace_ms =
-        i64::try_from(config.ask_orphan_grace.as_millis()).unwrap_or(i64::MAX);
-    let archive_grace_ms = i64::try_from(config.archive_grace.as_millis()).unwrap_or(i64::MAX);
-    let mut state = DaemonState::new(service, exec, ask_orphan_grace_ms, archive_grace_ms);
+    let mut state = DaemonState::new(service, exec, config);
     let mut last_tick = Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {

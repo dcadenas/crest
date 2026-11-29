@@ -74,6 +74,17 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
 
   Soft `retire` marks the incarnation `retired`, leaves the Rex block open (allowing later `adopt` or continuation), and transitions active obligations owed by that agent to `orphaned`. Passing `--close-block` declares retirement intent, calls Rex `block.close` on the exact `(rex_session_id, rex_block_id)`, and handles transport ambiguity via `unknown` + `recover`.
 
+- `clear`, `renew`, and `renew-cancel`: reset harness context or schedule prepare/clear/resume cycles:
+
+  ```sh
+  crest clear reviewer
+  crest renew --agent-id 2 --incarnation-id 5 --prepare-prompt "Save state" --prompt "Resume work" --on-timeout abort
+  crest renew --prepare-prompt "Checkpoint" --prompt "Continue" --on-timeout proceed --every 45m
+  crest renew-cancel <renew-id> --reason "superseded"
+  ```
+
+  `clear` submits `/clear` (`claude`, `agy`, `opencode`) or `/new` (`codex`, `pi`) and waits for rotation proof (`OnClear` backends require `crest session-report` with a new `native_session_id`; `clear_unproven` blocks subsequent clears until rotation). `renew` requires exact `--agent-id` + `--incarnation-id` (or defaults to self), delivers a target-owed prepare ask, holds ordinary deliveries while clearing, injects `<crest-system renew=…>` once rotated, and enforces active-occupancy clocks (`--every` ticks only while OSC 7501 is `working`/`blocked`). Only `renew-cancel` by the requester or target cancels a non-clearing renew (`cancel` refuses `renew_prepare_ask`).
+
 - `notice` and `notices`: record and inspect durable operator notices:
 
   ```sh

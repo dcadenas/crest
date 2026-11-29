@@ -62,6 +62,13 @@ pub enum RexJob {
         text: String,
         observe_timeout: Duration,
     },
+    /// Submit a backend clear command (`/clear` or `/new`) via `block.event`.
+    ClearBlock {
+        job_id: u64,
+        session_id: String,
+        block_id: String,
+        command: String,
+    },
 }
 
 /// Successful payload produced by a [`RexJob`].
@@ -229,7 +236,8 @@ const fn job_id_of(job: &RexJob) -> u64 {
         | RexJob::CloseBlock { job_id, .. }
         | RexJob::CheckBlockStatus { job_id, .. }
         | RexJob::WaitReadyStep { job_id, .. }
-        | RexJob::InjectPrompt { job_id, .. } => *job_id,
+        | RexJob::InjectPrompt { job_id, .. }
+        | RexJob::ClearBlock { job_id, .. } => *job_id,
     }
 }
 
@@ -258,6 +266,11 @@ fn lane_for(job: &RexJob) -> Lane {
             ..
         }
         | RexJob::InjectPrompt {
+            session_id,
+            block_id,
+            ..
+        }
+        | RexJob::ClearBlock {
             session_id,
             block_id,
             ..
@@ -371,6 +384,16 @@ fn execute_job(client: &RexClient, job: RexJob) -> Result<RexJobResult, RexError
         } => {
             let mut conn = client.connect()?;
             conn.inject_prompt(&session_id, &block_id, &text, observe_timeout)
+                .map(RexJobResult::Prompt)
+        }
+        RexJob::ClearBlock {
+            session_id,
+            block_id,
+            command,
+            ..
+        } => {
+            let mut conn = client.connect()?;
+            conn.clear_block(&session_id, &block_id, &command)
                 .map(RexJobResult::Prompt)
         }
     }

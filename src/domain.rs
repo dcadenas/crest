@@ -118,6 +118,8 @@ define_id!(MessageId, "message");
 define_id!(DeliveryId, "delivery");
 define_id!(NoticeId, "notice");
 define_id!(ScheduleId, "schedule");
+define_id!(RenewId, "renew");
+define_id!(ClearId, "clear");
 
 macro_rules! define_enum {
     ($name:ident, $label:literal, { $($variant:ident => $wire:literal),+ $(,)? }) => {
@@ -377,6 +379,124 @@ define_enum!(ScheduleFiringOutcome, "schedule_firing_outcome", {
     TargetUnavailable => "target_unavailable",
     Skipped => "skipped",
 });
+
+/// When a backend rotates its native session reference during a `/clear` or `/new`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RotationTiming {
+    OnClear,
+    OnNextPrompt,
+}
+
+define_enum!(RotationTiming, "rotation_timing", {
+    OnClear => "on_clear",
+    OnNextPrompt => "on_next_prompt",
+});
+
+/// Backend clear command & session rotation contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearProtocol {
+    pub command: &'static str,
+    pub rotation_timing: RotationTiming,
+}
+
+/// Return the explicit clear protocol for `backend_kind`, or `None` if unsupported.
+#[must_use]
+pub fn clear_protocol_for(backend_kind: &str) -> Option<ClearProtocol> {
+    match backend_kind {
+        "claude" | "codex" => Some(ClearProtocol {
+            command: "/clear",
+            rotation_timing: RotationTiming::OnClear,
+        }),
+        "grok" | "pi" => Some(ClearProtocol {
+            command: "/new",
+            rotation_timing: RotationTiming::OnClear,
+        }),
+        "opencode" | "agy" => Some(ClearProtocol {
+            command: "/clear",
+            rotation_timing: RotationTiming::OnNextPrompt,
+        }),
+        _ => None,
+    }
+}
+
+/// Lifecycle state of a standalone `clear` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearState {
+    Declared,
+    Submitted,
+    AwaitingRotation,
+    Succeeded,
+    Failed,
+    Unknown,
+}
+
+define_enum!(ClearState, "clear_state", {
+    Declared => "declared",
+    Submitted => "submitted",
+    AwaitingRotation => "awaiting_rotation",
+    Succeeded => "succeeded",
+    Failed => "failed",
+    Unknown => "unknown",
+});
+
+/// Disposition if a renew prepare ask times out before receiving a final reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeoutDisposition {
+    Abort,
+    Proceed,
+}
+
+define_enum!(TimeoutDisposition, "timeout_disposition", {
+    Abort => "abort",
+    Proceed => "proceed",
+});
+
+/// Phase of a durable context `renew` cycle or policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenewPhase {
+    Scheduled,
+    Preparing,
+    Ready,
+    Clearing,
+    Injected,
+    Done,
+    TimedOut,
+    Aborted,
+    Terminated,
+}
+
+define_enum!(RenewPhase, "renew_phase", {
+    Scheduled => "scheduled",
+    Preparing => "preparing",
+    Ready => "ready",
+    Clearing => "clearing",
+    Injected => "injected",
+    Done => "done",
+    TimedOut => "timed_out",
+    Aborted => "aborted",
+    Terminated => "terminated",
+});
+
+impl RenewPhase {
+    /// Return whether this renew phase is terminal (`done`, `aborted`, or `terminated`).
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Aborted | Self::Terminated)
+    }
+
+    /// Return whether a clear/inject cycle is actively executing (`Preparing..TimedOut`).
+    #[must_use]
+    pub const fn is_in_flight(self) -> bool {
+        matches!(
+            self,
+            Self::Preparing | Self::Ready | Self::Clearing | Self::Injected | Self::TimedOut
+        )
+    }
+}
 
 /// Post-injection Rex OSC 7501 observation status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

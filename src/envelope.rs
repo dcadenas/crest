@@ -159,6 +159,52 @@ pub fn render_owing_cancellation(
     ))
 }
 
+/// Render the durable `prepare` ask body for a `renew` cycle, quoting `resume_prompt` verbatim.
+#[must_use]
+pub fn render_renew_prepare_body(
+    renew_id: i64,
+    cycle: i64,
+    prepare_prompt: &str,
+    resume_prompt: &str,
+    prepare_timeout_ms: i64,
+) -> String {
+    format!(
+        concat!(
+            "Context renew notice (renew={renew_id}, cycle={cycle}, timeout={prepare_timeout_ms}ms).\n\n",
+            "Your backend-native conversation context is about to be cleared and restarted from a fresh session.\n",
+            "What survives: your Crest agent identity, public alias, parentage, open obligations, and message history (via `crest ask-info`).\n",
+            "What does NOT survive: unpersisted scratchpad/conversation memory inside this session.\n\n",
+            "Prepare instructions:\n{prepare_prompt}\n\n",
+            "Verbatim resume prompt that will be injected after clearing:\n",
+            "--- BEGIN RESUME PROMPT ---\n{resume_prompt}\n--- END RESUME PROMPT ---\n\n",
+            "When ready to clear, answer THIS prepare ask with `--final` (e.g., `crest reply <ask-id> --final --body \"ready\"`)."
+        ),
+        renew_id = renew_id,
+        cycle = cycle,
+        prepare_timeout_ms = prepare_timeout_ms,
+        prepare_prompt = prepare_prompt,
+        resume_prompt = resume_prompt,
+    )
+}
+
+/// Render a post-clear continuation envelope for `renew`.
+///
+/// # Errors
+///
+/// Returns [`EnvelopeError`] if `renew_id` or `cycle` is invalid.
+pub fn render_renew_resume(
+    renew_id: &str,
+    cycle: &str,
+    resume_prompt: &str,
+) -> Result<String, EnvelopeError> {
+    let renew_id = validated_attr(renew_id)?;
+    let cycle = validated_attr(cycle)?;
+    Ok(format!(
+        "<crest-system renew={renew_id} cycle={cycle}>\nContinuation for renew cycle {cycle}. Your backend-native context was rotated; your Crest identity and open obligations remain intact.\n\n{}\n</crest-system>",
+        escape_body(resume_prompt)
+    ))
+}
+
 fn validated_attr(value: &str) -> Result<&str, EnvelopeError> {
     if value.is_empty() {
         return Err(EnvelopeError::EmptyAttribute);

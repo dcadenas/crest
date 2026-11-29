@@ -616,18 +616,84 @@ impl RexConnection {
         text: &str,
         observe_timeout: Duration,
     ) -> Result<PromptInjectionResult, RexError> {
-        self.ensure_attached(session_id)?;
-        if let Ok(status_val) = self.block_method(session_id, block_id, "program_status")
-            && let Some(status) = parse_root_program_status(&status_val)
-            && status.state == OscState::Blocked
-        {
-            return Ok(PromptInjectionResult::HeldInteractiveBlocked { kind: status.kind });
+        if let Some(held) = self.check_blocked_modal(session_id, block_id)? {
+            return Ok(held);
         }
 
         // Clear pre-existing events before submitting the new prompt so post-Enter
         // observation reflects activity caused by this submission.
         self.events.clear();
+        self.submit_paste_and_enter(
+            session_id,
+            block_id,
+            text,
+            Some("deliver_after_paste_before_enter"),
+            None,
+        )?;
+        test_fault::pause("deliver_after_write_before_commit");
 
+        if observe_timeout.is_zero() {
+            return Ok(PromptInjectionResult::Delivered {
+                evidence: SubmissionEvidence::Unobserved,
+            });
+        }
+
+        let evidence = self.observe_prompt_activity(session_id, block_id, observe_timeout)?;
+        Ok(PromptInjectionResult::Delivered { evidence })
+    }
+
+    /// Submit a backend clear command (`/clear` or `/new`) to a Rex block after interactive-modal check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RexError`] if the connection drops or Rex rejects an RPC.
+    pub fn clear_block(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        command: &str,
+    ) -> Result<PromptInjectionResult, RexError> {
+        if let Some(held) = self.check_blocked_modal(session_id, block_id)? {
+            return Ok(held);
+        }
+        test_fault::pause("clear_before_write");
+        self.submit_paste_and_enter(
+            session_id,
+            block_id,
+            command,
+            None,
+            Some("clear_after_write_before_response"),
+        )?;
+        Ok(PromptInjectionResult::Delivered {
+            evidence: SubmissionEvidence::Unchecked,
+        })
+    }
+
+    fn check_blocked_modal(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+    ) -> Result<Option<PromptInjectionResult>, RexError> {
+        self.ensure_attached(session_id)?;
+        if let Ok(status_val) = self.block_method(session_id, block_id, "program_status")
+            && let Some(status) = parse_root_program_status(&status_val)
+            && status.state == OscState::Blocked
+        {
+            return Ok(Some(PromptInjectionResult::HeldInteractiveBlocked {
+                kind: status.kind,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn submit_paste_and_enter(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        text: &str,
+        after_paste_fault: Option<&str>,
+        after_enter_write_fault: Option<&str>,
+    ) -> Result<(), RexError> {
         let _ = self.request(
             "block.event",
             &json!({
@@ -640,8 +706,11 @@ impl RexConnection {
             }),
         )?;
 
-        test_fault::pause("deliver_after_paste_before_enter");
-        let _ = self.request(
+        if let Some(point) = after_paste_fault {
+            test_fault::pause(point);
+        }
+
+        let _ = self.request_with_fault(
             "block.event",
             &json!({
                 "session_id": session_id,
@@ -659,18 +728,9 @@ impl RexConnection {
                     }
                 }
             }),
+            after_enter_write_fault,
         )?;
-
-        test_fault::pause("deliver_after_write_before_commit");
-
-        if observe_timeout.is_zero() {
-            return Ok(PromptInjectionResult::Delivered {
-                evidence: SubmissionEvidence::Unobserved,
-            });
-        }
-
-        let evidence = self.observe_prompt_activity(session_id, block_id, observe_timeout)?;
-        Ok(PromptInjectionResult::Delivered { evidence })
+        Ok(())
     }
 
     fn observe_prompt_activity(

@@ -11,17 +11,22 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::domain::{
-    AgentId, DeliveryId, DeliveryOutcome, DeliveryTransport, IncarnationId, IncarnationState,
-    MessageId, MessageKind, NoticeId, ObligationState, OperationId, OperationOutcome,
-    ReplyDelivery, ScheduleClock, ScheduleFiringOutcome, ScheduleId, ScheduleKind, ScheduleState,
-    SubmissionEvidence,
+    AgentId, ClearId, DeliveryId, DeliveryOutcome, DeliveryTransport, IncarnationId,
+    IncarnationState, MessageId, MessageKind, NoticeId, ObligationState, OperationId,
+    OperationOutcome, RenewId, ReplyDelivery, ScheduleClock, ScheduleFiringOutcome, ScheduleId,
+    ScheduleKind, ScheduleState, SubmissionEvidence,
 };
 use crate::envelope;
 use crate::rex::RexSnapshot;
+use crate::store_renew::{
+    active_renew_summary_for_incarnation, on_native_session_updated_tx, recover_clear_and_renew_tx,
+    terminate_renews_for_incarnation_tx,
+};
 
 const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_lifecycle_and_inspection.sql");
 const MIGRATION_003: &str = include_str!("../migrations/003_schedules.sql");
+const MIGRATION_004: &str = include_str!("../migrations/004_clear_and_renew.sql");
 
 /// Default ask reminder cadence (45 minutes).
 pub const DEFAULT_REMIND_INTERVAL_MS: i64 = 45 * 60 * 1000;
@@ -423,7 +428,7 @@ pub struct ScheduleRecord {
 /// SQLite-backed durable state store for Crest.
 #[derive(Debug)]
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Store {
@@ -617,6 +622,7 @@ impl Store {
         )?;
 
         recover_missed_scheduled_deliveries_tx(&tx, now_ms, &mut report)?;
+        recover_clear_and_renew_tx(&tx, now_ms, &mut report)?;
 
         let orphan_starting = tx.execute(
             "UPDATE incarnations
@@ -665,6 +671,12 @@ impl Store {
                      SET state = 'lost', ended_at_ms = ?1, pending_rename_name = NULL
                      WHERE id = ?2 AND state = 'ready'",
                     params![now_ms, inc_id],
+                )?;
+                terminate_renews_for_incarnation_tx(
+                    &tx,
+                    inc_id,
+                    "incarnation lost Rex seat",
+                    now_ms,
                 )?;
                 let summary = format!(
                     "agent `{}` (incarnation {inc_id}) lost live Rex seat ({sess}, {blk})",
@@ -844,6 +856,12 @@ impl Store {
                 "UPDATE incarnations SET state = 'superseded', ended_at_ms = ?1
                  WHERE id = ?2 AND state IN ('starting', 'ready')",
                 params![now_ms, pred_id],
+            )?;
+            terminate_renews_for_incarnation_tx(
+                &tx,
+                pred_id,
+                "incarnation superseded by handoff",
+                now_ms,
             )?;
         }
 
@@ -1150,8 +1168,8 @@ impl Store {
         rex_block_id: &str,
         backend_kind: &str,
         native_session_id: &str,
-    ) -> Result<AgentRecord, StoreError> {
-        let now_ms = Self::now_ms();
+        now_ms: i64,
+    ) -> Result<(AgentRecord, Vec<ClearId>), StoreError> {
         let tx = self.conn.transaction()?;
         let row: Option<(AgentId, IncarnationId)> = tx
             .query_row(
@@ -1200,9 +1218,11 @@ impl Store {
                 params![backend_kind, native_session_id, now_ms, inc_id],
             )?;
         }
+        let completed_clears =
+            on_native_session_updated_tx(&tx, inc_id, native_session_id, now_ms)?;
         let rec = load_agent_by_id_tx(&tx, agent_id)?;
         tx.commit()?;
-        Ok(rec)
+        Ok((rec, completed_clears))
     }
 
     /// List live `Ready` agents, or all agents with latest incarnation if `include_all` is true.
@@ -1674,7 +1694,11 @@ impl Store {
                 },
             ))
         })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut out = rows.collect::<Result<Vec<_>, _>>()?;
+        for (_, inc) in &mut out {
+            inc.renew = active_renew_summary_for_incarnation(&self.conn, inc.incarnation_id)?;
+        }
+        Ok(out)
     }
 
     fn load_report_obligations(
@@ -2050,6 +2074,16 @@ impl Store {
              WHERE d.outcome = 'queued'
                AND d.scheduled_at_ms <= ?1
                AND i.state = 'ready'
+               AND NOT EXISTS (
+                   SELECT 1 FROM clears c
+                   WHERE c.incarnation_id = i.id
+                     AND c.state IN ('declared', 'submitted', 'awaiting_rotation')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM renews r
+                   WHERE r.incarnation_id = i.id
+                     AND r.phase IN ('ready', 'clearing', 'injected')
+               )
              ORDER BY d.scheduled_at_ms ASC, d.id ASC",
         )?;
         let rows = stmt.query_map(params![now_ms], map_queued_delivery)?;
@@ -2109,12 +2143,20 @@ impl Store {
         delivery_id: DeliveryId,
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "UPDATE deliveries
              SET outcome = 'submitted', hold_reason = NULL, updated_at_ms = ?1
              WHERE id = ?2 AND outcome = 'queued'",
             params![now_ms, delivery_id],
         )?;
+        tx.execute(
+            "UPDATE incarnations
+             SET last_prompt_submitted_at_ms = ?1
+             WHERE id = (SELECT target_incarnation_id FROM deliveries WHERE id = ?2)",
+            params![now_ms, delivery_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2436,6 +2478,23 @@ impl Store {
                 message: format!("ask {ask_message_id} is already `{}`", current.state),
             });
         }
+        let renew_id: Option<RenewId> = self
+            .conn
+            .query_row(
+                "SELECT renew_id FROM obligations WHERE ask_message_id = ?1",
+                params![ask_message_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(rid) = renew_id {
+            return Err(StoreError::Conflict {
+                code: "renew_prepare_ask",
+                message: format!(
+                    "ask {ask_message_id} is a renew prepare ask; cancel with `crest renew-cancel {rid} --reason TEXT`"
+                ),
+            });
+        }
         let waiting_ready = self.resolve_by_id(current.waiting_agent_id, true).is_ok();
         let owing_ready = self.resolve_by_id(current.owing_agent_id, true).is_ok();
         let waiting_surfaced = i64::from(caller_id == current.waiting_agent_id || waiting_ready);
@@ -2483,6 +2542,16 @@ impl Store {
                AND o.next_reminder_at_ms IS NOT NULL
                AND o.next_reminder_at_ms <= ?1
                AND COALESCE(o.snooze_until_ms, 0) <= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM clears c
+                   WHERE c.incarnation_id = i.id
+                     AND c.state IN ('declared', 'submitted', 'awaiting_rotation')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM renews r
+                   WHERE r.incarnation_id = i.id
+                     AND r.phase IN ('ready', 'clearing', 'injected')
+               )
                AND NOT EXISTS (
                    SELECT 1 FROM messages fm
                    JOIN deliveries fd ON fd.message_id = fm.id
@@ -2668,6 +2737,7 @@ impl Store {
             "UPDATE incarnations SET state = 'retired', ended_at_ms = ?1, pending_rename_name = NULL WHERE id = ?2",
             params![now_ms, inc_id],
         )?;
+        terminate_renews_for_incarnation_tx(&tx, inc_id, "agent retired", now_ms)?;
         tx.execute(
             "INSERT INTO operations (kind, agent_id, incarnation_id, outcome, created_at_ms, updated_at_ms)
              VALUES ('retire', ?1, ?2, 'succeeded', ?3, ?3)",
@@ -2736,6 +2806,12 @@ impl Store {
             "UPDATE incarnations SET state = 'retired', ended_at_ms = ?1, pending_rename_name = NULL WHERE id = ?2",
             params![now_ms, incarnation_id],
         )?;
+        terminate_renews_for_incarnation_tx(
+            &tx,
+            incarnation_id,
+            "agent retired (close-block)",
+            now_ms,
+        )?;
         tx.execute(
             "UPDATE operations SET outcome = 'accepted', updated_at_ms = ?1 WHERE id = ?2",
             params![now_ms, operation_id],
@@ -2777,6 +2853,12 @@ impl Store {
             tx.execute(
                 "UPDATE incarnations SET state = 'unknown' WHERE id = ?1 AND state = 'ready'",
                 params![incarnation_id],
+            )?;
+            terminate_renews_for_incarnation_tx(
+                &tx,
+                incarnation_id,
+                "incarnation retire unknown",
+                now_ms,
             )?;
             let summary = format!(
                 "retire operation {operation_id} for agent {agent_id} ended with `unknown`: {detail}"
@@ -2907,7 +2989,7 @@ fn advance_obligation_on_accepted_tx(
         }
         MessageKind::FinalReply => {
             if let Some(ask_id) = delivery.reply_to_message_id {
-                tx.execute(
+                let updated = tx.execute(
                     "UPDATE obligations
                      SET state = 'resolved',
                          resolving_message_id = ?1,
@@ -2915,6 +2997,22 @@ fn advance_obligation_on_accepted_tx(
                      WHERE ask_message_id = ?3 AND state IN ('open', 'in_progress')",
                     params![delivery.message_id, now_ms, ask_id],
                 )?;
+                if updated > 0 {
+                    let renew_id: Option<RenewId> = tx
+                        .query_row(
+                            "SELECT renew_id FROM obligations WHERE ask_message_id = ?1",
+                            params![ask_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    if let Some(rid) = renew_id {
+                        tx.execute(
+                            "UPDATE renews SET phase = 'ready' WHERE id = ?1 AND phase = 'preparing'",
+                            params![rid],
+                        )?;
+                    }
+                }
             }
         }
         _ => {}
@@ -3260,7 +3358,7 @@ fn sweep_one_tell_schedule_tx(
     Ok(())
 }
 
-fn insert_message_and_delivery_in_tx<F>(
+pub(crate) fn insert_message_and_delivery_in_tx<F>(
     tx: &Transaction<'_>,
     spec: NewMessageSpec<'_>,
     scheduled_at_ms: i64,
@@ -3438,6 +3536,8 @@ fn agent_present_in_tx(tx: &Transaction<'_>, agent_id: AgentId) -> Result<bool, 
          ) OR EXISTS(
              SELECT 1 FROM operations WHERE agent_id = ?1 AND outcome IN ('declared', 'submitted')
          ) OR EXISTS(
+             SELECT 1 FROM renews WHERE agent_id = ?1 AND phase IN ('preparing', 'ready', 'clearing', 'injected', 'timed_out')
+         ) OR EXISTS(
              SELECT 1 FROM agents WHERE id = ?1 AND delivery_transport = 'socket_inbox' AND archived_at_ms IS NULL
          )",
         params![agent_id],
@@ -3451,6 +3551,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         (1, MIGRATION_001, false),
         (2, MIGRATION_002, true),
         (3, MIGRATION_003, true),
+        (4, MIGRATION_004, true),
     ];
 
     let has_table: bool = conn.query_row(
@@ -3561,7 +3662,10 @@ fn load_live_ready_tx(tx: &Transaction<'_>) -> Result<Vec<AgentRecord>, StoreErr
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-fn load_agent_by_id(conn: &Connection, agent_id: AgentId) -> Result<AgentRecord, StoreError> {
+pub(crate) fn load_agent_by_id(
+    conn: &Connection,
+    agent_id: AgentId,
+) -> Result<AgentRecord, StoreError> {
     let rec: Option<AgentRecord> = conn
         .query_row(
             &format!("{AGENT_SELECT_LATEST} WHERE a.id = ?1"),
