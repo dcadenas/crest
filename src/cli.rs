@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use crate::domain::{AgentId, MessageId};
+use crate::domain::{AgentId, IncarnationId, MessageId};
 use crate::paths::{AmbientRexSeat, CrestPaths};
 use crate::service::{CallerContext, RpcRequest, RpcResponse};
 
@@ -48,6 +48,15 @@ pub enum CliAction {
         request: Box<RpcRequest>,
         json_output: bool,
     },
+    Handoff {
+        socket_path: PathBuf,
+        receipt_path: PathBuf,
+        replace_target: String,
+        idempotency_key: Option<String>,
+        caller: CallerContext,
+        start_params: Value,
+        json_output: bool,
+    },
 }
 
 /// Parse CLI arguments and environment into a [`CliAction`].
@@ -73,7 +82,7 @@ where
         rex_block_id: ambient.map(|a| a.block_id),
     };
 
-    let mut iter = args.into_iter().peekable();
+    let mut iter = args.into_iter();
     let _bin = iter.next();
 
     let mut rest = Vec::new();
@@ -95,10 +104,10 @@ where
             "--session" => {
                 caller.native_session_id = Some(next_value(&mut iter, "--session")?);
             }
-            "--rex-session" => {
+            "--rex-session" if rest.is_empty() => {
                 caller.rex_session_id = Some(next_value(&mut iter, "--rex-session")?);
             }
-            "--rex-block" => {
+            "--rex-block" if rest.is_empty() => {
                 caller.rex_block_id = Some(next_value(&mut iter, "--rex-block")?);
             }
             "--idempotency-key" => {
@@ -115,33 +124,23 @@ where
 
     let sub = rest[0].as_str();
     let tail = &rest[1..];
-    let (method, params) = match sub {
-        "start" => ("start", parse_start(tail)?),
-        "adopt" => ("adopt", parse_adopt(tail)?),
-        "session-report" => ("session_report", parse_session_report(tail)?),
-        "who" => ("who", parse_who(tail)?),
-        "whoami" => ("whoami", json!({})),
-        "tell" => ("tell", parse_tell(tail)?),
-        "ask" => ("ask", parse_ask(tail)?),
-        "reply" => ("reply", parse_reply(tail)?),
-        "ask-info" => ("ask_info", parse_ask_id_only(tail, "ask-info")?),
-        "pending" => ("pending", parse_pending(tail)?),
-        "reminder-snooze" => ("reminder_snooze", parse_snooze(tail)?),
-        "reminder-disable" => (
-            "reminder_disable",
-            parse_ask_id_only(tail, "reminder-disable")?,
-        ),
-        "cancel" => ("cancel", parse_cancel(tail)?),
-        "retire" => ("retire", parse_retire(tail)?),
-        "notices" => ("notices", parse_notices(tail)?),
-        "recover" => ("recover", json!({})),
-        "help" => return Ok(CliAction::PrintHelp),
-        other => {
-            return Err(CliError::Usage(format!(
-                "unknown subcommand `{other}`; run `crest --help`"
-            )));
-        }
-    };
+    if sub == "help" {
+        return Ok(CliAction::PrintHelp);
+    }
+    if sub == "handoff" {
+        let (replace_target, start_params) = parse_handoff(tail)?;
+        return Ok(CliAction::Handoff {
+            socket_path,
+            receipt_path,
+            replace_target,
+            idempotency_key,
+            caller,
+            start_params,
+            json_output,
+        });
+    }
+
+    let (method, params) = dispatch_subcommand(sub, tail)?;
 
     Ok(CliAction::Rpc {
         socket_path,
@@ -154,6 +153,39 @@ where
             params,
         }),
     })
+}
+
+fn dispatch_subcommand(sub: &str, tail: &[String]) -> Result<(&'static str, Value), CliError> {
+    match sub {
+        "start" => Ok(("start", parse_start(tail)?)),
+        "adopt" => Ok(("adopt", parse_adopt(tail)?)),
+        "rename" => Ok(("rename", parse_rename(tail)?)),
+        "session-report" => Ok(("session_report", parse_session_report(tail)?)),
+        "who" => Ok(("who", parse_who(tail)?)),
+        "whoami" => Ok(("whoami", json!({}))),
+        "name-info" => Ok(("name_info", parse_name_info(tail)?)),
+        "attribution" => Ok(("attribution", parse_attribution(tail)?)),
+        "report" => Ok(("report", parse_report(tail)?)),
+        "notice" => Ok(("notice", parse_notice(tail)?)),
+        "tell" => Ok(("tell", parse_tell(tail)?)),
+        "ask" => Ok(("ask", parse_ask(tail)?)),
+        "reply" => Ok(("reply", parse_reply(tail)?)),
+        "ask-info" => Ok(("ask_info", parse_ask_id_only(tail, "ask-info")?)),
+        "pending" => Ok(("pending", parse_pending(tail)?)),
+        "reminder-snooze" => Ok(("reminder_snooze", parse_snooze(tail)?)),
+        "reminder-interval" => Ok(("reminder_interval", parse_reminder_interval(tail)?)),
+        "reminder-disable" => Ok((
+            "reminder_disable",
+            parse_ask_id_only(tail, "reminder-disable")?,
+        )),
+        "cancel" => Ok(("cancel", parse_cancel(tail)?)),
+        "retire" => Ok(("retire", parse_retire(tail)?)),
+        "notices" => Ok(("notices", parse_notices(tail)?)),
+        "recover" => Ok(("recover", json!({}))),
+        other => Err(CliError::Usage(format!(
+            "unknown subcommand `{other}`; run `crest --help`"
+        ))),
+    }
 }
 
 /// Execute a parsed [`CliAction`] and return formatted stdout text.
@@ -171,26 +203,115 @@ pub fn execute(action: CliAction) -> Result<String, CliError> {
             receipt_path,
             request,
             json_output,
+        } => execute_rpc(&socket_path, &receipt_path, &request, json_output),
+        CliAction::Handoff {
+            socket_path,
+            receipt_path,
+            replace_target,
+            idempotency_key,
+            caller,
+            mut start_params,
+            json_output,
         } => {
-            let response = send_rpc(&socket_path, &request)?;
-            persist_receipt(&receipt_path, &response)?;
-            if !response.ok {
-                let err = response.error.unwrap_or(crate::service::RpcErrorBody {
-                    code: "unknown".into(),
-                    message: "request failed".into(),
-                });
-                return Err(CliError::Rejected {
-                    code: err.code,
-                    message: err.message,
-                });
+            let replace_inc_id =
+                resolve_handoff_predecessor(&socket_path, &caller, &replace_target)?;
+            if let Value::Object(ref mut map) = start_params {
+                map.insert("replace_incarnation_id".into(), json!(replace_inc_id));
             }
-            let result = response.result.unwrap_or(Value::Null);
-            if json_output {
-                Ok(format!("{}\n", serde_json::to_string_pretty(&result)?))
-            } else {
-                Ok(format!("{}\n", serde_json::to_string(&result)?))
-            }
+            let req = RpcRequest {
+                method: "handoff".into(),
+                idempotency_key,
+                caller,
+                params: start_params,
+            };
+            execute_rpc(&socket_path, &receipt_path, &req, json_output)
         }
+    }
+}
+
+fn execute_rpc(
+    socket_path: &Path,
+    receipt_path: &Path,
+    request: &RpcRequest,
+    json_output: bool,
+) -> Result<String, CliError> {
+    let response = send_rpc(socket_path, request)?;
+    persist_receipt(receipt_path, &response)?;
+    if !response.ok {
+        let err = response.error.unwrap_or(crate::service::RpcErrorBody {
+            code: "unknown".into(),
+            message: "request failed".into(),
+        });
+        return Err(CliError::Rejected {
+            code: err.code,
+            message: err.message,
+        });
+    }
+    let result = response.result.unwrap_or(Value::Null);
+    if json_output {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&result)?))
+    } else {
+        Ok(format!("{}\n", serde_json::to_string(&result)?))
+    }
+}
+
+fn resolve_handoff_predecessor(
+    socket_path: &Path,
+    caller: &CallerContext,
+    replace_target: &str,
+) -> Result<IncarnationId, CliError> {
+    if let Ok(inc_id) = replace_target.parse::<IncarnationId>() {
+        return Ok(inc_id);
+    }
+    let who_req = RpcRequest {
+        method: "who".into(),
+        idempotency_key: None,
+        caller: caller.clone(),
+        params: json!({ "name": replace_target, "refresh": true }),
+    };
+    let who_resp = send_rpc(socket_path, &who_req)?;
+    if !who_resp.ok {
+        let err = who_resp.error.unwrap_or(crate::service::RpcErrorBody {
+            code: "unknown".into(),
+            message: "who failed".into(),
+        });
+        return Err(CliError::Rejected {
+            code: err.code,
+            message: err.message,
+        });
+    }
+    let agents = who_resp
+        .result
+        .as_ref()
+        .and_then(|v| v.get("agents"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    match agents.as_slice() {
+        [only] => {
+            let state = only["incarnation_state"].as_str().unwrap_or("");
+            if state != "ready" {
+                return Err(CliError::Rejected {
+                    code: "handoff_not_ready".into(),
+                    message: format!("agent `{replace_target}` is not `ready` (state={state})"),
+                });
+            }
+            let raw_id = only["incarnation_id"]
+                .as_i64()
+                .ok_or_else(|| CliError::Rejected {
+                    code: "not_found".into(),
+                    message: format!("agent `{replace_target}` has no incarnation_id"),
+                })?;
+            IncarnationId::new(raw_id).map_err(|e| CliError::Usage(e.to_string()))
+        }
+        [] => Err(CliError::Rejected {
+            code: "not_found".into(),
+            message: format!("no ready agent named `{replace_target}` for handoff"),
+        }),
+        _ => Err(CliError::Rejected {
+            code: "ambiguous_alias".into(),
+            message: format!("multiple agents match `{replace_target}`; pass incarnation ID"),
+        }),
     }
 }
 
@@ -257,6 +378,31 @@ where
         .ok_or_else(|| CliError::Usage(format!("{flag} requires a value")))
 }
 
+fn parse_handoff(args: &[String]) -> Result<(String, Value), CliError> {
+    let mut replace_target: Option<String> = None;
+    let mut start_args = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--replace" {
+            i += 1;
+            replace_target = Some(take_arg(args, i, "--replace")?);
+            i += 1;
+            continue;
+        }
+        if args[i] == "--" {
+            start_args.extend(args[i..].iter().cloned());
+            break;
+        }
+        start_args.push(args[i].clone());
+        i += 1;
+    }
+    let replace_target = replace_target
+        .ok_or_else(|| CliError::Usage("handoff requires --replace ID|ALIAS".into()))?;
+    let start_params = parse_start(&start_args)?;
+    Ok((replace_target, start_params))
+}
+
+#[allow(clippy::too_many_lines)]
 fn parse_start(args: &[String]) -> Result<Value, CliError> {
     let mut name: Option<String> = None;
     let mut cwd: Option<String> = None;
@@ -264,6 +410,25 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
     let mut rex_session_id: Option<String> = None;
     let mut wait_ready = false;
     let mut readiness_timeout_ms: u64 = 5_000;
+    let mut parentless = false;
+    let mut parent_id: Option<AgentId> = None;
+    let mut logical_id: Option<AgentId> = None;
+    let mut requested_model: Option<String> = None;
+    let mut requested_provider: Option<String> = None;
+    let mut requested_effort: Option<String> = None;
+    let mut placement = "split".to_string();
+    let mut split_direction = "horizontal".to_string();
+    let mut split_side = "after".to_string();
+    let mut anchor_block: Option<String> = None;
+    let mut window_id: Option<String> = None;
+    let mut window_label: Option<String> = None;
+    let mut ratio: Option<f64> = None;
+    let mut focus = false;
+    let mut initial_kind: Option<String> = None;
+    let mut body = BodySource::default();
+    let mut remind_after_ms: Option<i64> = None;
+    let mut no_remind = false;
+    let mut settle_ms: u64 = 500;
     let mut backend_args = Vec::new();
 
     let mut i = 0;
@@ -286,12 +451,115 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
                 rex_session_id = Some(take_arg(args, i, "--rex-session")?);
             }
             "--wait-ready" => wait_ready = true,
-            "--readiness-timeout-ms" => {
+            "--readiness-timeout-ms" | "--timeout-ms" => {
                 i += 1;
-                let raw = take_arg(args, i, "--readiness-timeout-ms")?;
+                let raw = take_arg(args, i, args[i - 1].as_str())?;
                 readiness_timeout_ms = raw
                     .parse::<u64>()
-                    .map_err(|e| CliError::Usage(format!("invalid --readiness-timeout-ms: {e}")))?;
+                    .map_err(|e| CliError::Usage(format!("invalid timeout ms: {e}")))?;
+            }
+            "--parentless" => parentless = true,
+            "--parent-id" => {
+                i += 1;
+                parent_id = Some(
+                    take_arg(args, i, "--parent-id")?
+                        .parse::<AgentId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--logical-id" => {
+                i += 1;
+                logical_id = Some(
+                    take_arg(args, i, "--logical-id")?
+                        .parse::<AgentId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--requested-model" => {
+                i += 1;
+                requested_model = Some(take_arg(args, i, "--requested-model")?);
+            }
+            "--requested-provider" => {
+                i += 1;
+                requested_provider = Some(take_arg(args, i, "--requested-provider")?);
+            }
+            "--requested-effort" => {
+                i += 1;
+                requested_effort = Some(take_arg(args, i, "--requested-effort")?);
+            }
+            "--placement" => {
+                i += 1;
+                placement = take_arg(args, i, "--placement")?;
+            }
+            "--split-direction" => {
+                i += 1;
+                split_direction = take_arg(args, i, "--split-direction")?;
+            }
+            "--split-side" => {
+                i += 1;
+                split_side = take_arg(args, i, "--split-side")?;
+            }
+            "--anchor-block" => {
+                i += 1;
+                anchor_block = Some(take_arg(args, i, "--anchor-block")?);
+            }
+            "--window-id" => {
+                i += 1;
+                window_id = Some(take_arg(args, i, "--window-id")?);
+            }
+            "--window-label" => {
+                i += 1;
+                window_label = Some(take_arg(args, i, "--window-label")?);
+            }
+            "--ratio" => {
+                i += 1;
+                let raw = take_arg(args, i, "--ratio")?;
+                ratio = Some(
+                    raw.parse::<f64>()
+                        .map_err(|e| CliError::Usage(format!("invalid --ratio: {e}")))?,
+                );
+            }
+            "--focus" => focus = true,
+            "--tell" => {
+                if initial_kind.is_some() {
+                    return Err(CliError::Usage(
+                        "specify at most one of --tell or --ask".into(),
+                    ));
+                }
+                initial_kind = Some("tell".into());
+            }
+            "--ask" => {
+                if initial_kind.is_some() {
+                    return Err(CliError::Usage(
+                        "specify at most one of --tell or --ask".into(),
+                    ));
+                }
+                initial_kind = Some("ask".into());
+            }
+            "--body" => {
+                i += 1;
+                body.set_inline(take_arg(args, i, "--body")?)?;
+            }
+            "--file" => {
+                i += 1;
+                body.set_file(take_arg(args, i, "--file")?)?;
+            }
+            "--stdin" => body.set_stdin()?,
+            "--remind-after-ms" => {
+                i += 1;
+                let raw = take_arg(args, i, "--remind-after-ms")?;
+                remind_after_ms = Some(
+                    raw.parse::<i64>()
+                        .map_err(|e| CliError::Usage(format!("invalid --remind-after-ms: {e}")))?,
+                );
+            }
+            "--no-remind" => no_remind = true,
+            "--settle-ms" => {
+                i += 1;
+                let raw = take_arg(args, i, "--settle-ms")?;
+                settle_ms = raw
+                    .parse::<u64>()
+                    .map_err(|e| CliError::Usage(format!("invalid --settle-ms: {e}")))?;
             }
             "--arg" => {
                 i += 1;
@@ -308,6 +576,22 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
         i += 1;
     }
 
+    if parentless && parent_id.is_some() {
+        return Err(CliError::Usage(
+            "specify either --parentless or --parent-id, not both".into(),
+        ));
+    }
+
+    let initial_body = if initial_kind.is_some() {
+        Some(body.read_text()?)
+    } else if !matches!(body, BodySource::None) {
+        return Err(CliError::Usage(
+            "--body/--file/--stdin on `start` requires --tell or --ask".into(),
+        ));
+    } else {
+        None
+    };
+
     let cwd = match cwd {
         Some(c) => c,
         None => env::current_dir()?.to_string_lossy().into_owned(),
@@ -321,6 +605,25 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
         "rex_session_id": rex_session_id,
         "wait_ready": wait_ready,
         "readiness_timeout_ms": readiness_timeout_ms,
+        "parentless": parentless,
+        "parent_id": parent_id,
+        "logical_id": logical_id,
+        "requested_model": requested_model,
+        "requested_provider": requested_provider,
+        "requested_effort": requested_effort,
+        "placement": placement,
+        "split_direction": split_direction,
+        "split_side": split_side,
+        "anchor_block": anchor_block,
+        "window_id": window_id,
+        "window_label": window_label,
+        "ratio": ratio,
+        "focus": focus,
+        "initial_kind": initial_kind,
+        "initial_body": initial_body,
+        "remind_after_ms": remind_after_ms,
+        "no_remind": no_remind,
+        "settle_ms": settle_ms,
     }))
 }
 
@@ -329,6 +632,9 @@ fn parse_adopt(args: &[String]) -> Result<Value, CliError> {
     let mut backend: Option<String> = None;
     let mut rex_session_id: Option<String> = None;
     let mut rex_block_id: Option<String> = None;
+    let mut logical_id: Option<AgentId> = None;
+    let mut parentless = false;
+    let mut parent_id: Option<AgentId> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -349,6 +655,23 @@ fn parse_adopt(args: &[String]) -> Result<Value, CliError> {
                 i += 1;
                 rex_block_id = Some(take_arg(args, i, "--rex-block")?);
             }
+            "--logical-id" => {
+                i += 1;
+                logical_id = Some(
+                    take_arg(args, i, "--logical-id")?
+                        .parse::<AgentId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--parentless" => parentless = true,
+            "--parent-id" => {
+                i += 1;
+                parent_id = Some(
+                    take_arg(args, i, "--parent-id")?
+                        .parse::<AgentId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
             other => {
                 return Err(CliError::Usage(format!("unexpected `adopt` arg `{other}`")));
             }
@@ -356,12 +679,50 @@ fn parse_adopt(args: &[String]) -> Result<Value, CliError> {
         i += 1;
     }
 
+    if parentless && parent_id.is_some() {
+        return Err(CliError::Usage(
+            "specify either --parentless or --parent-id, not both".into(),
+        ));
+    }
+
     Ok(json!({
         "name": name,
         "backend": backend,
         "rex_session_id": rex_session_id,
         "rex_block_id": rex_block_id,
+        "logical_id": logical_id,
+        "parentless": parentless,
+        "parent_id": parent_id,
     }))
+}
+
+fn parse_rename(args: &[String]) -> Result<Value, CliError> {
+    let mut target: Option<String> = None;
+    let mut new_name: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                i += 1;
+                new_name = Some(take_arg(args, i, "--name")?);
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `rename` flag `{other}`"
+                )));
+            }
+            pos if target.is_none() => target = Some(pos.to_string()),
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `rename` arg `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let new_name =
+        new_name.ok_or_else(|| CliError::Usage("rename requires --name NEW-NAME".into()))?;
+    Ok(json!({ "target": target, "new_name": new_name }))
 }
 
 fn parse_session_report(args: &[String]) -> Result<Value, CliError> {
@@ -410,19 +771,171 @@ fn parse_session_report(args: &[String]) -> Result<Value, CliError> {
 
 fn parse_who(args: &[String]) -> Result<Value, CliError> {
     let mut name: Option<String> = None;
+    let mut rex_block_id: Option<String> = None;
+    let mut agent_id: Option<AgentId> = None;
+    let mut incarnation_id: Option<IncarnationId> = None;
     let mut all = false;
+    let mut history = false;
+    let mut resolve = false;
+    let mut refresh = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => all = true,
+            "--history" => history = true,
+            "--resolve" => resolve = true,
+            "--refresh" => refresh = true,
+            "--rex-block" => {
+                i += 1;
+                rex_block_id = Some(take_arg(args, i, "--rex-block")?);
+            }
+            "--agent-id" => {
+                i += 1;
+                agent_id = Some(
+                    take_arg(args, i, "--agent-id")?
+                        .parse::<AgentId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--incarnation-id" => {
+                i += 1;
+                incarnation_id = Some(
+                    take_arg(args, i, "--incarnation-id")?
+                        .parse::<IncarnationId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!("unexpected `who` flag `{other}`")));
+            }
+            pos if name.is_none() => name = Some(pos.to_string()),
+            other => {
+                return Err(CliError::Usage(format!("unexpected `who` arg `{other}`")));
+            }
+        }
+        i += 1;
+    }
+    if usize::from(history) + usize::from(resolve) + usize::from(refresh) > 1 {
+        return Err(CliError::Usage(
+            "--history, --resolve, and --refresh are mutually exclusive".into(),
+        ));
+    }
+    Ok(json!({
+        "name": name,
+        "rex_block_id": rex_block_id,
+        "agent_id": agent_id,
+        "incarnation_id": incarnation_id,
+        "all": all,
+        "history": history,
+        "resolve": resolve,
+        "refresh": refresh,
+    }))
+}
+
+fn parse_name_info(args: &[String]) -> Result<Value, CliError> {
+    if args.len() != 1 || args[0].starts_with('-') {
+        return Err(CliError::Usage("name-info requires <alias>".into()));
+    }
+    Ok(json!({ "name": args[0] }))
+}
+
+fn parse_attribution(args: &[String]) -> Result<Value, CliError> {
+    let mut name: Option<String> = None;
+    let mut rex_block_id: Option<String> = None;
+    let mut agent_id: Option<AgentId> = None;
+    let mut incarnation_id: Option<IncarnationId> = None;
+    let mut refresh = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--refresh" => refresh = true,
+            "--rex-block" => {
+                i += 1;
+                rex_block_id = Some(take_arg(args, i, "--rex-block")?);
+            }
+            "--agent-id" => {
+                i += 1;
+                agent_id = Some(
+                    take_arg(args, i, "--agent-id")?
+                        .parse::<AgentId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--incarnation-id" => {
+                i += 1;
+                incarnation_id = Some(
+                    take_arg(args, i, "--incarnation-id")?
+                        .parse::<IncarnationId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `attribution` flag `{other}`"
+                )));
+            }
+            pos if name.is_none() => name = Some(pos.to_string()),
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `attribution` arg `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(json!({
+        "name": name,
+        "rex_block_id": rex_block_id,
+        "agent_id": agent_id,
+        "incarnation_id": incarnation_id,
+        "refresh": refresh,
+    }))
+}
+
+fn parse_report(args: &[String]) -> Result<Value, CliError> {
+    let mut live = false;
+    let mut active = false;
     for arg in args {
-        if arg == "--all" {
-            all = true;
-        } else if arg.starts_with('-') {
-            return Err(CliError::Usage(format!("unexpected `who` flag `{arg}`")));
-        } else if name.is_none() {
-            name = Some(arg.clone());
-        } else {
-            return Err(CliError::Usage("who accepts at most one alias".into()));
+        match arg.as_str() {
+            "--live" => live = true,
+            "--active" => active = true,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `report` arg `{other}`"
+                )));
+            }
         }
     }
-    Ok(json!({ "name": name, "all": all }))
+    Ok(json!({ "live": live, "active": active }))
+}
+
+fn parse_notice(args: &[String]) -> Result<Value, CliError> {
+    let mut body = BodySource::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--body" => {
+                i += 1;
+                body.set_inline(take_arg(args, i, "--body")?)?;
+            }
+            "--file" => {
+                i += 1;
+                body.set_file(take_arg(args, i, "--file")?)?;
+            }
+            "--stdin" => body.set_stdin()?,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `notice` arg `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let text = body.read_text()?;
+    Ok(json!({ "body": text }))
 }
 
 fn parse_tell(args: &[String]) -> Result<Value, CliError> {
@@ -609,6 +1122,7 @@ fn parse_pending(args: &[String]) -> Result<Value, CliError> {
 fn parse_snooze(args: &[String]) -> Result<Value, CliError> {
     let mut ask_id: Option<MessageId> = None;
     let mut duration_ms: Option<i64> = None;
+    let mut until_ms: Option<i64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -623,6 +1137,14 @@ fn parse_snooze(args: &[String]) -> Result<Value, CliError> {
                 duration_ms = Some(
                     raw.parse::<i64>()
                         .map_err(|e| CliError::Usage(format!("invalid --ms: {e}")))?,
+                );
+            }
+            "--until-ms" => {
+                i += 1;
+                let raw = take_arg(args, i, "--until-ms")?;
+                until_ms = Some(
+                    raw.parse::<i64>()
+                        .map_err(|e| CliError::Usage(format!("invalid --until-ms: {e}")))?,
                 );
             }
             other if other.starts_with('-') => {
@@ -646,9 +1168,48 @@ fn parse_snooze(args: &[String]) -> Result<Value, CliError> {
     }
     let ask_id =
         ask_id.ok_or_else(|| CliError::Usage("reminder-snooze requires <ask-id>".into()))?;
-    let duration_ms = duration_ms
-        .ok_or_else(|| CliError::Usage("reminder-snooze requires --for <dur> or --ms".into()))?;
-    Ok(json!({ "ask_id": ask_id, "duration_ms": duration_ms }))
+    if duration_ms.is_some() == until_ms.is_some() {
+        return Err(CliError::Usage(
+            "reminder-snooze requires exactly one of --for/--ms or --until-ms".into(),
+        ));
+    }
+    Ok(json!({ "ask_id": ask_id, "duration_ms": duration_ms, "until_ms": until_ms }))
+}
+
+fn parse_reminder_interval(args: &[String]) -> Result<Value, CliError> {
+    let mut ask_id: Option<MessageId> = None;
+    let mut every_ms: Option<i64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--every" => {
+                i += 1;
+                every_ms = Some(parse_duration_ms(&take_arg(args, i, "--every")?)?);
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `reminder-interval` flag `{other}`"
+                )));
+            }
+            pos if ask_id.is_none() => {
+                ask_id = Some(
+                    pos.parse::<MessageId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `reminder-interval` arg `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let ask_id =
+        ask_id.ok_or_else(|| CliError::Usage("reminder-interval requires <ask-id>".into()))?;
+    let every_ms = every_ms
+        .ok_or_else(|| CliError::Usage("reminder-interval requires --every <DUR>".into()))?;
+    Ok(json!({ "ask_id": ask_id, "every_ms": every_ms }))
 }
 
 fn parse_cancel(args: &[String]) -> Result<Value, CliError> {
@@ -688,6 +1249,8 @@ fn parse_cancel(args: &[String]) -> Result<Value, CliError> {
 fn parse_retire(args: &[String]) -> Result<Value, CliError> {
     let mut target: Option<String> = None;
     let mut agent_id: Option<AgentId> = None;
+    let mut incarnation_id: Option<IncarnationId> = None;
+    let mut close_block = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -699,6 +1262,15 @@ fn parse_retire(args: &[String]) -> Result<Value, CliError> {
                         .map_err(|e| CliError::Usage(e.to_string()))?,
                 );
             }
+            "--incarnation" => {
+                i += 1;
+                let raw = take_arg(args, i, "--incarnation")?;
+                incarnation_id = Some(
+                    raw.parse::<IncarnationId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--close-block" => close_block = true,
             other if other.starts_with('-') => {
                 return Err(CliError::Usage(format!(
                     "unexpected `retire` flag `{other}`"
@@ -713,7 +1285,12 @@ fn parse_retire(args: &[String]) -> Result<Value, CliError> {
         }
         i += 1;
     }
-    Ok(json!({ "target": target, "agent_id": agent_id }))
+    Ok(json!({
+        "target": target,
+        "agent_id": agent_id,
+        "incarnation_id": incarnation_id,
+        "close_block": close_block,
+    }))
 }
 
 fn parse_notices(args: &[String]) -> Result<Value, CliError> {
@@ -843,20 +1420,31 @@ fn help_text() -> &'static str {
         "  --skill                Print embedded agent skill\n",
         "  --version              Print version\n\n",
         "Subcommands:\n",
-        "  start [--name N] [--cwd DIR] [--backend B] [--wait-ready] [-- arg...]\n",
-        "  adopt [--name N] [--backend B]\n",
+        "  start [--name N] [--cwd DIR] [--backend B] [--wait-ready] [--parentless|--parent-id ID]\n",
+        "        [--logical-id ID] [--requested-model M] [--requested-provider P] [--requested-effort E]\n",
+        "        [--placement split|window|detached] [--split-direction horizontal|vertical]\n",
+        "        [--split-side before|after] [--anchor-block ID|--window-id ID] [--ratio F] [--focus]\n",
+        "        [(--tell|--ask) (--body TEXT|--file PATH|--stdin)] [-- arg...]\n",
+        "  handoff --replace INCARNATION-ID|ALIAS <start flags...>\n",
+        "  adopt [--name N] [--backend B] [--logical-id ID] [--parentless|--parent-id ID]\n",
+        "  rename [ALIAS] --name NEW-NAME\n",
         "  session-report --session-id ID [--backend B]\n",
-        "  who [NAME] [--all]\n",
+        "  who [NAME | --rex-block ID | --agent-id ID | --incarnation-id ID] [--all] [--history|--resolve|--refresh]\n",
         "  whoami\n",
+        "  name-info <ALIAS>\n",
+        "  attribution [ALIAS | --rex-block ID | --agent-id ID | --incarnation-id ID] [--refresh]\n",
+        "  report [--live] [--active]\n",
         "  tell <TARGET> (--body TEXT | --file PATH | --stdin)\n",
         "  ask <TARGET> (--body TEXT | --file PATH | --stdin) [--remind-after-ms MS | --no-remind]\n",
         "  reply <ASK_ID> (--progress | --final) (--body TEXT | --file PATH | --stdin)\n",
         "  ask-info <ASK_ID>\n",
         "  pending [--agent NAME | --mine]\n",
-        "  reminder-snooze <ASK_ID> --for <DUR>\n",
+        "  reminder-snooze <ASK_ID> (--for <DUR> | --until-ms MS)\n",
+        "  reminder-interval <ASK_ID> --every <DUR>\n",
         "  reminder-disable <ASK_ID>\n",
         "  cancel <ASK_ID> --reason TEXT\n",
-        "  retire <TARGET>\n",
+        "  retire (<TARGET> | --agent-id ID | --incarnation ID) [--close-block]\n",
+        "  notice (--body TEXT | --file PATH | --stdin)\n",
         "  notices [--limit N]\n",
         "  recover\n"
     )

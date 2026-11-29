@@ -1,5 +1,6 @@
 //! SQLite durable coordination store and transactional state transitions.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -10,15 +11,23 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::domain::{
-    AgentId, DeliveryId, DeliveryOutcome, IncarnationId, IncarnationState, MessageId, MessageKind,
-    NoticeId, ObligationState, OperationId, OperationOutcome, SubmissionEvidence,
+    AgentId, DeliveryId, DeliveryOutcome, DeliveryTransport, IncarnationId, IncarnationState,
+    MessageId, MessageKind, NoticeId, ObligationState, OperationId, OperationOutcome,
+    ReplyDelivery, SubmissionEvidence,
 };
 use crate::rex::RexSnapshot;
 
 const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
+const MIGRATION_002: &str = include_str!("../migrations/002_lifecycle_and_inspection.sql");
 
 /// Default ask reminder cadence (45 minutes).
 pub const DEFAULT_REMIND_INTERVAL_MS: i64 = 45 * 60 * 1000;
+
+/// Default grace period before an ask with an absent party is orphaned (5 minutes).
+pub const DEFAULT_ASK_ORPHAN_GRACE_MS: i64 = 5 * 60 * 1000;
+
+/// Default grace period before settled dead identities are archived (10 minutes).
+pub const DEFAULT_ARCHIVE_GRACE_MS: i64 = 10 * 60 * 1000;
 
 /// Classified errors raised by the durable store.
 #[derive(Debug, Error)]
@@ -54,6 +63,17 @@ impl StoreError {
     }
 }
 
+/// Result of outcome-aware idempotency inspection.
+#[derive(Debug, Clone)]
+pub enum IdempotencyCheck {
+    New,
+    Replay(Value),
+    Mismatch { prior_outcome: String },
+    InFlight,
+    Unknown,
+    RetryAllowed,
+}
+
 /// Durable agent summary joined with its latest incarnation if present.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecord {
@@ -62,6 +82,11 @@ pub struct AgentRecord {
     pub home_cwd: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_agent_id: Option<AgentId>,
+    pub parentless: bool,
+    pub delivery_transport: DeliveryTransport,
+    pub addressable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub incarnation_id: Option<IncarnationId>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,6 +99,135 @@ pub struct AgentRecord {
     pub backend_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_rename_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backend_args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_effort: Option<String>,
+}
+
+/// Requested launch attribution for an incarnation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestedAttribution {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// Attribution evidence read for a specific incarnation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributionRecord {
+    pub agent_id: AgentId,
+    pub incarnation_id: IncarnationId,
+    pub public_name: String,
+    pub backend_kind: String,
+    pub incarnation_state: IncarnationState,
+    pub requested: RequestedAttribution,
+    pub requested_backend_args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+}
+
+/// Claimant entry for `name-info` / `who --history` / `who --resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameClaimant {
+    pub agent_id: AgentId,
+    pub created_at_ms: i64,
+    pub delivery_transport: DeliveryTransport,
+    pub has_ready_incarnation: bool,
+    pub addressable: bool,
+    pub unresolved_count: i64,
+    pub archived: bool,
+}
+
+/// Read-only name inspection record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameInfoRecord {
+    pub public_name: String,
+    pub claimants: Vec<NameClaimant>,
+    pub unresolved: Vec<ObligationRecord>,
+}
+
+/// Result of `who --resolve <alias>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameResolveRecord {
+    pub public_name: String,
+    pub agent_id: AgentId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incarnation_id: Option<IncarnationId>,
+    pub delivery_transport: DeliveryTransport,
+    pub addressable: bool,
+    pub selection_reason: &'static str,
+    pub claimants: Vec<NameClaimant>,
+    pub unresolved: Vec<ObligationRecord>,
+}
+
+/// Fleet report payload for `crest report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetReport {
+    pub generated_at_ms: i64,
+    pub agents: Vec<ReportAgent>,
+    pub obligations: Vec<ReportObligation>,
+}
+
+/// Agent node in [`FleetReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportAgent {
+    pub agent_id: AgentId,
+    pub public_name: String,
+    pub home_cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<AgentId>,
+    pub parentless: bool,
+    pub delivery_transport: DeliveryTransport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub incarnations: Vec<ReportIncarnation>,
+}
+
+/// Incarnation entry in [`ReportAgent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportIncarnation {
+    pub incarnation_id: IncarnationId,
+    pub state: IncarnationState,
+    pub backend_kind: String,
+    pub rex_session_id: String,
+    pub rex_block_id: String,
+    pub requested: RequestedAttribution,
+    pub requested_backend_args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    pub started_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_operation: Option<(OperationId, String, OperationOutcome)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_osc_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renew: Option<Value>,
+}
+
+/// Obligation entry in [`FleetReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportObligation {
+    pub ask_message_id: MessageId,
+    pub waiting_agent_id: AgentId,
+    pub owing_agent_id: AgentId,
+    pub state: ObligationState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolving_message_id: Option<MessageId>,
+    pub created_at_ms: i64,
+    pub last_activity_at_ms: i64,
 }
 
 /// Durable obligation summary for `pending` and `ask-info`.
@@ -93,10 +247,22 @@ pub struct ObligationRecord {
     pub remind_interval_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_reminder_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snooze_until_ms: Option<i64>,
     pub reminders_disabled: bool,
+    pub reply_delivery: ReplyDelivery,
     pub created_at_ms: i64,
     pub last_activity_at_ms: i64,
     pub body: String,
+}
+
+/// Unseen ask cancellation surfaced on next `pending` check after re-adoption.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnseenCancellation {
+    pub ask_message_id: MessageId,
+    pub role: &'static str,
+    pub reason: String,
+    pub cancelled_at_ms: i64,
 }
 
 /// Queued delivery waiting to be injected into a target Rex block.
@@ -142,16 +308,26 @@ pub struct RecoveryReport {
     pub notices_created: usize,
 }
 
-/// Parameters for declaring a new `start` or `adopt` launch in SQLite.
+/// An orphaned ask along with optional still-addressable waiting/owing agent targets.
+pub type OrphanedAskNotification = (ObligationRecord, Option<AgentRecord>, Option<AgentRecord>);
+
+/// Parameters for declaring a new `start`, `handoff`, or `adopt` launch in SQLite.
 #[derive(Debug, Clone, Copy)]
 pub struct LaunchSpec<'a> {
     pub kind: &'a str,
     pub public_name: &'a str,
     pub home_cwd: &'a str,
     pub parent_agent_id: Option<AgentId>,
+    pub parentless: bool,
+    pub logical_id: Option<AgentId>,
+    pub supersedes_incarnation_id: Option<IncarnationId>,
     pub rex_session_id: &'a str,
     pub rex_block_id: &'a str,
     pub backend_kind: &'a str,
+    pub backend_args: &'a [String],
+    pub requested_model: Option<&'a str>,
+    pub requested_provider: Option<&'a str>,
+    pub requested_effort: Option<&'a str>,
     pub now_ms: i64,
 }
 
@@ -164,10 +340,11 @@ pub struct NewMessageSpec<'a> {
     pub reply_to_message_id: Option<MessageId>,
     pub body: &'a str,
     pub remind_interval_ms: Option<i64>,
+    pub reply_delivery: ReplyDelivery,
     pub now_ms: i64,
 }
 
-/// Newly created `start` or `adopt` operation + incarnation handles.
+/// Newly created `start`, `handoff`, or `adopt` operation + incarnation handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeclaredLaunch {
     pub agent_id: AgentId,
@@ -221,48 +398,84 @@ impl Store {
         i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
     }
 
-    /// Look up a previously committed receipt for `idempotency_key`.
+    /// Begin or check an outcome-aware idempotency record.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Sqlite`] if the query fails.
-    pub fn lookup_idempotency(&self, key: &str) -> Result<Option<Value>, StoreError> {
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT response_json FROM idempotency_records WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match raw {
-            Some(text) => Ok(serde_json::from_str(&text).ok()),
-            None => Ok(None),
-        }
-    }
-
-    /// Record an idempotent response JSON if `key` is provided.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlite`] if the insert fails.
-    pub fn record_idempotency(
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn begin_idempotency(
         &mut self,
         key: &str,
         method: &str,
-        response: &Value,
+        fingerprint: &str,
         now_ms: i64,
+    ) -> Result<IdempotencyCheck, StoreError> {
+        let tx = self.conn.transaction()?;
+        let existing: Option<(String, String, Option<String>, String)> = tx
+            .query_row(
+                "SELECT method, outcome, fingerprint, response_json
+                 FROM idempotency_records WHERE key = ?1",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+
+        let Some((prev_method, outcome, prev_fp, response_json)) = existing else {
+            tx.execute(
+                "INSERT INTO idempotency_records (key, method, outcome, fingerprint, response_json, created_at_ms)
+                 VALUES (?1, ?2, 'in_flight', ?3, '{}', ?4)",
+                params![key, method, fingerprint, now_ms],
+            )?;
+            tx.commit()?;
+            return Ok(IdempotencyCheck::New);
+        };
+
+        match outcome.as_str() {
+            "succeeded" => {
+                if prev_method == method
+                    && prev_fp.as_deref().is_none_or(|fp| fp == fingerprint)
+                    && let Ok(val) = serde_json::from_str::<Value>(&response_json)
+                {
+                    return Ok(IdempotencyCheck::Replay(val));
+                }
+                Ok(IdempotencyCheck::Mismatch {
+                    prior_outcome: outcome,
+                })
+            }
+            "failed" => {
+                tx.execute(
+                    "UPDATE idempotency_records
+                     SET method = ?1, outcome = 'in_flight', fingerprint = ?2, created_at_ms = ?3
+                     WHERE key = ?4",
+                    params![method, fingerprint, now_ms, key],
+                )?;
+                tx.commit()?;
+                Ok(IdempotencyCheck::RetryAllowed)
+            }
+            "in_flight" => Ok(IdempotencyCheck::InFlight),
+            _ => Ok(IdempotencyCheck::Unknown),
+        }
+    }
+
+    /// Finalize an idempotency record as `succeeded`, `failed`, or `unknown`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if the update fails.
+    pub fn finish_idempotency(
+        &mut self,
+        key: &str,
+        outcome: &str,
+        response: &Value,
     ) -> Result<(), StoreError> {
-        let json_text = response.to_string();
         self.conn.execute(
-            "INSERT OR IGNORE INTO idempotency_records (key, method, response_json, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![key, method, json_text, now_ms],
+            "UPDATE idempotency_records SET outcome = ?1, response_json = ?2 WHERE key = ?3",
+            params![outcome, response.to_string(), key],
         )?;
         Ok(())
     }
 
-    /// Idempotently recover stranded `submitted` operations and deliveries to `unknown`.
+    /// Idempotently recover stranded `submitted` operations, deliveries, and idempotency rows.
     ///
     /// # Errors
     ///
@@ -271,7 +484,6 @@ impl Store {
         let tx = self.conn.transaction()?;
         let mut report = RecoveryReport::default();
 
-        // Recover stranded submitted operations (`start`, `adopt`, `retire`).
         let stranded_ops: Vec<(OperationId, String, Option<AgentId>, Option<IncarnationId>)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, kind, agent_id, incarnation_id FROM operations WHERE outcome = 'submitted'",
@@ -308,7 +520,6 @@ impl Store {
             report.notices_created += 1;
         }
 
-        // Recover stranded submitted deliveries -> `unknown` (never re-queued!).
         let stranded_deliveries: Vec<(DeliveryId, MessageId, AgentId, Option<IncarnationId>)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, message_id, target_agent_id, target_incarnation_id
@@ -340,7 +551,11 @@ impl Store {
             report.notices_created += 1;
         }
 
-        // Clean up any leftover `starting` incarnation whose operation is no longer active.
+        tx.execute(
+            "UPDATE idempotency_records SET outcome = 'unknown' WHERE outcome = 'in_flight'",
+            [],
+        )?;
+
         let orphan_starting = tx.execute(
             "UPDATE incarnations
              SET state = 'unknown'
@@ -358,9 +573,8 @@ impl Store {
 
     /// Reconcile `Ready` incarnations against Rex's live snapshot.
     ///
-    /// Marks incarnations `ended` when their `(rex_session_id, rex_block_id)` seat
-    /// is missing from Rex or has exited. Returns `(agent_id, session_id, block_id, public_name)`
-    /// for live seats that still match.
+    /// Settles pending renames against live block labels, marks absent/exited
+    /// seats `lost` with an operator notice, and returns still-live seats.
     ///
     /// # Errors
     ///
@@ -374,7 +588,7 @@ impl Store {
         let live_agents = load_live_ready_tx(&tx)?;
         let mut still_live = Vec::new();
 
-        for rec in live_agents {
+        for mut rec in live_agents {
             let (Some(sess), Some(blk), Some(inc_id)) = (
                 rec.rex_session_id.as_deref(),
                 rec.rex_block_id.as_deref(),
@@ -383,47 +597,70 @@ impl Store {
                 continue;
             };
             let matched = snapshot.find_block(sess, blk);
-            let alive = matched.is_some_and(|b| !b.exited);
-            if alive {
-                still_live.push(rec);
-            } else {
+            let Some(obs) = matched.filter(|b| !b.exited) else {
                 tx.execute(
-                    "UPDATE incarnations SET state = 'ended', ended_at_ms = ?1 WHERE id = ?2",
+                    "UPDATE incarnations
+                     SET state = 'lost', ended_at_ms = ?1, pending_rename_name = NULL
+                     WHERE id = ?2 AND state = 'ready'",
                     params![now_ms, inc_id],
                 )?;
+                let summary = format!(
+                    "agent `{}` (incarnation {inc_id}) lost live Rex seat ({sess}, {blk})",
+                    rec.public_name
+                );
+                tx.execute(
+                    "INSERT INTO operator_notices (kind, agent_id, incarnation_id, summary, created_at_ms)
+                     VALUES ('incarnation_lost', ?1, ?2, ?3, ?4)",
+                    params![rec.agent_id, inc_id, summary, now_ms],
+                )?;
+                continue;
+            };
+
+            if let Some(target_name) = rec.pending_rename_name.clone() {
+                if obs.label == target_name {
+                    tx.execute(
+                        "UPDATE agents SET public_name = ?1 WHERE id = ?2",
+                        params![target_name, rec.agent_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE incarnations SET pending_rename_name = NULL WHERE id = ?1",
+                        params![inc_id],
+                    )?;
+                    rec.public_name = target_name;
+                    rec.pending_rename_name = None;
+                } else if obs.label == rec.public_name {
+                    tx.execute(
+                        "UPDATE incarnations SET pending_rename_name = NULL WHERE id = ?1",
+                        params![inc_id],
+                    )?;
+                    rec.pending_rename_name = None;
+                }
             }
+            still_live.push(rec);
         }
         tx.commit()?;
         Ok(still_live)
     }
 
-    /// Declare a new launch (`start` or `adopt`) on a seat, enforcing alias/seat/cwd invariants.
+    /// Declare a new launch (`start`, `handoff`, or `adopt`) on a seat.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Conflict`] if a live holder blocks the alias or seat,
-    /// or if continuing an existing alias from a different `home_cwd`.
+    /// if `logical_id` is invalid/socket-waiter, or if `home_cwd` differs without
+    /// an explicit continuation selector.
     pub fn declare_launch(&mut self, spec: LaunchSpec<'_>) -> Result<DeclaredLaunch, StoreError> {
-        let LaunchSpec {
-            kind,
-            public_name,
-            home_cwd,
-            parent_agent_id,
-            rex_session_id,
-            rex_block_id,
-            backend_kind,
-            now_ms,
-        } = spec;
         let tx = self.conn.transaction()?;
 
-        // Check seat conflict first.
         let seat_holder: Option<(AgentId, String)> = tx
             .query_row(
                 "SELECT a.id, a.public_name
                  FROM incarnations i
                  JOIN agents a ON a.id = i.agent_id
-                 WHERE i.rex_session_id = ?1 AND i.rex_block_id = ?2 AND i.state IN ('starting', 'ready')",
-                params![rex_session_id, rex_block_id],
+                 WHERE i.rex_session_id = ?1
+                   AND i.rex_block_id = ?2
+                   AND i.state IN ('starting', 'ready', 'retiring')",
+                params![spec.rex_session_id, spec.rex_block_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -431,18 +668,41 @@ impl Store {
             return Err(StoreError::Conflict {
                 code: "seat_occupied",
                 message: format!(
-                    "Rex block ({rex_session_id}, {rex_block_id}) already belongs to agent `{holder_name}` (id={holder_id})"
+                    "Rex block ({}, {}) already belongs to agent `{holder_name}` (id={holder_id})",
+                    spec.rex_session_id, spec.rex_block_id
                 ),
             });
         }
 
-        let agent_id =
-            resolve_or_create_agent_tx(&tx, public_name, home_cwd, parent_agent_id, now_ms)?;
+        let agent_id = resolve_or_create_agent_tx(&tx, &spec)?;
+        let args_json = serde_json::to_string(spec.backend_args).unwrap_or_else(|_| "[]".into());
+        let intent_json = serde_json::json!({
+            "kind": spec.kind,
+            "public_name": spec.public_name,
+            "home_cwd": spec.home_cwd,
+            "backend_kind": spec.backend_kind,
+            "supersedes_incarnation_id": spec.supersedes_incarnation_id,
+        })
+        .to_string();
 
         tx.execute(
-            "INSERT INTO incarnations (agent_id, rex_session_id, rex_block_id, backend_kind, state, started_at_ms)
-             VALUES (?1, ?2, ?3, ?4, 'starting', ?5)",
-            params![agent_id, rex_session_id, rex_block_id, backend_kind, now_ms],
+            "INSERT INTO incarnations (
+                 agent_id, rex_session_id, rex_block_id, backend_kind,
+                 backend_args_json, requested_model, requested_provider, requested_effort,
+                 supersedes_incarnation_id, state, started_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10)",
+            params![
+                agent_id,
+                spec.rex_session_id,
+                spec.rex_block_id,
+                spec.backend_kind,
+                args_json,
+                spec.requested_model,
+                spec.requested_provider,
+                spec.requested_effort,
+                spec.supersedes_incarnation_id,
+                spec.now_ms
+            ],
         )?;
         let incarnation_id =
             IncarnationId::new(tx.last_insert_rowid()).map_err(|err| StoreError::Conflict {
@@ -451,9 +711,9 @@ impl Store {
             })?;
 
         tx.execute(
-            "INSERT INTO operations (kind, agent_id, incarnation_id, outcome, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, 'declared', ?4, ?4)",
-            params![kind, agent_id, incarnation_id, now_ms],
+            "INSERT INTO operations (kind, agent_id, incarnation_id, outcome, intent_json, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, 'declared', ?4, ?5, ?5)",
+            params![spec.kind, agent_id, incarnation_id, intent_json, spec.now_ms],
         )?;
         let operation_id =
             OperationId::new(tx.last_insert_rowid()).map_err(|err| StoreError::Conflict {
@@ -491,7 +751,10 @@ impl Store {
         Ok(())
     }
 
-    /// Commit a `start` or `adopt` operation as `accepted` and promote its incarnation to `ready`.
+    /// Commit a `start`, `handoff`, or `adopt` operation as `accepted` and promote its incarnation to `ready`.
+    ///
+    /// Atomically demotes any superseded handoff predecessor (including interrupted
+    /// handoffs on the same adopted seat) to `superseded`.
     ///
     /// # Errors
     ///
@@ -503,23 +766,80 @@ impl Store {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
+        let row: (Option<IncarnationId>, String, String, String) = tx.query_row(
+            "SELECT i.supersedes_incarnation_id, i.rex_session_id, o.kind,
+                    COALESCE(i.backend_args_json, '[]')
+             FROM incarnations i
+             LEFT JOIN operations o ON o.id = i.start_operation_id
+             WHERE i.id = ?1",
+            params![launch.incarnation_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let (supersedes, rex_session_id, op_kind, _) = row;
+
+        if let Some(pred_id) = supersedes {
+            tx.execute(
+                "UPDATE incarnations SET state = 'superseded', ended_at_ms = ?1
+                 WHERE id = ?2 AND state IN ('starting', 'ready')",
+                params![now_ms, pred_id],
+            )?;
+        }
+
+        if op_kind == "adopt" {
+            // If adopting onto the exact seat of an interrupted handoff start, demote its predecessor too.
+            let interrupted_preds: Vec<IncarnationId> = {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT supersedes_incarnation_id
+                     FROM incarnations
+                     WHERE agent_id = ?1 AND rex_session_id = ?2 AND rex_block_id = ?3
+                       AND id != ?4 AND state IN ('unknown', 'failed')
+                       AND supersedes_incarnation_id IS NOT NULL",
+                )?;
+                let rows = stmt.query_map(
+                    params![
+                        launch.agent_id,
+                        rex_session_id,
+                        rex_block_id,
+                        launch.incarnation_id
+                    ],
+                    |r| r.get(0),
+                )?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for pred_id in interrupted_preds {
+                tx.execute(
+                    "UPDATE incarnations SET state = 'superseded', ended_at_ms = ?1
+                     WHERE id = ?2 AND state IN ('starting', 'ready')",
+                    params![now_ms, pred_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE incarnations SET state = 'superseded', ended_at_ms = COALESCE(ended_at_ms, ?1)
+                 WHERE agent_id = ?2 AND rex_session_id = ?3 AND rex_block_id = ?4
+                   AND id != ?5 AND state = 'unknown'",
+                params![
+                    now_ms,
+                    launch.agent_id,
+                    rex_session_id,
+                    rex_block_id,
+                    launch.incarnation_id
+                ],
+            )?;
+        }
+
         tx.execute(
-            "UPDATE incarnations
-             SET rex_block_id = ?1, state = 'ready'
-             WHERE id = ?2",
+            "UPDATE incarnations SET rex_block_id = ?1, state = 'ready' WHERE id = ?2",
             params![rex_block_id, launch.incarnation_id],
         )?;
         tx.execute(
-            "UPDATE operations
-             SET outcome = 'accepted', updated_at_ms = ?1
-             WHERE id = ?2",
+            "UPDATE operations SET outcome = 'accepted', updated_at_ms = ?1 WHERE id = ?2",
             params![now_ms, launch.operation_id],
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Commit a failed or unknown launch outcome cleanly.
+    /// Commit a failed, rejected, or unknown launch outcome cleanly.
     ///
     /// # Errors
     ///
@@ -529,14 +849,22 @@ impl Store {
         launch: DeclaredLaunch,
         outcome: OperationOutcome,
         incarnation_state: IncarnationState,
+        rex_block_id: Option<&str>,
         detail: &str,
         now_ms: i64,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "UPDATE incarnations SET state = ?1, ended_at_ms = ?2 WHERE id = ?3",
-            params![incarnation_state, now_ms, launch.incarnation_id],
-        )?;
+        if let Some(blk) = rex_block_id {
+            tx.execute(
+                "UPDATE incarnations SET rex_block_id = ?1, state = ?2, ended_at_ms = ?3 WHERE id = ?4",
+                params![blk, incarnation_state, now_ms, launch.incarnation_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE incarnations SET state = ?1, ended_at_ms = ?2 WHERE id = ?3",
+                params![incarnation_state, now_ms, launch.incarnation_id],
+            )?;
+        }
         tx.execute(
             "UPDATE operations SET outcome = ?1, detail_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
             params![outcome, detail, now_ms, launch.operation_id],
@@ -556,11 +884,204 @@ impl Store {
         Ok(())
     }
 
+    /// Check whether `(rex_session_id, rex_block_id)` has a unique continuable prior identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on ambiguity or SQLite error.
+    pub fn find_continuable_seat(
+        &self,
+        rex_session_id: &str,
+        rex_block_id: &str,
+    ) -> Result<Option<(AgentRecord, Option<IncarnationId>)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT i.agent_id
+             FROM incarnations i
+             WHERE i.rex_session_id = ?1 AND i.rex_block_id = ?2
+               AND i.state IN ('lost', 'unknown', 'failed')",
+        )?;
+        let ids: Vec<AgentId> = stmt
+            .query_map(params![rex_session_id, rex_block_id], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        match ids.as_slice() {
+            [] => Ok(None),
+            [agent_id] => {
+                let rec = load_agent_by_id(&self.conn, *agent_id)?;
+                if rec.incarnation_state.is_some_and(IncarnationState::is_live) {
+                    return Err(StoreError::Conflict {
+                        code: "seat_occupied",
+                        message: format!(
+                            "agent `{}` (id={agent_id}) already holds a live incarnation",
+                            rec.public_name
+                        ),
+                    });
+                }
+                let pred: Option<IncarnationId> = self
+                    .conn
+                    .query_row(
+                        "SELECT supersedes_incarnation_id FROM incarnations
+                         WHERE agent_id = ?1 AND rex_session_id = ?2 AND rex_block_id = ?3
+                           AND state IN ('unknown', 'failed')
+                           AND supersedes_incarnation_id IS NOT NULL
+                         ORDER BY id DESC LIMIT 1",
+                        params![agent_id, rex_session_id, rex_block_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                Ok(Some((rec, pred)))
+            }
+            many => Err(StoreError::Conflict {
+                code: "ambiguous_seat_continuation",
+                message: format!(
+                    "multiple prior logical agents ({}) match seat ({rex_session_id}, {rex_block_id}); pass --logical-id",
+                    many.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            }),
+        }
+    }
+
+    /// Declare a `rename` operation and persist `pending_rename_name` before mutating Rex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] if `new_name` is held by another live agent or
+    /// if a rename is already pending on the incarnation.
+    pub fn declare_rename(
+        &mut self,
+        agent: &AgentRecord,
+        new_name: &str,
+        now_ms: i64,
+    ) -> Result<(IncarnationId, OperationId), StoreError> {
+        let inc_id = agent.incarnation_id.ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "agent `{}` has no ready incarnation",
+                agent.public_name
+            ))
+        })?;
+        let tx = self.conn.transaction()?;
+        ensure_name_not_held_live_tx(&tx, new_name, None, Some(agent.agent_id))?;
+
+        let changed = tx.execute(
+            "UPDATE incarnations SET pending_rename_name = ?1
+             WHERE id = ?2 AND state = 'ready' AND pending_rename_name IS NULL",
+            params![new_name, inc_id],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                code: "rename_conflict",
+                message: "only a ready incarnation with no pending rename can be renamed".into(),
+            });
+        }
+
+        let intent_json = serde_json::json!({
+            "from": agent.public_name,
+            "to": new_name,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO operations (kind, agent_id, incarnation_id, outcome, intent_json, created_at_ms, updated_at_ms)
+             VALUES ('rename', ?1, ?2, 'submitted', ?3, ?4, ?4)",
+            params![agent.agent_id, inc_id, intent_json, now_ms],
+        )?;
+        let op_id =
+            OperationId::new(tx.last_insert_rowid()).map_err(|err| StoreError::Conflict {
+                code: "internal_id",
+                message: err.to_string(),
+            })?;
+        tx.commit()?;
+        Ok((inc_id, op_id))
+    }
+
+    /// Commit a confirmed `rename` onto `agents.public_name` without creating a new incarnation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on conflict or SQLite failure.
+    pub fn commit_rename(
+        &mut self,
+        agent_id: AgentId,
+        incarnation_id: IncarnationId,
+        operation_id: OperationId,
+        new_name: &str,
+        now_ms: i64,
+    ) -> Result<AgentRecord, StoreError> {
+        let tx = self.conn.transaction()?;
+        ensure_name_not_held_live_tx(&tx, new_name, None, Some(agent_id))?;
+        let changed = tx.execute(
+            "UPDATE incarnations SET pending_rename_name = NULL
+             WHERE id = ?1 AND state = 'ready' AND pending_rename_name = ?2",
+            params![incarnation_id, new_name],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                code: "rename_conflict",
+                message: "no matching pending rename on ready incarnation".into(),
+            });
+        }
+        tx.execute(
+            "UPDATE agents SET public_name = ?1 WHERE id = ?2",
+            params![new_name, agent_id],
+        )?;
+        tx.execute(
+            "UPDATE operations SET outcome = 'succeeded', updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, operation_id],
+        )?;
+        let rec = load_agent_by_id_tx(&tx, agent_id)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// Abandon or mark unknown a `rename` operation after Rex failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn finish_rename_error(
+        &mut self,
+        agent_id: AgentId,
+        incarnation_id: IncarnationId,
+        operation_id: OperationId,
+        outcome: OperationOutcome,
+        detail: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        if matches!(
+            outcome,
+            OperationOutcome::Rejected | OperationOutcome::Failed
+        ) {
+            tx.execute(
+                "UPDATE incarnations SET pending_rename_name = NULL WHERE id = ?1",
+                params![incarnation_id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE operations SET outcome = ?1, detail_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            params![outcome, detail, now_ms, operation_id],
+        )?;
+        if outcome == OperationOutcome::Unknown {
+            let summary = format!(
+                "rename operation {operation_id} for agent {agent_id} ended with `unknown`: {detail}"
+            );
+            tx.execute(
+                "INSERT INTO operator_notices (kind, agent_id, incarnation_id, operation_id, summary, created_at_ms)
+                 VALUES ('operation_unknown', ?1, ?2, ?3, ?4, ?5)",
+                params![agent_id, incarnation_id, operation_id, summary, now_ms],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Record a `SessionStart` hook's backend kind and native session ID onto the live seat.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::NotFound`] if no live incarnation owns `(session_id, block_id)`.
+    /// Returns [`StoreError::NotFound`] if no live incarnation owns `(rex_session_id, rex_block_id)`.
     pub fn record_native_session(
         &mut self,
         rex_session_id: &str,
@@ -568,6 +1089,7 @@ impl Store {
         backend_kind: &str,
         native_session_id: &str,
     ) -> Result<AgentRecord, StoreError> {
+        let now_ms = Self::now_ms();
         let tx = self.conn.transaction()?;
         let row: Option<(AgentId, IncarnationId)> = tx
             .query_row(
@@ -584,11 +1106,10 @@ impl Store {
             )));
         };
 
-        // Ensure no other live incarnation holds this native_session_id.
         let other: Option<AgentId> = tx
             .query_row(
                 "SELECT agent_id FROM incarnations
-                 WHERE native_session_id = ?1 AND id != ?2 AND state IN ('starting', 'ready')",
+                 WHERE native_session_id = ?1 AND id != ?2 AND state IN ('starting', 'ready', 'retiring')",
                 params![native_session_id, inc_id],
                 |r| r.get(0),
             )
@@ -604,13 +1125,17 @@ impl Store {
 
         if backend_kind == "unknown" || backend_kind.is_empty() {
             tx.execute(
-                "UPDATE incarnations SET native_session_id = ?1 WHERE id = ?2",
-                params![native_session_id, inc_id],
+                "UPDATE incarnations
+                 SET native_session_id = ?1, native_session_updated_at_ms = ?2
+                 WHERE id = ?3",
+                params![native_session_id, now_ms, inc_id],
             )?;
         } else {
             tx.execute(
-                "UPDATE incarnations SET backend_kind = ?1, native_session_id = ?2 WHERE id = ?3",
-                params![backend_kind, native_session_id, inc_id],
+                "UPDATE incarnations
+                 SET backend_kind = ?1, native_session_id = ?2, native_session_updated_at_ms = ?3
+                 WHERE id = ?4",
+                params![backend_kind, native_session_id, now_ms, inc_id],
             )?;
         }
         let rec = load_agent_by_id_tx(&tx, agent_id)?;
@@ -627,15 +1152,9 @@ impl Store {
         if !include_all {
             return load_live_ready(&self.conn);
         }
-        let mut stmt = self.conn.prepare(
-            "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id,
-                    i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind, i.native_session_id
-             FROM agents a
-             LEFT JOIN incarnations i ON i.id = (
-                 SELECT id FROM incarnations WHERE agent_id = a.id ORDER BY id DESC LIMIT 1
-             )
-             ORDER BY a.id ASC",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{AGENT_SELECT_LATEST} ORDER BY a.id ASC"))?;
         let rows = stmt.query_map([], map_agent_record)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -646,19 +1165,29 @@ impl Store {
     ///
     /// Returns [`StoreError::NotFound`] if no `Ready` agent holds `name`.
     pub fn resolve_ready_by_name(&self, name: &str) -> Result<AgentRecord, StoreError> {
-        let rec: Option<AgentRecord> = self
-            .conn
-            .query_row(
-                "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id,
-                        i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind, i.native_session_id
-                 FROM agents a
-                 JOIN incarnations i ON i.agent_id = a.id
-                 WHERE a.public_name = ?1 AND i.state = 'ready'",
-                params![name],
-                map_agent_record,
-            )
-            .optional()?;
-        rec.ok_or_else(|| StoreError::NotFound(format!("no ready agent named `{name}`")))
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
+                    a.delivery_transport, a.archived_at_ms,
+                    i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
+                    i.native_session_id, i.pending_rename_name, i.backend_args_json,
+                    i.requested_model, i.requested_provider, i.requested_effort
+             FROM agents a
+             JOIN incarnations i ON i.agent_id = a.id
+             WHERE a.public_name = ?1 AND i.state = 'ready'",
+        )?;
+        let matches: Vec<AgentRecord> = stmt
+            .query_map(params![name], map_agent_record)?
+            .collect::<Result<Vec<_>, _>>()?;
+        match matches.as_slice() {
+            [] => Err(StoreError::NotFound(format!(
+                "no ready agent named `{name}`"
+            ))),
+            [one] => Ok(one.clone()),
+            _ => Err(StoreError::Conflict {
+                code: "ambiguous_alias",
+                message: format!("multiple ready incarnations claim `{name}`"),
+            }),
+        }
     }
 
     /// Resolve an agent by exact `AgentId` (requiring a `Ready` incarnation when `require_ready`).
@@ -681,6 +1210,73 @@ impl Store {
         Ok(rec)
     }
 
+    /// Resolve an agent by exact `IncarnationId`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if the incarnation does not exist.
+    pub fn resolve_by_incarnation_id(
+        &self,
+        incarnation_id: IncarnationId,
+    ) -> Result<AgentRecord, StoreError> {
+        let rec: Option<AgentRecord> = self
+            .conn
+            .query_row(
+                "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
+                        a.delivery_transport, a.archived_at_ms,
+                        i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
+                        i.native_session_id, i.pending_rename_name, i.backend_args_json,
+                        i.requested_model, i.requested_provider, i.requested_effort
+                 FROM incarnations i
+                 JOIN agents a ON a.id = i.agent_id
+                 WHERE i.id = ?1",
+                params![incarnation_id],
+                map_agent_record,
+            )
+            .optional()?;
+        rec.ok_or_else(|| StoreError::NotFound(format!("incarnation {incarnation_id} not found")))
+    }
+
+    /// Resolve a `Ready` agent by Rex block ID (and optional Rex session ID).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if absent or ambiguous across sessions.
+    pub fn resolve_ready_by_block(
+        &self,
+        rex_session_id: Option<&str>,
+        rex_block_id: &str,
+    ) -> Result<AgentRecord, StoreError> {
+        if let Some(sess) = rex_session_id {
+            return self.resolve_ready_by_seat(sess, rex_block_id);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
+                    a.delivery_transport, a.archived_at_ms,
+                    i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
+                    i.native_session_id, i.pending_rename_name, i.backend_args_json,
+                    i.requested_model, i.requested_provider, i.requested_effort
+             FROM agents a
+             JOIN incarnations i ON i.agent_id = a.id
+             WHERE i.rex_block_id = ?1 AND i.state = 'ready'",
+        )?;
+        let matches: Vec<AgentRecord> = stmt
+            .query_map(params![rex_block_id], map_agent_record)?
+            .collect::<Result<Vec<_>, _>>()?;
+        match matches.as_slice() {
+            [] => Err(StoreError::NotFound(format!(
+                "no ready agent bound to Rex block `{rex_block_id}`"
+            ))),
+            [one] => Ok(one.clone()),
+            _ => Err(StoreError::Conflict {
+                code: "ambiguous_block",
+                message: format!(
+                    "multiple ready agents bound to `{rex_block_id}`; pass --rex-session"
+                ),
+            }),
+        }
+    }
+
     /// Resolve a `Ready` agent by Rex seat `(rex_session_id, rex_block_id)`.
     ///
     /// # Errors
@@ -694,8 +1290,11 @@ impl Store {
         let rec: Option<AgentRecord> = self
             .conn
             .query_row(
-                "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id,
-                        i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind, i.native_session_id
+                "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
+                        a.delivery_transport, a.archived_at_ms,
+                        i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
+                        i.native_session_id, i.pending_rename_name, i.backend_args_json,
+                        i.requested_model, i.requested_provider, i.requested_effort
                  FROM agents a
                  JOIN incarnations i ON i.agent_id = a.id
                  WHERE i.rex_session_id = ?1 AND i.rex_block_id = ?2 AND i.state = 'ready'",
@@ -722,8 +1321,11 @@ impl Store {
         let rec: Option<AgentRecord> = self
             .conn
             .query_row(
-                "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id,
-                        i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind, i.native_session_id
+                "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
+                        a.delivery_transport, a.archived_at_ms,
+                        i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
+                        i.native_session_id, i.pending_rename_name, i.backend_args_json,
+                        i.requested_model, i.requested_provider, i.requested_effort
                  FROM agents a
                  JOIN incarnations i ON i.agent_id = a.id
                  WHERE i.native_session_id = ?1 AND i.state = 'ready'",
@@ -738,10 +1340,350 @@ impl Store {
         })
     }
 
+    /// Read attribution evidence for an exact `IncarnationId`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if the incarnation is absent.
+    pub fn attribution_evidence(
+        &self,
+        incarnation_id: IncarnationId,
+    ) -> Result<AttributionRecord, StoreError> {
+        let rec = self.resolve_by_incarnation_id(incarnation_id)?;
+        let state = rec.incarnation_state.ok_or_else(|| {
+            StoreError::NotFound(format!("incarnation {incarnation_id} has no state"))
+        })?;
+        Ok(AttributionRecord {
+            agent_id: rec.agent_id,
+            incarnation_id,
+            public_name: rec.public_name,
+            backend_kind: rec.backend_kind.unwrap_or_else(|| "unknown".into()),
+            incarnation_state: state,
+            requested: RequestedAttribution {
+                model: rec.requested_model,
+                provider: rec.requested_provider,
+                effort: rec.requested_effort,
+            },
+            requested_backend_args: rec.backend_args,
+            native_session_id: rec.native_session_id,
+        })
+    }
+
+    /// Inspect claimants and unresolved obligations for `public_name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite error.
+    pub fn name_info(
+        &self,
+        public_name: &str,
+        include_archived: bool,
+    ) -> Result<NameInfoRecord, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.created_at_ms, a.delivery_transport,
+                    EXISTS(SELECT 1 FROM incarnations i WHERE i.agent_id = a.id AND i.state = 'ready'),
+                    (SELECT COUNT(*) FROM obligations o
+                     WHERE o.state IN ('open', 'in_progress')
+                       AND (o.owing_agent_id = a.id OR o.waiting_agent_id = a.id)),
+                    a.archived_at_ms IS NOT NULL
+             FROM agents a
+             WHERE a.public_name = ?1
+               AND (?2 OR a.archived_at_ms IS NULL)
+             ORDER BY a.created_at_ms ASC, a.id ASC",
+        )?;
+        let claimants: Vec<NameClaimant> = stmt
+            .query_map(params![public_name, include_archived], |row| {
+                let has_ready: i64 = row.get(3)?;
+                let transport: DeliveryTransport = row.get(2)?;
+                let addressable = has_ready != 0;
+                Ok(NameClaimant {
+                    agent_id: row.get(0)?,
+                    created_at_ms: row.get(1)?,
+                    delivery_transport: transport,
+                    has_ready_incarnation: has_ready != 0,
+                    addressable,
+                    unresolved_count: row.get(4)?,
+                    archived: row.get::<_, i64>(5)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut ob_stmt = self.conn.prepare(
+            "SELECT o.ask_message_id, o.waiting_agent_id, w.public_name,
+                    o.owing_agent_id, ow.public_name, o.state,
+                    o.resolving_message_id, o.cancellation_reason,
+                    o.remind_interval_ms, o.next_reminder_at_ms, o.snooze_until_ms,
+                    o.reminders_disabled, o.reply_delivery,
+                    o.created_at_ms, o.last_activity_at_ms, m.body
+             FROM obligations o
+             JOIN agents w ON w.id = o.waiting_agent_id
+             JOIN agents ow ON ow.id = o.owing_agent_id
+             JOIN messages m ON m.id = o.ask_message_id
+             WHERE o.state IN ('open', 'in_progress')
+               AND (w.public_name = ?1 OR ow.public_name = ?1)
+             ORDER BY o.ask_message_id ASC",
+        )?;
+        let unresolved: Vec<ObligationRecord> = ob_stmt
+            .query_map(params![public_name], map_obligation_record)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(NameInfoRecord {
+            public_name: public_name.to_string(),
+            claimants,
+            unresolved,
+        })
+    }
+
+    /// Resolve which claimant of `public_name` should be continued (`who --resolve`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if no claimant exists or multiple addressable claimants conflict.
+    pub fn resolve_name_continue(
+        &self,
+        public_name: &str,
+    ) -> Result<NameResolveRecord, StoreError> {
+        let info = self.name_info(public_name, true)?;
+        if info.claimants.is_empty() {
+            return Err(StoreError::NotFound(format!(
+                "no logical agent ever claimed `{public_name}`"
+            )));
+        }
+        let addressable: Vec<&NameClaimant> =
+            info.claimants.iter().filter(|c| c.addressable).collect();
+        let (selected, selection_reason) = match addressable.as_slice() {
+            [one] => (*one, "unique_addressable"),
+            [] => (
+                info.claimants.last().ok_or_else(|| {
+                    StoreError::NotFound(format!("no claimant for `{public_name}`"))
+                })?,
+                "newest_claimant",
+            ),
+            _ => {
+                return Err(StoreError::Conflict {
+                    code: "ambiguous_alias",
+                    message: format!("alias `{public_name}` has multiple addressable claimants"),
+                });
+            }
+        };
+        let incarnation_id = if selected.has_ready_incarnation {
+            load_agent_by_id(&self.conn, selected.agent_id)?.incarnation_id
+        } else {
+            None
+        };
+        Ok(NameResolveRecord {
+            public_name: info.public_name,
+            agent_id: selected.agent_id,
+            incarnation_id,
+            delivery_transport: selected.delivery_transport,
+            addressable: selected.addressable,
+            selection_reason,
+            claimants: info.claimants,
+            unresolved: info.unresolved,
+        })
+    }
+
+    /// Build a fleet report (optionally scoped to active agents and annotated with live OSC states).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite error.
+    pub fn fleet_report(
+        &self,
+        active_only: bool,
+        live_snapshot: Option<&RexSnapshot>,
+        now_ms: i64,
+    ) -> Result<FleetReport, StoreError> {
+        let mut agents = self.load_report_agents(active_only)?;
+        let index_by_id: HashMap<AgentId, usize> = agents
+            .iter()
+            .enumerate()
+            .map(|(idx, a)| (a.agent_id, idx))
+            .collect();
+        for (agent_id, inc) in self.load_report_incarnations(active_only, live_snapshot)? {
+            if let Some(&idx) = index_by_id.get(&agent_id) {
+                agents[idx].incarnations.push(inc);
+            }
+        }
+        let obligations = self.load_report_obligations(active_only)?;
+        Ok(FleetReport {
+            generated_at_ms: now_ms,
+            agents,
+            obligations,
+        })
+    }
+
+    fn load_report_agents(&self, active_only: bool) -> Result<Vec<ReportAgent>, StoreError> {
+        let scope_sql = if active_only {
+            "WHERE EXISTS (
+                 SELECT 1 FROM incarnations i
+                 WHERE i.agent_id = a.id AND i.state IN ('starting', 'ready', 'retiring')
+             )"
+        } else {
+            ""
+        };
+        let mut agent_stmt = self.conn.prepare(&format!(
+            "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
+                    a.delivery_transport, a.archived_at_ms, a.created_at_ms
+             FROM agents a
+             {scope_sql}
+             ORDER BY a.created_at_ms ASC, a.id ASC"
+        ))?;
+        let rows = agent_stmt.query_map([], |row| {
+            Ok(ReportAgent {
+                agent_id: row.get(0)?,
+                public_name: row.get(1)?,
+                home_cwd: row.get(2)?,
+                parent_agent_id: row.get(3)?,
+                parentless: row.get::<_, i64>(4)? != 0,
+                delivery_transport: row.get(5)?,
+                archived_at_ms: row.get(6)?,
+                created_at_ms: row.get(7)?,
+                incarnations: Vec::new(),
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn load_report_incarnations(
+        &self,
+        active_only: bool,
+        live_snapshot: Option<&RexSnapshot>,
+    ) -> Result<Vec<(AgentId, ReportIncarnation)>, StoreError> {
+        let inc_scope = if active_only {
+            "WHERE i.state IN ('starting', 'ready', 'retiring')"
+        } else {
+            ""
+        };
+        let mut inc_stmt = self.conn.prepare(&format!(
+            "SELECT i.agent_id, i.id, i.state, i.backend_kind, i.rex_session_id, i.rex_block_id,
+                    i.requested_model, i.requested_provider, i.requested_effort,
+                    i.backend_args_json, i.native_session_id, i.started_at_ms, i.ended_at_ms,
+                    o.id, o.kind, o.outcome
+             FROM incarnations i
+             LEFT JOIN operations o ON o.id = (
+                 SELECT id FROM operations WHERE incarnation_id = i.id ORDER BY id DESC LIMIT 1
+             )
+             {inc_scope}
+             ORDER BY i.id DESC"
+        ))?;
+        let rows = inc_stmt.query_map([], |row| {
+            let args_json: String = row.get(9)?;
+            let args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
+            let op = match (
+                row.get::<_, Option<OperationId>>(13)?,
+                row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<OperationOutcome>>(15)?,
+            ) {
+                (Some(id), Some(kind), Some(outcome)) => Some((id, kind, outcome)),
+                _ => None,
+            };
+            let sess: String = row.get(4)?;
+            let blk: String = row.get(5)?;
+            let state: IncarnationState = row.get(2)?;
+            let live_osc_state = if state == IncarnationState::Ready {
+                live_snapshot
+                    .and_then(|snap| snap.find_block(&sess, &blk))
+                    .and_then(|obs| obs.osc_status.as_ref())
+                    .map(|osc| format!("{:?}", osc.state).to_lowercase())
+            } else {
+                None
+            };
+            Ok((
+                row.get::<_, AgentId>(0)?,
+                ReportIncarnation {
+                    incarnation_id: row.get(1)?,
+                    state,
+                    backend_kind: row.get(3)?,
+                    rex_session_id: sess,
+                    rex_block_id: blk,
+                    requested: RequestedAttribution {
+                        model: row.get(6)?,
+                        provider: row.get(7)?,
+                        effort: row.get(8)?,
+                    },
+                    requested_backend_args: args,
+                    native_session_id: row.get(10)?,
+                    started_at_ms: row.get(11)?,
+                    ended_at_ms: row.get(12)?,
+                    latest_operation: op,
+                    live_osc_state,
+                    renew: None,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn load_report_obligations(
+        &self,
+        active_only: bool,
+    ) -> Result<Vec<ReportObligation>, StoreError> {
+        let ob_scope = if active_only {
+            "WHERE state IN ('open', 'in_progress')"
+        } else {
+            ""
+        };
+        let mut ob_stmt = self.conn.prepare(&format!(
+            "SELECT ask_message_id, waiting_agent_id, owing_agent_id, state,
+                    resolving_message_id, created_at_ms, last_activity_at_ms
+             FROM obligations
+             {ob_scope}
+             ORDER BY ask_message_id ASC"
+        ))?;
+        let rows = ob_stmt.query_map([], |row| {
+            Ok(ReportObligation {
+                ask_message_id: row.get(0)?,
+                waiting_agent_id: row.get(1)?,
+                owing_agent_id: row.get(2)?,
+                state: row.get(3)?,
+                resolving_message_id: row.get(4)?,
+                created_at_ms: row.get(5)?,
+                last_activity_at_ms: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Persist a new operator notice explicitly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn create_operator_notice(
+        &mut self,
+        kind: &str,
+        summary: &str,
+        agent_id: Option<AgentId>,
+        now_ms: i64,
+    ) -> Result<OperatorNoticeRecord, StoreError> {
+        self.conn.execute(
+            "INSERT INTO operator_notices (kind, agent_id, summary, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![kind, agent_id, summary, now_ms],
+        )?;
+        let notice_id =
+            NoticeId::new(self.conn.last_insert_rowid()).map_err(|err| StoreError::Conflict {
+                code: "internal_id",
+                message: err.to_string(),
+            })?;
+        Ok(OperatorNoticeRecord {
+            notice_id,
+            kind: kind.to_string(),
+            agent_id,
+            incarnation_id: None,
+            message_id: None,
+            delivery_id: None,
+            operation_id: None,
+            summary: summary.to_string(),
+            created_at_ms: now_ms,
+        })
+    }
+
     /// Persist a new message, queued delivery, and optional ask obligation in one transaction.
     ///
-    /// `render_envelope` receives the allocated `MessageId` so `<crest msg=ID …>` carries
-    /// the real durable decimal ID.
+    /// Note: Ask reminder deadline (`next_reminder_at_ms`) stays `NULL` until the ask
+    /// delivery commits `accepted`.
     ///
     /// # Errors
     ///
@@ -754,19 +1696,10 @@ impl Store {
     where
         F: FnOnce(MessageId) -> Result<String, String>,
     {
-        let NewMessageSpec {
-            kind,
-            sender_agent_id,
-            recipient,
-            reply_to_message_id,
-            body,
-            remind_interval_ms,
-            now_ms,
-        } = spec;
-        let target_incarnation_id = recipient.incarnation_id.ok_or_else(|| {
+        let target_incarnation_id = spec.recipient.incarnation_id.ok_or_else(|| {
             StoreError::NotFound(format!(
                 "recipient `{}` has no ready incarnation",
-                recipient.public_name
+                spec.recipient.public_name
             ))
         })?;
 
@@ -775,12 +1708,12 @@ impl Store {
             "INSERT INTO messages (kind, sender_agent_id, recipient_agent_id, reply_to_message_id, body, envelope_text, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, '', ?6)",
             params![
-                kind,
-                sender_agent_id,
-                recipient.agent_id,
-                reply_to_message_id,
-                body,
-                now_ms
+                spec.kind,
+                spec.sender_agent_id,
+                spec.recipient.agent_id,
+                spec.reply_to_message_id,
+                spec.body,
+                spec.now_ms
             ],
         )?;
         let message_id =
@@ -797,29 +1730,26 @@ impl Store {
             params![envelope_text, message_id],
         )?;
 
-        if kind == MessageKind::Ask {
-            let waiting_id = sender_agent_id.ok_or_else(|| StoreError::Conflict {
+        if spec.kind == MessageKind::Ask {
+            let waiting_id = spec.sender_agent_id.ok_or_else(|| StoreError::Conflict {
                 code: "sender_required",
                 message: "ask requires an identified sender agent".into(),
             })?;
-            let (next_reminder, reminders_disabled) = match remind_interval_ms {
-                Some(interval) => (Some(now_ms.saturating_add(interval)), 0_i64),
-                None => (None, 1_i64),
-            };
+            let reminders_disabled = i64::from(spec.remind_interval_ms.is_none());
             tx.execute(
                 "INSERT INTO obligations (
                      ask_message_id, waiting_agent_id, owing_agent_id, state,
                      remind_interval_ms, next_reminder_at_ms, reminders_disabled,
-                     created_at_ms, last_activity_at_ms
-                 ) VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, ?7)",
+                     reply_delivery, created_at_ms, last_activity_at_ms
+                 ) VALUES (?1, ?2, ?3, 'open', ?4, NULL, ?5, ?6, ?7, ?7)",
                 params![
                     message_id,
                     waiting_id,
-                    recipient.agent_id,
-                    remind_interval_ms,
-                    next_reminder,
+                    spec.recipient.agent_id,
+                    spec.remind_interval_ms,
                     reminders_disabled,
-                    now_ms
+                    spec.reply_delivery,
+                    spec.now_ms
                 ],
             )?;
         }
@@ -831,9 +1761,9 @@ impl Store {
              ) VALUES (?1, ?2, ?3, 'queued', 'unchecked', ?4, ?4)",
             params![
                 message_id,
-                recipient.agent_id,
+                spec.recipient.agent_id,
                 target_incarnation_id,
-                now_ms
+                spec.now_ms
             ],
         )?;
         let delivery_id =
@@ -865,20 +1795,7 @@ impl Store {
              WHERE d.outcome = 'queued' AND i.state = 'ready'
              ORDER BY d.id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(QueuedDelivery {
-                delivery_id: row.get(0)?,
-                message_id: row.get(1)?,
-                kind: row.get(2)?,
-                reply_to_message_id: row.get(3)?,
-                sender_agent_id: row.get(4)?,
-                target_agent_id: row.get(5)?,
-                target_incarnation_id: row.get(6)?,
-                rex_session_id: row.get(7)?,
-                rex_block_id: row.get(8)?,
-                envelope_text: row.get(9)?,
-            })
-        })?;
+        let rows = stmt.query_map([], map_queued_delivery)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -901,20 +1818,7 @@ impl Store {
                  JOIN incarnations i ON i.id = d.target_incarnation_id
                  WHERE d.id = ?1 AND d.outcome = 'queued' AND i.state = 'ready'",
                 params![delivery_id],
-                |row| {
-                    Ok(QueuedDelivery {
-                        delivery_id: row.get(0)?,
-                        message_id: row.get(1)?,
-                        kind: row.get(2)?,
-                        reply_to_message_id: row.get(3)?,
-                        sender_agent_id: row.get(4)?,
-                        target_agent_id: row.get(5)?,
-                        target_incarnation_id: row.get(6)?,
-                        rex_session_id: row.get(7)?,
-                        rex_block_id: row.get(8)?,
-                        envelope_text: row.get(9)?,
-                    })
-                },
+                map_queued_delivery,
             )
             .optional()?;
         Ok(rec)
@@ -959,9 +1863,10 @@ impl Store {
 
     /// Commit the post-injection outcome for a delivery and advance correlated obligations.
     ///
-    /// - On `DeliveryOutcome::Accepted` for a `ProgressReply`, sets obligation `in_progress`.
-    /// - On `DeliveryOutcome::Accepted` for a `FinalReply`, sets obligation `resolved`.
-    /// - On `SubmissionEvidence::Stalled` or `DeliveryOutcome::Unknown`, inserts an operator notice.
+    /// - Arms ask reminders when an `Ask` delivery commits `Accepted`.
+    /// - On `Accepted` `ProgressReply`, transitions `open -> in_progress` and resets reminder interval without shortening later snooze/deadline.
+    /// - On `Accepted` `FinalReply`, resolves the obligation.
+    /// - On `Unknown` or `Stalled`, inserts an operator notice.
     ///
     /// # Errors
     ///
@@ -988,73 +1893,10 @@ impl Store {
             ],
         )?;
 
-        if outcome == DeliveryOutcome::Accepted
-            && let Some(ask_id) = delivery.reply_to_message_id
-        {
-            match delivery.kind {
-                MessageKind::ProgressReply => {
-                    tx.execute(
-                        "UPDATE obligations
-                         SET state = CASE WHEN state = 'open' THEN 'in_progress' ELSE state END,
-                             last_activity_at_ms = ?1
-                         WHERE ask_message_id = ?2 AND state IN ('open', 'in_progress')",
-                        params![now_ms, ask_id],
-                    )?;
-                }
-                MessageKind::FinalReply => {
-                    tx.execute(
-                        "UPDATE obligations
-                         SET state = 'resolved',
-                             resolving_message_id = ?1,
-                             last_activity_at_ms = ?2
-                         WHERE ask_message_id = ?3 AND state IN ('open', 'in_progress')",
-                        params![delivery.message_id, now_ms, ask_id],
-                    )?;
-                }
-                _ => {}
-            }
+        if outcome == DeliveryOutcome::Accepted {
+            advance_obligation_on_accepted_tx(&tx, delivery, now_ms)?;
         }
-
-        if outcome == DeliveryOutcome::Unknown {
-            let summary = format!(
-                "delivery {} for message {} ended with `unknown` outcome: {}",
-                delivery.delivery_id,
-                delivery.message_id,
-                error_message.unwrap_or("transport failed after write")
-            );
-            tx.execute(
-                "INSERT INTO operator_notices (
-                     kind, agent_id, incarnation_id, message_id, delivery_id, summary, created_at_ms
-                 ) VALUES ('delivery_unknown', ?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    delivery.target_agent_id,
-                    delivery.target_incarnation_id,
-                    delivery.message_id,
-                    delivery.delivery_id,
-                    summary,
-                    now_ms
-                ],
-            )?;
-        } else if evidence == SubmissionEvidence::Stalled {
-            let summary = format!(
-                "delivery {} for message {} stalled (no OSC 7501 working/blocked activity observed)",
-                delivery.delivery_id, delivery.message_id
-            );
-            tx.execute(
-                "INSERT INTO operator_notices (
-                     kind, agent_id, incarnation_id, message_id, delivery_id, summary, created_at_ms
-                 ) VALUES ('submission_stalled', ?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    delivery.target_agent_id,
-                    delivery.target_incarnation_id,
-                    delivery.message_id,
-                    delivery.delivery_id,
-                    summary,
-                    now_ms
-                ],
-            )?;
-        }
-
+        record_delivery_notice_tx(&tx, delivery, outcome, evidence, error_message, now_ms)?;
         tx.commit()?;
         Ok(())
     }
@@ -1071,16 +1913,7 @@ impl Store {
         let rec: Option<ObligationRecord> = self
             .conn
             .query_row(
-                "SELECT o.ask_message_id, o.waiting_agent_id, w.public_name,
-                        o.owing_agent_id, ow.public_name, o.state,
-                        o.resolving_message_id, o.cancellation_reason,
-                        o.remind_interval_ms, o.next_reminder_at_ms, o.reminders_disabled,
-                        o.created_at_ms, o.last_activity_at_ms, m.body
-                 FROM obligations o
-                 JOIN agents w ON w.id = o.waiting_agent_id
-                 JOIN agents ow ON ow.id = o.owing_agent_id
-                 JOIN messages m ON m.id = o.ask_message_id
-                 WHERE o.ask_message_id = ?1",
+                &format!("{OBLIGATION_SELECT} WHERE o.ask_message_id = ?1"),
                 params![ask_message_id],
                 map_obligation_record,
             )
@@ -1098,32 +1931,20 @@ impl Store {
         agent_filter: Option<AgentId>,
     ) -> Result<Vec<ObligationRecord>, StoreError> {
         let sql = if agent_filter.is_some() {
-            "SELECT o.ask_message_id, o.waiting_agent_id, w.public_name,
-                    o.owing_agent_id, ow.public_name, o.state,
-                    o.resolving_message_id, o.cancellation_reason,
-                    o.remind_interval_ms, o.next_reminder_at_ms, o.reminders_disabled,
-                    o.created_at_ms, o.last_activity_at_ms, m.body
-             FROM obligations o
-             JOIN agents w ON w.id = o.waiting_agent_id
-             JOIN agents ow ON ow.id = o.owing_agent_id
-             JOIN messages m ON m.id = o.ask_message_id
-             WHERE o.state IN ('open', 'in_progress')
-               AND (o.owing_agent_id = ?1 OR o.waiting_agent_id = ?1)
-             ORDER BY o.ask_message_id ASC"
+            format!(
+                "{OBLIGATION_SELECT}
+                 WHERE o.state IN ('open', 'in_progress')
+                   AND (o.owing_agent_id = ?1 OR o.waiting_agent_id = ?1)
+                 ORDER BY o.ask_message_id ASC"
+            )
         } else {
-            "SELECT o.ask_message_id, o.waiting_agent_id, w.public_name,
-                    o.owing_agent_id, ow.public_name, o.state,
-                    o.resolving_message_id, o.cancellation_reason,
-                    o.remind_interval_ms, o.next_reminder_at_ms, o.reminders_disabled,
-                    o.created_at_ms, o.last_activity_at_ms, m.body
-             FROM obligations o
-             JOIN agents w ON w.id = o.waiting_agent_id
-             JOIN agents ow ON ow.id = o.owing_agent_id
-             JOIN messages m ON m.id = o.ask_message_id
-             WHERE o.state IN ('open', 'in_progress')
-             ORDER BY o.ask_message_id ASC"
+            format!(
+                "{OBLIGATION_SELECT}
+                 WHERE o.state IN ('open', 'in_progress')
+                 ORDER BY o.ask_message_id ASC"
+            )
         };
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = if let Some(agent_id) = agent_filter {
             stmt.query_map(params![agent_id], map_obligation_record)?
         } else {
@@ -1132,16 +1953,78 @@ impl Store {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Snooze reminders for an active obligation owed by `caller_id`.
+    /// Fetch and mark surfaced any unseen cancelled/orphaned asks for `agent_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite error.
+    pub fn take_unseen_cancellations(
+        &mut self,
+        agent_id: AgentId,
+    ) -> Result<Vec<UnseenCancellation>, StoreError> {
+        let tx = self.conn.transaction()?;
+        let mut out = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT ask_message_id, waiting_agent_id, owing_agent_id,
+                        cancellation_reason, last_activity_at_ms,
+                        cancelled_waiting_surfaced, cancelled_owing_surfaced
+                 FROM obligations
+                 WHERE state IN ('cancelled', 'orphaned')
+                   AND (
+                       (waiting_agent_id = ?1 AND cancelled_waiting_surfaced = 0)
+                       OR (owing_agent_id = ?1 AND cancelled_owing_surfaced = 0)
+                   )
+                 ORDER BY ask_message_id ASC",
+            )?;
+            let rows = stmt.query_map(params![agent_id], |row| {
+                let ask_id: MessageId = row.get(0)?;
+                let waiting_id: AgentId = row.get(1)?;
+                let reason: Option<String> = row.get(3)?;
+                let ts: i64 = row.get(4)?;
+                let role = if waiting_id == agent_id {
+                    "waiting"
+                } else {
+                    "owing"
+                };
+                Ok(UnseenCancellation {
+                    ask_message_id: ask_id,
+                    role,
+                    reason: reason.unwrap_or_else(|| "cancelled".into()),
+                    cancelled_at_ms: ts,
+                })
+            })?;
+            for item in rows {
+                out.push(item?);
+            }
+        }
+
+        if !out.is_empty() {
+            tx.execute(
+                "UPDATE obligations SET cancelled_waiting_surfaced = 1
+                 WHERE waiting_agent_id = ?1 AND state IN ('cancelled', 'orphaned') AND cancelled_waiting_surfaced = 0",
+                params![agent_id],
+            )?;
+            tx.execute(
+                "UPDATE obligations SET cancelled_owing_surfaced = 1
+                 WHERE owing_agent_id = ?1 AND state IN ('cancelled', 'orphaned') AND cancelled_owing_surfaced = 0",
+                params![agent_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Snooze reminders for an active obligation owed by `caller_id` until `until_ms`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if unauthorized, terminal, or not found.
-    pub fn snooze_reminder(
+    pub fn snooze_reminder_until(
         &mut self,
         ask_message_id: MessageId,
         caller_id: AgentId,
-        duration_ms: i64,
+        until_ms: i64,
         now_ms: i64,
     ) -> Result<ObligationRecord, StoreError> {
         let current = self.get_obligation(ask_message_id)?;
@@ -1160,17 +2043,82 @@ impl Store {
                 message: format!("ask {ask_message_id} is already `{}`", current.state),
             });
         }
-        let next_due = now_ms.saturating_add(duration_ms);
+        let snooze_until = current
+            .snooze_until_ms
+            .map_or(until_ms, |v| v.max(until_ms));
+        let next_due = current
+            .next_reminder_at_ms
+            .map_or(snooze_until, |v| v.max(snooze_until));
         self.conn.execute(
             "UPDATE obligations
-             SET next_reminder_at_ms = ?1, reminders_disabled = 0, last_activity_at_ms = ?2
-             WHERE ask_message_id = ?3",
-            params![next_due, now_ms, ask_message_id],
+             SET snooze_until_ms = ?1, next_reminder_at_ms = ?2, reminders_disabled = 0, last_activity_at_ms = ?3
+             WHERE ask_message_id = ?4",
+            params![snooze_until, next_due, now_ms, ask_message_id],
         )?;
         self.get_obligation(ask_message_id)
     }
 
-    /// Disable reminders for an active obligation owed by `caller_id`.
+    /// Increase reminder cadence for an active obligation owed by `caller_id`.
+    ///
+    /// Refuses decreasing `remind_interval_ms` and preserves any later deadline or snooze.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if unauthorized, terminal, decreasing, or not found.
+    pub fn set_reminder_interval(
+        &mut self,
+        ask_message_id: MessageId,
+        caller_id: AgentId,
+        every_ms: i64,
+        now_ms: i64,
+    ) -> Result<ObligationRecord, StoreError> {
+        if every_ms <= 0 {
+            return Err(StoreError::Conflict {
+                code: "invalid_duration",
+                message: "reminder interval must be positive".into(),
+            });
+        }
+        let current = self.get_obligation(ask_message_id)?;
+        if current.owing_agent_id != caller_id {
+            return Err(StoreError::Conflict {
+                code: "not_owing_agent",
+                message: format!(
+                    "only owing agent `{}` may change reminder interval for ask {ask_message_id}",
+                    current.owing_name
+                ),
+            });
+        }
+        if !current.state.is_active() {
+            return Err(StoreError::Conflict {
+                code: "obligation_terminal",
+                message: format!("ask {ask_message_id} is already `{}`", current.state),
+            });
+        }
+        if let Some(prev) = current.remind_interval_ms
+            && every_ms < prev
+        {
+            return Err(StoreError::Conflict {
+                code: "interval_decrease_refused",
+                message: format!(
+                    "reminder interval {every_ms}ms is shorter than current {prev}ms; only increases are allowed"
+                ),
+            });
+        }
+        let min_next = now_ms.saturating_add(every_ms);
+        let next_due = current
+            .next_reminder_at_ms
+            .map_or(min_next, |v| v.max(min_next))
+            .max(current.snooze_until_ms.unwrap_or(0));
+        self.conn.execute(
+            "UPDATE obligations
+             SET remind_interval_ms = ?1, next_reminder_at_ms = ?2, reminders_disabled = 0, last_activity_at_ms = ?3
+             WHERE ask_message_id = ?4",
+            params![every_ms, next_due, now_ms, ask_message_id],
+        )?;
+        self.get_obligation(ask_message_id)
+    }
+
+    /// Disable reminders for an active obligation.
     ///
     /// # Errors
     ///
@@ -1203,7 +2151,10 @@ impl Store {
         self.get_obligation(ask_message_id)
     }
 
-    /// Cancel an active obligation and return the counterparty agent ID to notify.
+    /// Cancel an active obligation and return `(updated_record, counterparty_id, wait_surfaced_flag)`.
+    ///
+    /// Note: if a party has no `Ready` incarnation at cancel time, its surfaced flag stays `0`
+    /// so `pending` surfaces the cancellation after re-adoption.
     ///
     /// # Errors
     ///
@@ -1228,6 +2179,11 @@ impl Store {
                 message: format!("ask {ask_message_id} is already `{}`", current.state),
             });
         }
+        let waiting_ready = self.resolve_by_id(current.waiting_agent_id, true).is_ok();
+        let owing_ready = self.resolve_by_id(current.owing_agent_id, true).is_ok();
+        let waiting_surfaced = i64::from(caller_id == current.waiting_agent_id || waiting_ready);
+        let owing_surfaced = i64::from(caller_id == current.owing_agent_id || owing_ready);
+
         self.conn.execute(
             "UPDATE obligations
              SET state = 'cancelled',
@@ -1235,9 +2191,18 @@ impl Store {
                  cancellation_reason = ?2,
                  reminders_disabled = 1,
                  next_reminder_at_ms = NULL,
-                 last_activity_at_ms = ?3
-             WHERE ask_message_id = ?4",
-            params![caller_id, reason, now_ms, ask_message_id],
+                 cancelled_waiting_surfaced = ?3,
+                 cancelled_owing_surfaced = ?4,
+                 last_activity_at_ms = ?5
+             WHERE ask_message_id = ?6",
+            params![
+                caller_id,
+                reason,
+                waiting_surfaced,
+                owing_surfaced,
+                now_ms,
+                ask_message_id
+            ],
         )?;
         let counterparty = if caller_id == current.waiting_agent_id {
             current.owing_agent_id
@@ -1247,50 +2212,230 @@ impl Store {
         Ok((self.get_obligation(ask_message_id)?, counterparty))
     }
 
-    /// Claim due active obligations whose `next_reminder_at_ms <= now_ms` and advance their next due time.
+    /// List active obligations due for a reminder right now (without in-flight finals).
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite error.
-    pub fn take_due_reminders(&mut self, now_ms: i64) -> Result<Vec<ObligationRecord>, StoreError> {
+    pub fn list_due_reminders(&self, now_ms: i64) -> Result<Vec<ObligationRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{OBLIGATION_SELECT}
+             JOIN incarnations i ON i.agent_id = o.owing_agent_id AND i.state = 'ready'
+             WHERE o.state IN ('open', 'in_progress')
+               AND o.reminders_disabled = 0
+               AND o.next_reminder_at_ms IS NOT NULL
+               AND o.next_reminder_at_ms <= ?1
+               AND COALESCE(o.snooze_until_ms, 0) <= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM messages fm
+                   JOIN deliveries fd ON fd.message_id = fm.id
+                   WHERE fm.kind = 'final_reply'
+                     AND fm.reply_to_message_id = o.ask_message_id
+                     AND fd.outcome IN ('queued', 'submitted', 'accepted', 'unknown')
+               )
+             ORDER BY o.next_reminder_at_ms ASC"
+        ))?;
+        let rows = stmt.query_map(params![now_ms], map_obligation_record)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Advance `next_reminder_at_ms` for one ask when its reminder is dispatched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite error.
+    pub fn advance_reminder_deadline(
+        &mut self,
+        ask_message_id: MessageId,
+        interval_ms: i64,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let next_due = now_ms.saturating_add(interval_ms.max(1));
+        self.conn.execute(
+            "UPDATE obligations SET next_reminder_at_ms = ?1 WHERE ask_message_id = ?2",
+            params![next_due, ask_message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Sweep active obligations for sustained party absence past `grace_ms` and settle `orphaned`.
+    ///
+    /// Returns `(obligation, optional_waiting_target, optional_owing_target)` for each newly orphaned ask.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite error.
+    pub fn sweep_orphan_asks(
+        &mut self,
+        now_ms: i64,
+        grace_ms: i64,
+    ) -> Result<Vec<OrphanedAskNotification>, StoreError> {
         let tx = self.conn.transaction()?;
-        let due: Vec<ObligationRecord> = {
+        let active: Vec<(MessageId, AgentId, AgentId, Option<i64>)> = {
             let mut stmt = tx.prepare(
-                "SELECT o.ask_message_id, o.waiting_agent_id, w.public_name,
-                        o.owing_agent_id, ow.public_name, o.state,
-                        o.resolving_message_id, o.cancellation_reason,
-                        o.remind_interval_ms, o.next_reminder_at_ms, o.reminders_disabled,
-                        o.created_at_ms, o.last_activity_at_ms, m.body
+                "SELECT o.ask_message_id, o.waiting_agent_id, o.owing_agent_id, o.absent_since_ms
                  FROM obligations o
-                 JOIN agents w ON w.id = o.waiting_agent_id
-                 JOIN agents ow ON ow.id = o.owing_agent_id
-                 JOIN messages m ON m.id = o.ask_message_id
-                 JOIN incarnations i ON i.agent_id = o.owing_agent_id AND i.state = 'ready'
                  WHERE o.state IN ('open', 'in_progress')
-                   AND o.reminders_disabled = 0
-                   AND o.next_reminder_at_ms IS NOT NULL
-                   AND o.next_reminder_at_ms <= ?1
-                 ORDER BY o.next_reminder_at_ms ASC",
+                   AND NOT EXISTS (
+                       SELECT 1 FROM messages fm
+                       JOIN deliveries fd ON fd.message_id = fm.id
+                       WHERE fm.kind = 'final_reply'
+                         AND fm.reply_to_message_id = o.ask_message_id
+                         AND fd.outcome IN ('queued', 'submitted', 'accepted', 'unknown')
+                   )",
             )?;
-            let rows = stmt.query_map(params![now_ms], map_obligation_record)?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
-        for item in &due {
-            let interval = item
-                .remind_interval_ms
-                .unwrap_or(DEFAULT_REMIND_INTERVAL_MS);
-            let next_due = now_ms.saturating_add(interval.max(1));
+        let mut orphaned = Vec::new();
+        for (ask_id, waiting_id, owing_id, absent_since) in active {
+            let wait_present = agent_present_in_tx(&tx, waiting_id)?;
+            let owe_present = agent_present_in_tx(&tx, owing_id)?;
+            if wait_present && owe_present {
+                if absent_since.is_some() {
+                    tx.execute(
+                        "UPDATE obligations SET absent_since_ms = NULL WHERE ask_message_id = ?1",
+                        params![ask_id],
+                    )?;
+                }
+                continue;
+            }
+            let since = if let Some(ts) = absent_since {
+                ts
+            } else {
+                tx.execute(
+                    "UPDATE obligations SET absent_since_ms = ?1 WHERE ask_message_id = ?2",
+                    params![now_ms, ask_id],
+                )?;
+                now_ms
+            };
+            if now_ms.saturating_sub(since) < grace_ms {
+                continue;
+            }
+            let missing = match (wait_present, owe_present) {
+                (false, false) => "both parties are no longer running",
+                (false, true) => "the asker is no longer running",
+                (true, false) => "the responder is no longer running",
+                (true, true) => unreachable!(),
+            };
+            let wait_rec = load_agent_by_id_tx(&tx, waiting_id)
+                .ok()
+                .filter(|r| r.incarnation_state == Some(IncarnationState::Ready));
+            let owe_rec = load_agent_by_id_tx(&tx, owing_id)
+                .ok()
+                .filter(|r| r.incarnation_state == Some(IncarnationState::Ready));
             tx.execute(
-                "UPDATE obligations SET next_reminder_at_ms = ?1 WHERE ask_message_id = ?2",
-                params![next_due, item.ask_message_id],
+                "UPDATE obligations
+                 SET state = 'orphaned',
+                     cancellation_reason = ?1,
+                     reminders_disabled = 1,
+                     next_reminder_at_ms = NULL,
+                     cancelled_waiting_surfaced = ?2,
+                     cancelled_owing_surfaced = ?3,
+                     last_activity_at_ms = ?4
+                 WHERE ask_message_id = ?5",
+                params![
+                    missing,
+                    i64::from(wait_rec.is_some()),
+                    i64::from(owe_rec.is_some()),
+                    now_ms,
+                    ask_id
+                ],
             )?;
+            let ob = tx.query_row(
+                &format!("{OBLIGATION_SELECT} WHERE o.ask_message_id = ?1"),
+                params![ask_id],
+                map_obligation_record,
+            )?;
+            orphaned.push((ob, wait_rec, owe_rec));
         }
         tx.commit()?;
-        Ok(due)
+        Ok(orphaned)
     }
 
-    /// Declare a `retire` operation for a live `Ready` incarnation.
+    /// Archive settled dead `rex_prompt` identities older than `grace_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite error.
+    pub fn archive_dead_identities(
+        &mut self,
+        now_ms: i64,
+        grace_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let count = self.conn.execute(
+            "UPDATE agents SET archived_at_ms = ?1
+             WHERE archived_at_ms IS NULL
+               AND delivery_transport = 'rex_prompt'
+               AND EXISTS (SELECT 1 FROM incarnations i WHERE i.agent_id = agents.id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM incarnations i
+                   WHERE i.agent_id = agents.id
+                     AND i.state NOT IN ('failed', 'lost', 'retired', 'superseded')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM obligations ob
+                   WHERE ob.state IN ('open', 'in_progress')
+                     AND (ob.owing_agent_id = agents.id OR ob.waiting_agent_id = agents.id)
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM operations op
+                   WHERE op.agent_id = agents.id AND op.outcome IN ('declared', 'submitted')
+               )
+               AND (SELECT MAX(COALESCE(i.ended_at_ms, i.started_at_ms))
+                    FROM incarnations i WHERE i.agent_id = agents.id) <= ?1 - ?2",
+            params![now_ms, grace_ms],
+        )?;
+        Ok(count)
+    }
+
+    /// Soft-retire a `Ready` incarnation without closing its Rex block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the agent has no `Ready` incarnation or SQLite fails.
+    pub fn retire_soft(
+        &mut self,
+        agent: &AgentRecord,
+        now_ms: i64,
+    ) -> Result<(OperationId, IncarnationId, usize), StoreError> {
+        let inc_id = agent.incarnation_id.ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "agent `{}` has no ready incarnation",
+                agent.public_name
+            ))
+        })?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE incarnations SET state = 'retired', ended_at_ms = ?1, pending_rename_name = NULL WHERE id = ?2",
+            params![now_ms, inc_id],
+        )?;
+        tx.execute(
+            "INSERT INTO operations (kind, agent_id, incarnation_id, outcome, created_at_ms, updated_at_ms)
+             VALUES ('retire', ?1, ?2, 'succeeded', ?3, ?3)",
+            params![agent.agent_id, inc_id, now_ms],
+        )?;
+        let op_id =
+            OperationId::new(tx.last_insert_rowid()).map_err(|err| StoreError::Conflict {
+                code: "internal_id",
+                message: err.to_string(),
+            })?;
+        let orphaned = tx.execute(
+            "UPDATE obligations
+             SET state = 'orphaned',
+                 cancellation_reason = 'agent retired',
+                 reminders_disabled = 1,
+                 next_reminder_at_ms = NULL,
+                 last_activity_at_ms = ?1
+             WHERE owing_agent_id = ?2 AND state IN ('open', 'in_progress')",
+            params![now_ms, agent.agent_id],
+        )?;
+        tx.commit()?;
+        Ok((op_id, inc_id, orphaned))
+    }
+
+    /// Declare a `retire` operation for a live `Ready` incarnation before closing its Rex block.
     ///
     /// # Errors
     ///
@@ -1317,7 +2462,7 @@ impl Store {
         })
     }
 
-    /// Commit a completed `retire` operation, ending the incarnation and orphaning its open obligations.
+    /// Commit a completed `retire --close-block` operation, retiring the incarnation and orphaning owed asks.
     ///
     /// # Errors
     ///
@@ -1331,7 +2476,7 @@ impl Store {
     ) -> Result<usize, StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE incarnations SET state = 'ended', ended_at_ms = ?1 WHERE id = ?2",
+            "UPDATE incarnations SET state = 'retired', ended_at_ms = ?1, pending_rename_name = NULL WHERE id = ?2",
             params![now_ms, incarnation_id],
         )?;
         tx.execute(
@@ -1340,7 +2485,11 @@ impl Store {
         )?;
         let orphaned = tx.execute(
             "UPDATE obligations
-             SET state = 'orphaned', reminders_disabled = 1, next_reminder_at_ms = NULL, last_activity_at_ms = ?1
+             SET state = 'orphaned',
+                 cancellation_reason = 'agent retired',
+                 reminders_disabled = 1,
+                 next_reminder_at_ms = NULL,
+                 last_activity_at_ms = ?1
              WHERE owing_agent_id = ?2 AND state IN ('open', 'in_progress')",
             params![now_ms, agent_id],
         )?;
@@ -1415,50 +2564,220 @@ impl Store {
     }
 }
 
-fn resolve_or_create_agent_tx(
+fn ensure_name_not_held_live_tx(
     tx: &Transaction<'_>,
     public_name: &str,
-    home_cwd: &str,
-    parent_agent_id: Option<AgentId>,
-    now_ms: i64,
-) -> Result<AgentId, StoreError> {
-    let existing: Option<(AgentId, String)> = tx
+    exempt_incarnation_id: Option<IncarnationId>,
+    exempt_agent_id: Option<AgentId>,
+) -> Result<(), StoreError> {
+    let live_holder: Option<(AgentId, IncarnationId)> = tx
         .query_row(
-            "SELECT id, home_cwd FROM agents WHERE public_name = ?1",
-            params![public_name],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "SELECT a.id, i.id
+             FROM agents a
+             JOIN incarnations i ON i.agent_id = a.id
+             WHERE a.public_name = ?1
+               AND i.state IN ('starting', 'ready', 'retiring')
+               AND (?2 IS NULL OR i.id != ?2)
+               AND (?3 IS NULL OR a.id != ?3)
+             LIMIT 1",
+            params![public_name, exempt_incarnation_id, exempt_agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((holder_agent, holder_inc)) = live_holder {
+        return Err(StoreError::Conflict {
+            code: "alias_in_use",
+            message: format!(
+                "agent `{public_name}` (id={holder_agent}) already has live incarnation {holder_inc}"
+            ),
+        });
+    }
+    let waiter_holder: Option<AgentId> = tx
+        .query_row(
+            "SELECT id FROM agents
+             WHERE public_name = ?1
+               AND delivery_transport = 'socket_inbox'
+               AND archived_at_ms IS NULL
+               AND (?2 IS NULL OR id != ?2)
+             LIMIT 1",
+            params![public_name, exempt_agent_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(waiter_id) = waiter_holder {
+        return Err(StoreError::Conflict {
+            code: "alias_in_use",
+            message: format!("socket waiter {waiter_id} already holds `{public_name}`"),
+        });
+    }
+    Ok(())
+}
+
+fn advance_obligation_on_accepted_tx(
+    tx: &Transaction<'_>,
+    delivery: &QueuedDelivery,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    match delivery.kind {
+        MessageKind::Ask => {
+            tx.execute(
+                "UPDATE obligations
+                 SET next_reminder_at_ms = CASE
+                     WHEN reminders_disabled = 0 AND remind_interval_ms IS NOT NULL
+                     THEN MAX(COALESCE(next_reminder_at_ms, 0), ?1 + remind_interval_ms)
+                     ELSE next_reminder_at_ms
+                 END,
+                 last_activity_at_ms = ?1
+                 WHERE ask_message_id = ?2 AND state IN ('open', 'in_progress')",
+                params![now_ms, delivery.message_id],
+            )?;
+        }
+        MessageKind::ProgressReply => {
+            if let Some(ask_id) = delivery.reply_to_message_id {
+                tx.execute(
+                    "UPDATE obligations
+                     SET state = CASE WHEN state = 'open' THEN 'in_progress' ELSE state END,
+                         next_reminder_at_ms = CASE
+                             WHEN reminders_disabled = 0 AND remind_interval_ms IS NOT NULL
+                             THEN MAX(COALESCE(next_reminder_at_ms, 0), COALESCE(snooze_until_ms, 0), ?1 + remind_interval_ms)
+                             ELSE next_reminder_at_ms
+                         END,
+                         last_activity_at_ms = ?1
+                     WHERE ask_message_id = ?2 AND state IN ('open', 'in_progress')",
+                    params![now_ms, ask_id],
+                )?;
+            }
+        }
+        MessageKind::FinalReply => {
+            if let Some(ask_id) = delivery.reply_to_message_id {
+                tx.execute(
+                    "UPDATE obligations
+                     SET state = 'resolved',
+                         resolving_message_id = ?1,
+                         last_activity_at_ms = ?2
+                     WHERE ask_message_id = ?3 AND state IN ('open', 'in_progress')",
+                    params![delivery.message_id, now_ms, ask_id],
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn record_delivery_notice_tx(
+    tx: &Transaction<'_>,
+    delivery: &QueuedDelivery,
+    outcome: DeliveryOutcome,
+    evidence: SubmissionEvidence,
+    error_message: Option<&str>,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    if outcome == DeliveryOutcome::Unknown {
+        let summary = format!(
+            "delivery {} for message {} ended with `unknown` outcome: {}",
+            delivery.delivery_id,
+            delivery.message_id,
+            error_message.unwrap_or("transport failed after write")
+        );
+        tx.execute(
+            "INSERT INTO operator_notices (
+                 kind, agent_id, incarnation_id, message_id, delivery_id, summary, created_at_ms
+             ) VALUES ('delivery_unknown', ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                delivery.target_agent_id,
+                delivery.target_incarnation_id,
+                delivery.message_id,
+                delivery.delivery_id,
+                summary,
+                now_ms
+            ],
+        )?;
+        if delivery.kind == MessageKind::Reminder
+            && let Some(ask_id) = delivery.reply_to_message_id
+        {
+            tx.execute(
+                "UPDATE obligations SET reminders_disabled = 1, next_reminder_at_ms = NULL WHERE ask_message_id = ?1",
+                params![ask_id],
+            )?;
+        }
+    } else if evidence == SubmissionEvidence::Stalled {
+        let summary = format!(
+            "delivery {} for message {} stalled (no OSC 7501 working/blocked activity observed)",
+            delivery.delivery_id, delivery.message_id
+        );
+        tx.execute(
+            "INSERT INTO operator_notices (
+                 kind, agent_id, incarnation_id, message_id, delivery_id, summary, created_at_ms
+             ) VALUES ('submission_stalled', ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                delivery.target_agent_id,
+                delivery.target_incarnation_id,
+                delivery.message_id,
+                delivery.delivery_id,
+                summary,
+                now_ms
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn resolve_or_create_agent_tx(
+    tx: &Transaction<'_>,
+    spec: &LaunchSpec<'_>,
+) -> Result<AgentId, StoreError> {
+    if let Some(target_id) = spec.logical_id {
+        return continue_explicit_logical_id_tx(tx, target_id, spec);
+    }
+    ensure_name_not_held_live_tx(tx, spec.public_name, spec.supersedes_incarnation_id, None)?;
+
+    let existing: Option<(AgentId, String, DeliveryTransport)> = tx
+        .query_row(
+            "SELECT id, home_cwd, delivery_transport FROM agents
+             WHERE public_name = ?1
+             ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+            params![spec.public_name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
 
-    if let Some((existing_id, recorded_cwd)) = existing {
-        let live_inc: Option<IncarnationId> = tx
-            .query_row(
-                "SELECT id FROM incarnations WHERE agent_id = ?1 AND state IN ('starting', 'ready')",
-                params![existing_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(inc_id) = live_inc {
+    if let Some((existing_id, recorded_cwd, transport)) = existing {
+        if transport == DeliveryTransport::SocketInbox {
             return Err(StoreError::Conflict {
-                code: "alias_in_use",
-                message: format!("agent `{public_name}` already has live incarnation {inc_id}"),
-            });
-        }
-        if recorded_cwd != home_cwd {
-            return Err(StoreError::Conflict {
-                code: "home_cwd_mismatch",
+                code: "transport_mismatch",
                 message: format!(
-                    "agent `{public_name}` belongs to `{recorded_cwd}`, refusing continuation in `{home_cwd}`"
+                    "agent `{}` (id={existing_id}) uses `socket_inbox` and cannot bind a Rex block",
+                    spec.public_name
                 ),
             });
         }
+        if recorded_cwd != spec.home_cwd {
+            return Err(StoreError::Conflict {
+                code: "home_cwd_mismatch",
+                message: format!(
+                    "agent `{}` (id={existing_id}) belongs to `{recorded_cwd}`, refusing continuation in `{}`; pass --logical-id {existing_id} or handoff/adopt to move explicitly",
+                    spec.public_name, spec.home_cwd
+                ),
+            });
+        }
+        tx.execute(
+            "UPDATE agents SET archived_at_ms = NULL WHERE id = ?1",
+            params![existing_id],
+        )?;
         return Ok(existing_id);
     }
 
     tx.execute(
-        "INSERT INTO agents (public_name, home_cwd, parent_agent_id, created_at_ms)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![public_name, home_cwd, parent_agent_id, now_ms],
+        "INSERT INTO agents (public_name, home_cwd, parent_agent_id, parentless, delivery_transport, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, 'rex_prompt', ?5)",
+        params![
+            spec.public_name,
+            spec.home_cwd,
+            spec.parent_agent_id,
+            i64::from(spec.parentless),
+            spec.now_ms
+        ],
     )?;
     AgentId::new(tx.last_insert_rowid()).map_err(|err| StoreError::Conflict {
         code: "internal_id",
@@ -1466,36 +2785,163 @@ fn resolve_or_create_agent_tx(
     })
 }
 
+fn continue_explicit_logical_id_tx(
+    tx: &Transaction<'_>,
+    target_id: AgentId,
+    spec: &LaunchSpec<'_>,
+) -> Result<AgentId, StoreError> {
+    let existing: Option<(String, DeliveryTransport)> = tx
+        .query_row(
+            "SELECT public_name, delivery_transport FROM agents WHERE id = ?1",
+            params![target_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((recorded_name, transport)) = existing else {
+        return Err(StoreError::NotFound(format!(
+            "logical agent {target_id} not found"
+        )));
+    };
+    if transport == DeliveryTransport::SocketInbox {
+        return Err(StoreError::Conflict {
+            code: "transport_mismatch",
+            message: format!(
+                "logical agent {target_id} uses `socket_inbox` and cannot bind a Rex block"
+            ),
+        });
+    }
+    let live_inc: Option<IncarnationId> = tx
+        .query_row(
+            "SELECT id FROM incarnations
+             WHERE agent_id = ?1 AND state IN ('starting', 'ready', 'retiring')
+               AND (?2 IS NULL OR id != ?2)
+             LIMIT 1",
+            params![target_id, spec.supersedes_incarnation_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(inc_id) = live_inc {
+        return Err(StoreError::Conflict {
+            code: "alias_in_use",
+            message: format!(
+                "logical agent `{recorded_name}` (id={target_id}) already has live incarnation {inc_id}"
+            ),
+        });
+    }
+    ensure_name_not_held_live_tx(
+        tx,
+        spec.public_name,
+        spec.supersedes_incarnation_id,
+        Some(target_id),
+    )?;
+    tx.execute(
+        "UPDATE agents SET public_name = ?1, home_cwd = ?2, archived_at_ms = NULL WHERE id = ?3",
+        params![spec.public_name, spec.home_cwd, target_id],
+    )?;
+    Ok(target_id)
+}
+
+fn agent_present_in_tx(tx: &Transaction<'_>, agent_id: AgentId) -> Result<bool, StoreError> {
+    let live: i64 = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM incarnations WHERE agent_id = ?1 AND state IN ('starting', 'ready', 'retiring')
+         ) OR EXISTS(
+             SELECT 1 FROM operations WHERE agent_id = ?1 AND outcome IN ('declared', 'submitted')
+         ) OR EXISTS(
+             SELECT 1 FROM agents WHERE id = ?1 AND delivery_transport = 'socket_inbox' AND archived_at_ms IS NULL
+         )",
+        params![agent_id],
+        |r| r.get(0),
+    )?;
+    Ok(live != 0)
+}
+
 fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
+    let migrations: &[(i64, &str, bool)] = &[(1, MIGRATION_001, false), (2, MIGRATION_002, true)];
+
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
         [],
         |row| row.get(0),
     )?;
-    if has_table {
-        let applied: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 1)",
-            [],
-            |row| row.get(0),
-        )?;
-        if applied {
-            return Ok(());
+
+    for &(version, sql, needs_fk_off) in migrations {
+        let already = if has_table || version > 1 {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+                params![version],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        if already {
+            continue;
+        }
+        if needs_fk_off {
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+        }
+        let res = (|| -> Result<(), StoreError> {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![version, Store::now_ms()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if needs_fk_off {
+            let _ = conn.pragma_update(None, "foreign_keys", "ON");
+        }
+        res?;
+        if needs_fk_off {
+            let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+            let fk_err = stmt.query_map([], |row| row.get::<_, String>(0))?.next();
+            if let Some(bad) = fk_err {
+                let table = bad?;
+                return Err(StoreError::Conflict {
+                    code: "migration_fk_violation",
+                    message: format!(
+                        "foreign_key_check failed on table `{table}` after migration {version}"
+                    ),
+                });
+            }
         }
     }
-    let tx = conn.transaction()?;
-    tx.execute_batch(MIGRATION_001)?;
-    tx.execute(
-        "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, ?1)",
-        params![Store::now_ms()],
-    )?;
-    tx.commit()?;
     Ok(())
 }
 
+const AGENT_SELECT_LATEST: &str =
+    "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
+        a.delivery_transport, a.archived_at_ms,
+        i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
+        i.native_session_id, i.pending_rename_name, i.backend_args_json,
+        i.requested_model, i.requested_provider, i.requested_effort
+ FROM agents a
+ LEFT JOIN incarnations i ON i.id = (
+     SELECT id FROM incarnations WHERE agent_id = a.id ORDER BY id DESC LIMIT 1
+ )";
+
+const OBLIGATION_SELECT: &str = "SELECT o.ask_message_id, o.waiting_agent_id, w.public_name,
+        o.owing_agent_id, ow.public_name, o.state,
+        o.resolving_message_id, o.cancellation_reason,
+        o.remind_interval_ms, o.next_reminder_at_ms, o.snooze_until_ms,
+        o.reminders_disabled, o.reply_delivery,
+        o.created_at_ms, o.last_activity_at_ms, m.body
+ FROM obligations o
+ JOIN agents w ON w.id = o.waiting_agent_id
+ JOIN agents ow ON ow.id = o.owing_agent_id
+ JOIN messages m ON m.id = o.ask_message_id";
+
 fn load_live_ready(conn: &Connection) -> Result<Vec<AgentRecord>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id,
-                i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind, i.native_session_id
+        "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
+                a.delivery_transport, a.archived_at_ms,
+                i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
+                i.native_session_id, i.pending_rename_name, i.backend_args_json,
+                i.requested_model, i.requested_provider, i.requested_effort
          FROM agents a
          JOIN incarnations i ON i.agent_id = a.id
          WHERE i.state = 'ready'
@@ -1507,8 +2953,11 @@ fn load_live_ready(conn: &Connection) -> Result<Vec<AgentRecord>, StoreError> {
 
 fn load_live_ready_tx(tx: &Transaction<'_>) -> Result<Vec<AgentRecord>, StoreError> {
     let mut stmt = tx.prepare(
-        "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id,
-                i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind, i.native_session_id
+        "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
+                a.delivery_transport, a.archived_at_ms,
+                i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
+                i.native_session_id, i.pending_rename_name, i.backend_args_json,
+                i.requested_model, i.requested_provider, i.requested_effort
          FROM agents a
          JOIN incarnations i ON i.agent_id = a.id
          WHERE i.state = 'ready'
@@ -1521,13 +2970,7 @@ fn load_live_ready_tx(tx: &Transaction<'_>) -> Result<Vec<AgentRecord>, StoreErr
 fn load_agent_by_id(conn: &Connection, agent_id: AgentId) -> Result<AgentRecord, StoreError> {
     let rec: Option<AgentRecord> = conn
         .query_row(
-            "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id,
-                    i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind, i.native_session_id
-             FROM agents a
-             LEFT JOIN incarnations i ON i.id = (
-                 SELECT id FROM incarnations WHERE agent_id = a.id ORDER BY id DESC LIMIT 1
-             )
-             WHERE a.id = ?1",
+            &format!("{AGENT_SELECT_LATEST} WHERE a.id = ?1"),
             params![agent_id],
             map_agent_record,
         )
@@ -1538,13 +2981,7 @@ fn load_agent_by_id(conn: &Connection, agent_id: AgentId) -> Result<AgentRecord,
 fn load_agent_by_id_tx(tx: &Transaction<'_>, agent_id: AgentId) -> Result<AgentRecord, StoreError> {
     let rec: Option<AgentRecord> = tx
         .query_row(
-            "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id,
-                    i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind, i.native_session_id
-             FROM agents a
-             LEFT JOIN incarnations i ON i.id = (
-                 SELECT id FROM incarnations WHERE agent_id = a.id ORDER BY id DESC LIMIT 1
-             )
-             WHERE a.id = ?1",
+            &format!("{AGENT_SELECT_LATEST} WHERE a.id = ?1"),
             params![agent_id],
             map_agent_record,
         )
@@ -1553,22 +2990,38 @@ fn load_agent_by_id_tx(tx: &Transaction<'_>, agent_id: AgentId) -> Result<AgentR
 }
 
 fn map_agent_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
+    let parentless_i64: i64 = row.get(4)?;
+    let transport: DeliveryTransport = row.get(5)?;
+    let inc_state: Option<IncarnationState> = row.get(8)?;
+    let args_json: Option<String> = row.get(14)?;
+    let backend_args: Vec<String> = args_json
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
     Ok(AgentRecord {
         agent_id: row.get(0)?,
         public_name: row.get(1)?,
         home_cwd: row.get(2)?,
         parent_agent_id: row.get(3)?,
-        incarnation_id: row.get(4)?,
-        incarnation_state: row.get(5)?,
-        rex_session_id: row.get(6)?,
-        rex_block_id: row.get(7)?,
-        backend_kind: row.get(8)?,
-        native_session_id: row.get(9)?,
+        parentless: parentless_i64 != 0,
+        delivery_transport: transport,
+        addressable: inc_state == Some(IncarnationState::Ready),
+        archived_at_ms: row.get(6)?,
+        incarnation_id: row.get(7)?,
+        incarnation_state: inc_state,
+        rex_session_id: row.get(9)?,
+        rex_block_id: row.get(10)?,
+        backend_kind: row.get(11)?,
+        native_session_id: row.get(12)?,
+        pending_rename_name: row.get(13)?,
+        backend_args,
+        requested_model: row.get(15)?,
+        requested_provider: row.get(16)?,
+        requested_effort: row.get(17)?,
     })
 }
 
 fn map_obligation_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ObligationRecord> {
-    let disabled_int: i64 = row.get(10)?;
+    let disabled_int: i64 = row.get(11)?;
     Ok(ObligationRecord {
         ask_message_id: row.get(0)?,
         waiting_agent_id: row.get(1)?,
@@ -1580,10 +3033,27 @@ fn map_obligation_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Obligation
         cancellation_reason: row.get(7)?,
         remind_interval_ms: row.get(8)?,
         next_reminder_at_ms: row.get(9)?,
+        snooze_until_ms: row.get(10)?,
         reminders_disabled: disabled_int != 0,
-        created_at_ms: row.get(11)?,
-        last_activity_at_ms: row.get(12)?,
-        body: row.get(13)?,
+        reply_delivery: row.get(12)?,
+        created_at_ms: row.get(13)?,
+        last_activity_at_ms: row.get(14)?,
+        body: row.get(15)?,
+    })
+}
+
+fn map_queued_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedDelivery> {
+    Ok(QueuedDelivery {
+        delivery_id: row.get(0)?,
+        message_id: row.get(1)?,
+        kind: row.get(2)?,
+        reply_to_message_id: row.get(3)?,
+        sender_agent_id: row.get(4)?,
+        target_agent_id: row.get(5)?,
+        target_incarnation_id: row.get(6)?,
+        rex_session_id: row.get(7)?,
+        rex_block_id: row.get(8)?,
+        envelope_text: row.get(9)?,
     })
 }
 
@@ -1593,6 +3063,105 @@ mod tests {
 
     use super::*;
 
+    fn basic_launch<'a>(
+        kind: &'a str,
+        public_name: &'a str,
+        home_cwd: &'a str,
+        rex_session_id: &'a str,
+        rex_block_id: &'a str,
+        backend_kind: &'a str,
+        now_ms: i64,
+    ) -> LaunchSpec<'a> {
+        LaunchSpec {
+            kind,
+            public_name,
+            home_cwd,
+            parent_agent_id: None,
+            parentless: false,
+            logical_id: None,
+            supersedes_incarnation_id: None,
+            rex_session_id,
+            rex_block_id,
+            backend_kind,
+            backend_args: &[],
+            requested_model: None,
+            requested_provider: None,
+            requested_effort: None,
+            now_ms,
+        }
+    }
+
+    #[test]
+    fn migrates_populated_v1_database_cleanly_with_valid_foreign_keys() {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("v1.sqlite3");
+        {
+            let mut conn = Connection::open(&db).expect("open raw");
+            conn.pragma_update(None, "foreign_keys", "ON").expect("fk");
+            let tx = conn.transaction().expect("tx");
+            tx.execute_batch(MIGRATION_001).expect("m1");
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 100)",
+                [],
+            )
+            .expect("ver 1");
+            tx.execute(
+                "INSERT INTO agents (public_name, home_cwd, created_at_ms) VALUES ('alpha', '/tmp/a', 100)",
+                [],
+            )
+            .expect("agent");
+            tx.execute(
+                "INSERT INTO agents (public_name, home_cwd, parent_agent_id, created_at_ms) VALUES ('beta', '/tmp/b', 1, 105)",
+                [],
+            )
+            .expect("child agent");
+            tx.execute(
+                "INSERT INTO incarnations (agent_id, rex_session_id, rex_block_id, backend_kind, state, started_at_ms, ended_at_ms)
+                 VALUES (1, 's1', 'b1', 'claude', 'ended', 100, 200)",
+                [],
+            )
+            .expect("inc");
+            tx.execute(
+                "INSERT INTO incarnations (agent_id, rex_session_id, rex_block_id, backend_kind, state, started_at_ms)
+                 VALUES (2, 's1', 'b2', 'codex', 'ready', 105)",
+                [],
+            )
+            .expect("child inc");
+            tx.execute(
+                "INSERT INTO operations (kind, agent_id, incarnation_id, idempotency_key, outcome, created_at_ms, updated_at_ms)
+                 VALUES ('start', 1, 1, 'k1', 'accepted', 100, 105)",
+                [],
+            )
+            .expect("op");
+            tx.execute(
+                "INSERT INTO messages (kind, sender_agent_id, recipient_agent_id, body, envelope_text, created_at_ms)
+                 VALUES ('ask', 1, 2, 'hi', '<crest/>', 110)",
+                [],
+            )
+            .expect("msg");
+            tx.execute(
+                "INSERT INTO obligations (ask_message_id, waiting_agent_id, owing_agent_id, state, created_at_ms, last_activity_at_ms)
+                 VALUES (1, 1, 2, 'open', 110, 110)",
+                [],
+            )
+            .expect("ob");
+            tx.execute(
+                "INSERT INTO deliveries (message_id, target_agent_id, target_incarnation_id, outcome, submission_evidence, created_at_ms, updated_at_ms)
+                 VALUES (1, 2, 2, 'accepted', 'observed', 110, 111)",
+                [],
+            )
+            .expect("del");
+            tx.commit().expect("commit v1");
+        }
+
+        let store = Store::open(&db).expect("migrate v1 -> latest");
+        let agents = store.list_agents(true).expect("list");
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].incarnation_state, Some(IncarnationState::Retired));
+        assert_eq!(agents[1].parent_agent_id, Some(agents[0].agent_id));
+        assert_eq!(agents[1].incarnation_state, Some(IncarnationState::Ready));
+    }
+
     #[test]
     fn recover_is_idempotent_on_stranded_submitted_rows() {
         let dir = tempdir().expect("tempdir");
@@ -1600,16 +3169,15 @@ mod tests {
         let mut store = Store::open(&db).expect("open store");
 
         let launch = store
-            .declare_launch(LaunchSpec {
-                kind: "start",
-                public_name: "worker",
-                home_cwd: "/tmp/work",
-                parent_agent_id: None,
-                rex_session_id: "session:1",
-                rex_block_id: "block:1",
-                backend_kind: "codex",
-                now_ms: 1_000,
-            })
+            .declare_launch(basic_launch(
+                "start",
+                "worker",
+                "/tmp/work",
+                "session:1",
+                "block:1",
+                "codex",
+                1_000,
+            ))
             .expect("declare launch");
         store
             .mark_operation_submitted(launch.operation_id, 1_001)
@@ -1632,16 +3200,15 @@ mod tests {
         let mut store = Store::open(&db).expect("open store");
 
         let wait_launch = store
-            .declare_launch(LaunchSpec {
-                kind: "adopt",
-                public_name: "coord",
-                home_cwd: "/tmp/proj",
-                parent_agent_id: None,
-                rex_session_id: "s1",
-                rex_block_id: "b1",
-                backend_kind: "claude",
-                now_ms: 100,
-            })
+            .declare_launch(basic_launch(
+                "adopt",
+                "coord",
+                "/tmp/proj",
+                "s1",
+                "b1",
+                "claude",
+                100,
+            ))
             .expect("coord");
         store
             .commit_launch_ready(wait_launch, "b1", 101)
@@ -1649,14 +3216,8 @@ mod tests {
 
         let work_launch = store
             .declare_launch(LaunchSpec {
-                kind: "start",
-                public_name: "worker",
-                home_cwd: "/tmp/proj",
                 parent_agent_id: Some(wait_launch.agent_id),
-                rex_session_id: "s1",
-                rex_block_id: "b2",
-                backend_kind: "codex",
-                now_ms: 102,
+                ..basic_launch("start", "worker", "/tmp/proj", "s1", "b2", "codex", 102)
             })
             .expect("worker");
         store
@@ -1673,6 +3234,7 @@ mod tests {
                     reply_to_message_id: None,
                     body: "do thing",
                     remind_interval_ms: Some(DEFAULT_REMIND_INTERVAL_MS),
+                    reply_delivery: ReplyDelivery::Inject,
                     now_ms: 104,
                 },
                 |id| {
@@ -1682,42 +3244,124 @@ mod tests {
                 },
             )
             .expect("ask");
+        assert_eq!(queued.target_incarnation_id, work_launch.incarnation_id);
 
-        // Simulate block closing -> reconcile ends incarnation.
         store
             .reconcile_with_snapshot(&RexSnapshot::default(), 200)
             .expect("reconcile");
 
-        // Wrong cwd must fail.
         let err = store
-            .declare_launch(LaunchSpec {
-                kind: "start",
-                public_name: "worker",
-                home_cwd: "/tmp/other",
-                parent_agent_id: None,
-                rex_session_id: "s1",
-                rex_block_id: "b3",
-                backend_kind: "codex",
-                now_ms: 201,
-            })
-            .expect_err("wrong cwd");
+            .declare_launch(basic_launch(
+                "start",
+                "worker",
+                "/tmp/other",
+                "s1",
+                "b3",
+                "codex",
+                201,
+            ))
+            .expect_err("wrong cwd should conflict");
         assert_eq!(err.code(), "home_cwd_mismatch");
 
-        // Same cwd continues same AgentId and preserves open obligation.
         let cont = store
-            .declare_launch(LaunchSpec {
-                kind: "start",
-                public_name: "worker",
-                home_cwd: "/tmp/proj",
-                parent_agent_id: None,
-                rex_session_id: "s1",
-                rex_block_id: "b3",
-                backend_kind: "codex",
-                now_ms: 202,
-            })
-            .expect("same cwd");
+            .declare_launch(basic_launch(
+                "start",
+                "worker",
+                "/tmp/proj",
+                "s1",
+                "b3",
+                "codex",
+                202,
+            ))
+            .expect("same cwd continues");
         assert_eq!(cont.agent_id, work_launch.agent_id);
-        let ob = store.get_obligation(queued.message_id).expect("obligation");
-        assert_eq!(ob.state, ObligationState::Open);
+        store.commit_launch_ready(cont, "b3", 203).expect("ready");
+
+        let pending = store
+            .list_pending_obligations(Some(cont.agent_id))
+            .expect("pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].ask_message_id, queued.message_id);
+    }
+
+    #[test]
+    fn outcome_aware_idempotency_and_archiving_work() {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("crest.sqlite3");
+        let mut store = Store::open(&db).expect("open store");
+
+        assert!(matches!(
+            store
+                .begin_idempotency("k1", "tell", "fp-a", 100)
+                .expect("begin"),
+            IdempotencyCheck::New
+        ));
+        assert!(matches!(
+            store
+                .begin_idempotency("k1", "tell", "fp-a", 101)
+                .expect("inflight"),
+            IdempotencyCheck::InFlight
+        ));
+        store
+            .finish_idempotency("k1", "failed", &serde_json::json!({"error": "boom"}))
+            .expect("fail");
+        assert!(matches!(
+            store
+                .begin_idempotency("k1", "tell", "fp-a", 102)
+                .expect("retry"),
+            IdempotencyCheck::RetryAllowed
+        ));
+        store
+            .finish_idempotency("k1", "succeeded", &serde_json::json!({"ok": 1}))
+            .expect("succeed");
+        assert!(matches!(
+            store
+                .begin_idempotency("k1", "tell", "fp-a", 103)
+                .expect("replay"),
+            IdempotencyCheck::Replay(_)
+        ));
+        assert!(matches!(
+            store
+                .begin_idempotency("k1", "tell", "fp-other", 104)
+                .expect("mismatch"),
+            IdempotencyCheck::Mismatch { .. }
+        ));
+
+        let launch = store
+            .declare_launch(basic_launch(
+                "adopt",
+                "worker",
+                "/tmp/proj",
+                "s1",
+                "b1",
+                "codex",
+                100,
+            ))
+            .expect("adopt");
+        store.commit_launch_ready(launch, "b1", 101).expect("ready");
+        let rec = store.resolve_ready_by_name("worker").expect("worker");
+        store.retire_soft(&rec, 200).expect("retire");
+        assert_eq!(store.archive_dead_identities(500, 100).expect("archive"), 1);
+
+        let hist = store.name_info("worker", true).expect("history");
+        assert_eq!(hist.claimants.len(), 1);
+        assert!(hist.claimants[0].archived);
+        let live_only = store.name_info("worker", false).expect("non-archived");
+        assert!(live_only.claimants.is_empty());
+
+        let cont = store
+            .declare_launch(basic_launch(
+                "start",
+                "worker",
+                "/tmp/proj",
+                "s1",
+                "b2",
+                "codex",
+                600,
+            ))
+            .expect("continue archived");
+        assert_eq!(cont.agent_id, launch.agent_id);
+        let after = store.resolve_by_id(cont.agent_id, false).expect("loaded");
+        assert_eq!(after.archived_at_ms, None);
     }
 }

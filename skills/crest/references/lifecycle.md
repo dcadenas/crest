@@ -11,20 +11,38 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
   ```sh
   crest adopt --name coordinator
   crest adopt --rex-session "$REX_SESSION" --rex-block "$REX_BLOCK" --name task-foo --backend claude
+  crest adopt --name task-foo --logical-id 4 --parentless
   ```
 
-  If `--name` is omitted, Crest derives an aligned name from the block's `cwd`. If `--backend` is omitted, Crest uses the block's observed `foreground_name` (or `unknown`). Crest sets the Rex block label when the live label is empty or a default Rex label (`shell`, etc.); if the block already holds a different non-default label, `adopt` fails closed with `label_conflict`. Adopting an ended name in the same `home_cwd` continues that logical identity; a live holder blocks the name.
+  If `--name` is omitted, Crest derives an aligned name from the block's `cwd`. If `--backend` is omitted, Crest uses the block's observed `foreground_name` (or `unknown`). Crest sets the Rex block label when the live label is empty or a default Rex label (`shell`, etc.); if the block already holds a different non-default label, `adopt` fails closed with `label_conflict`. Adopting a retired name in the same `home_cwd` (and matching `--logical-id` if given) continues that logical identity; a live holder blocks the name. Use `--parentless` or `--parent-id ID` to set explicit parentage.
 
 - `start`: split or open a new Rex terminal block and launch a backend inside it:
 
   ```sh
   crest start --name reviewer --cwd /path/to/repo --backend codex
   crest start --name verifier --cwd /path/to/repo --backend claude --wait-ready --readiness-timeout-ms 10000 -- --model sonnet
+  crest start --name worker --cwd /path/to/repo --backend codex --placement split --split-direction vertical --ask --body "review PR"
   ```
 
-  `--backend` defaults to `codex` and `--cwd` defaults to the caller's working directory. Pass extra command arguments after `--` (or repeated `--arg VALUE`). Crest anchors the split to the caller's live placed block when available, writes durable launch intent before calling Rex (`session.create_block`), and commits `ready` after the block opens. Add `--wait-ready` to wait for OSC 7501 `program_status` readiness (`idle`, `working`, or `blocked`) up to `--readiness-timeout-ms` (default `5000` ms).
+  `--backend` defaults to `codex` and `--cwd` defaults to the caller's working directory. Pass extra command arguments after `--` (or repeated `--arg VALUE`). Placement supports `--placement split|window|detached`, `--split-direction horizontal|vertical`, `--split-side before|after`, `--anchor-block ID`, `--window-id ID`, `--window-label TEXT`, `--ratio FLOAT`, and `--focus`. Supports `--parentless` / `--parent-id`, `--logical-id`, `--requested-model` / `--requested-provider` / `--requested-effort`, workspace trust pre-authorization (`claude`, `codex`, `agy`, `pi`), and atomic initial messaging (`--tell` / `--ask` with optional `--settle-ms`). Add `--wait-ready` to wait for OSC 7501 `program_status` readiness (`idle`, `working`, or `blocked`) up to `--readiness-timeout-ms` (default `5000` ms).
 
-  If an ended identity already holds `--name`, `start` continues that logical agent only when `--cwd` matches its recorded `home_cwd`; starting under that name from a different directory is rejected. A live (`declared`/`starting`/`ready`/`unknown`) holder blocks the name.
+  If a retired identity already holds `--name`, `start` continues that logical agent only when `--cwd` matches its recorded `home_cwd` (and `--logical-id` matches if supplied); starting under that name from a different directory is rejected. A live (`starting`/`ready`/`retiring`) holder blocks the name.
+
+- `handoff`: launch a replacement incarnation for a `Ready` predecessor incarnation and atomically supersede it once the replacement becomes `ready`:
+
+  ```sh
+  crest handoff --replace reviewer --cwd /path/to/repo --backend codex
+  crest handoff --replace 12 --cwd /path/to/repo --backend codex --tell --body "take over"
+  ```
+
+- `rename`: atomically update a `Ready` agent's public alias and Rex block label:
+
+  ```sh
+  crest rename reviewer --name reviewer-v2
+  crest rename --name my-new-name
+  ```
+
+  Fails closed if `--name` is already held live. Persists `pending_rename_name` before mutating the Rex block label so `recover` reconciles cleanly across crashes.
 
 - `session-report`: record the harness native session ID for an already bound seat so `crest --session NATIVE_ID` and `crest whoami --session NATIVE_ID` resolve even when `$REX_SESSION` / `$REX_BLOCK` are absent:
 
@@ -34,25 +52,34 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
 
   Install `hooks/crest-session-start.sh` as a harness `SessionStart` hook to report native session IDs automatically inside Rex panes.
 
-- `who` and `whoami`: inspect bound identities:
+- `who`, `whoami`, `name-info`, `attribution`, and `report`: inspect bound identities and fleet state:
 
   ```sh
-  crest who
-  crest who reviewer
-  crest who --all
+  crest who [NAME | --rex-block ID | --agent-id ID | --incarnation-id ID] [--all] [--history | --resolve | --refresh]
   crest whoami
+  crest name-info reviewer
+  crest attribution [ALIAS | --rex-block ID | --agent-id ID | --incarnation-id ID] [--refresh]
+  crest report [--live] [--active]
   ```
 
-  Bare `crest who` reconciles against a fresh Rex snapshot and lists active/ready agents; `--all` includes historical (`ended`, `lost`, `failed`, `superseded`) incarnations. `crest whoami` resolves the caller from `--sender-id`, `--session`, or `$REX_SESSION` + `$REX_BLOCK`.
+  Bare `crest who` reconciles against a fresh Rex snapshot and lists active/ready agents; `--all` includes historical (`retired`, `lost`, `failed`, `superseded`, `unknown`) incarnations; `--history` lists claimants and unresolved obligations for an alias; `--resolve` selects continuation lineage; `--refresh` forces live attribution inspection. `crest report` summarizes agents, incarnations, open asks, queued/unknown deliveries, and recent notices (`--live` reconciles with Rex; `--active` filters to live seats/open work).
 
-- `retire`: close the bound Rex block and end its ready incarnation:
+- `retire`: soft-retire a ready incarnation by default, or add `--close-block` to close the Rex block:
 
   ```sh
   crest retire reviewer
-  crest retire --agent-id 2
+  crest retire --agent-id 2 --close-block
+  crest retire --incarnation 5 --close-block
   ```
 
-  Crest declares retirement, calls Rex `block.close` on the exact recorded `(rex_session_id, rex_block_id)`, marks the incarnation `ended`, and transitions active obligations involving that agent to `orphaned`. If `block.close` is rejected, retirement commits `rejected` and fails; if the transport fails mid-write, it commits `unknown` until `recover` reconciles live Rex state.
+  Soft `retire` marks the incarnation `retired`, leaves the Rex block open (allowing later `adopt` or continuation), and transitions active obligations owed by that agent to `orphaned`. Passing `--close-block` declares retirement intent, calls Rex `block.close` on the exact `(rex_session_id, rex_block_id)`, and handles transport ambiguity via `unknown` + `recover`.
+
+- `notice` and `notices`: record and inspect durable operator notices:
+
+  ```sh
+  crest notice --body "paused rollout to inspect logs"
+  crest notices --limit 20
+  ```
 
 - `recover`: reconcile durable SQLite state after crashes or Rex restarts:
 

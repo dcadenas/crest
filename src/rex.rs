@@ -13,8 +13,35 @@ use tungstenite::http::Request;
 use tungstenite::protocol::Message;
 use tungstenite::{Error as WsError, WebSocket};
 
-use crate::domain::{OscBlockedKind, OscState, SubmissionEvidence};
+use crate::domain::{OscBlockedKind, OscState, SplitDirection, SplitSide, SubmissionEvidence};
 use crate::test_fault;
+
+/// Rex placement configuration when spawning a new terminal block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SpawnPlacement {
+    Split {
+        #[serde(default)]
+        direction: SplitDirection,
+        #[serde(default)]
+        side: SplitSide,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ratio: Option<f64>,
+        #[serde(default)]
+        focus: bool,
+    },
+    Window {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_label: Option<String>,
+        #[serde(default)]
+        focus: bool,
+    },
+    Detached,
+}
 
 /// Minimum Rex API revision supported by Crest.
 pub const MIN_REX_API_REVISION: u32 = 18;
@@ -454,9 +481,11 @@ impl RexConnection {
 
     /// Spawn a new Rex terminal block running `command` in `working_directory`.
     ///
-    /// Uses `session.new_split` when `has_placed_blocks` is true, or `session.new_window`
-    /// when the session currently has no placed blocks. Never emits an `"env"` key
-    /// inside `options` (`additionalProperties: false` in Rex API rev 18).
+    /// Uses `session.new_split`, `session.new_window`, or `session.new_block`
+    /// according to `placement` (falling back to `session.new_window` when `Split`
+    /// is requested in a session with no placed blocks and no explicit anchor/window).
+    /// Never emits an `"env"` key inside `options` (`additionalProperties: false` in
+    /// Rex API rev 18).
     ///
     /// # Errors
     ///
@@ -464,7 +493,7 @@ impl RexConnection {
     pub fn spawn_terminal(
         &mut self,
         session_id: &str,
-        anchor_block_id: Option<&str>,
+        placement: &SpawnPlacement,
         has_placed_blocks: bool,
         label: &str,
         working_directory: &str,
@@ -480,51 +509,37 @@ impl RexConnection {
         }
         options.insert("exit".into(), json!({ "on_completion": false }));
 
-        let layout = json!({
-            "block": {
-                "flavor": REX_TERMINAL_SHELL_FLAVOR,
-                "label": label,
-                "options": Value::Object(options),
-            }
-        });
-
-        let (method, payload) = if has_placed_blocks {
-            let mut body = serde_json::Map::new();
-            body.insert("session_id".into(), Value::String(session_id.to_string()));
-            if let Some(anchor) = anchor_block_id {
-                body.insert("anchor_id".into(), Value::String(anchor.to_string()));
-            }
-            body.insert("direction".into(), Value::String("horizontal".into()));
-            body.insert("side".into(), Value::String("after".into()));
-            body.insert("layout".into(), layout);
-            body.insert("focus".into(), Value::Bool(false));
-            ("session.new_split", Value::Object(body))
-        } else {
-            (
-                "session.new_window",
-                json!({
-                    "session_id": session_id,
-                    "layout": layout,
-                    "focus": false,
-                }),
-            )
-        };
+        let (method, payload, is_detached) =
+            build_spawn_request(session_id, placement, has_placed_blocks, label, options);
 
         self.ensure_attached(session_id)?;
         test_fault::pause("start_before_write");
         let result =
             self.request_with_fault(method, &payload, Some("start_after_write_before_response"))?;
-        let block_id = result
-            .get("block_ids")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(Value::as_str)
-            .ok_or_else(|| RexError::Malformed(format!("{method} response missing block_ids[0]")))?
-            .to_string();
+        let block_id = if is_detached {
+            result
+                .get("block_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RexError::Malformed(format!("{method} response missing block_id")))?
+                .to_string()
+        } else {
+            result
+                .get("block_ids")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    RexError::Malformed(format!("{method} response missing block_ids[0]"))
+                })?
+                .to_string()
+        };
         Ok(block_id)
     }
 
     /// Update a block's display label in Rex.
+    ///
+    /// When `with_faults` is true, pauses at `rename_before_write` and
+    /// `rename_after_write_before_response` for deterministic `SIGKILL` tests.
     ///
     /// # Errors
     ///
@@ -535,14 +550,34 @@ impl RexConnection {
         block_id: &str,
         label: &str,
     ) -> Result<(), RexError> {
+        self.set_block_label_with_faults(session_id, block_id, label, false)
+    }
+
+    /// Update a block's display label in Rex, optionally enabling rename fault points.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RexError`] if Rex rejects the rename or disconnects.
+    pub fn set_block_label_with_faults(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        label: &str,
+        with_faults: bool,
+    ) -> Result<(), RexError> {
         self.ensure_attached(session_id)?;
-        let _ = self.request(
+        if with_faults {
+            test_fault::pause("rename_before_write");
+        }
+        let after_fault = with_faults.then_some("rename_after_write_before_response");
+        let _ = self.request_with_fault(
             "session.set_block_label",
             &json!({
                 "session_id": session_id,
                 "block_id": block_id,
                 "label": label,
             }),
+            after_fault,
         )?;
         Ok(())
     }
@@ -750,6 +785,86 @@ impl RexConnection {
                 });
             }
             return Ok(val.get("payload").cloned().unwrap_or(Value::Null));
+        }
+    }
+}
+
+fn build_spawn_request(
+    session_id: &str,
+    placement: &SpawnPlacement,
+    has_placed_blocks: bool,
+    label: &str,
+    options: serde_json::Map<String, Value>,
+) -> (&'static str, Value, bool) {
+    let block_obj = json!({
+        "flavor": REX_TERMINAL_SHELL_FLAVOR,
+        "label": label,
+        "options": Value::Object(options.clone()),
+    });
+    let layout = json!({ "block": block_obj });
+
+    match placement {
+        SpawnPlacement::Detached => (
+            "session.new_block",
+            json!({
+                "session_id": session_id,
+                "flavor": REX_TERMINAL_SHELL_FLAVOR,
+                "label": label,
+                "options": Value::Object(options),
+            }),
+            true,
+        ),
+        SpawnPlacement::Window {
+            window_label,
+            focus,
+        } => {
+            let mut body = serde_json::Map::new();
+            body.insert("session_id".into(), Value::String(session_id.to_string()));
+            if let Some(wlabel) = window_label {
+                body.insert("window_label".into(), Value::String(wlabel.clone()));
+            }
+            body.insert("layout".into(), layout);
+            body.insert("focus".into(), Value::Bool(*focus));
+            ("session.new_window", Value::Object(body), false)
+        }
+        SpawnPlacement::Split {
+            direction,
+            side,
+            anchor_id,
+            window_id,
+            ratio,
+            focus,
+        } => {
+            if has_placed_blocks || anchor_id.is_some() || window_id.is_some() {
+                let mut body = serde_json::Map::new();
+                body.insert("session_id".into(), Value::String(session_id.to_string()));
+                if let Some(anchor) = anchor_id {
+                    body.insert("anchor_id".into(), Value::String(anchor.clone()));
+                } else if let Some(win) = window_id {
+                    body.insert("window_id".into(), Value::String(win.clone()));
+                }
+                body.insert(
+                    "direction".into(),
+                    Value::String(direction.as_str().to_string()),
+                );
+                body.insert("side".into(), Value::String(side.as_str().to_string()));
+                if let Some(r) = ratio {
+                    body.insert("ratio".into(), json!(r));
+                }
+                body.insert("layout".into(), layout);
+                body.insert("focus".into(), Value::Bool(*focus));
+                ("session.new_split", Value::Object(body), false)
+            } else {
+                (
+                    "session.new_window",
+                    json!({
+                        "session_id": session_id,
+                        "layout": layout,
+                        "focus": focus,
+                    }),
+                    false,
+                )
+            }
         }
     }
 }

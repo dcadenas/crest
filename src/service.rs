@@ -8,16 +8,18 @@ use thiserror::Error;
 
 use crate::domain::{
     AgentId, DeliveryId, DeliveryOutcome, IncarnationId, IncarnationState, MessageId, MessageKind,
-    OperationId, OperationOutcome, SubmissionEvidence,
+    OperationId, OperationOutcome, PlacementMode, ReplyDelivery, SplitDirection, SplitSide,
+    SubmissionEvidence,
 };
 use crate::envelope;
 use crate::name::{aligned_live_name, is_default_rex_label, valid_crest_name};
-use crate::rex::{BlockObservation, PromptInjectionResult, RexError, RexSnapshot};
+use crate::rex::{BlockObservation, PromptInjectionResult, RexError, RexSnapshot, SpawnPlacement};
 use crate::store::{
-    AgentRecord, DEFAULT_REMIND_INTERVAL_MS, DeclaredLaunch, LaunchSpec, NewMessageSpec,
-    QueuedDelivery, RecoveryReport, Store, StoreError,
+    AgentRecord, DEFAULT_REMIND_INTERVAL_MS, DeclaredLaunch, IdempotencyCheck, LaunchSpec,
+    NewMessageSpec, ObligationRecord, QueuedDelivery, RecoveryReport, Store, StoreError,
 };
 use crate::test_fault;
+use crate::workspace_trust;
 
 /// Caller identity hints passed on NDJSON RPC requests.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -112,18 +114,31 @@ impl ServiceError {
     }
 }
 
-/// Persisted `start` intent awaiting Rex spawn and optional readiness polling.
+/// Initial message requested on `start` or `handoff`.
+#[derive(Debug, Clone)]
+pub struct InitialMessageIntent {
+    pub kind: MessageKind,
+    pub sender_agent_id: Option<AgentId>,
+    pub sender_name: String,
+    pub body: String,
+    pub remind_interval_ms: Option<i64>,
+    pub reply_delivery: ReplyDelivery,
+    pub settle_ms: u64,
+}
+
+/// Persisted `start` or `handoff` intent awaiting Rex spawn and optional readiness/settle.
 #[derive(Debug, Clone)]
 pub struct PreparedStart {
     pub launch: DeclaredLaunch,
     pub session_id: String,
-    pub anchor_block_id: Option<String>,
+    pub placement: SpawnPlacement,
     pub has_placed_blocks: bool,
     pub public_name: String,
     pub cwd: String,
     pub backend: String,
     pub command: Vec<String>,
     pub wait_ready: Option<Duration>,
+    pub initial_message: Option<InitialMessageIntent>,
 }
 
 /// Result of preparing `adopt` against a fresh Rex snapshot.
@@ -142,6 +157,17 @@ pub enum PreparedAdopt {
     },
 }
 
+/// Result of preparing a `rename` operation.
+#[derive(Debug, Clone)]
+pub struct PreparedRename {
+    pub agent_id: AgentId,
+    pub incarnation_id: IncarnationId,
+    pub operation_id: OperationId,
+    pub rex_session_id: String,
+    pub rex_block_id: String,
+    pub new_name: String,
+}
+
 /// Result of preparing a `cancel` request.
 #[derive(Debug, Clone)]
 pub struct PreparedCancel {
@@ -149,18 +175,27 @@ pub struct PreparedCancel {
     pub delivery: Option<(QueuedDelivery, String)>,
 }
 
-/// Persisted `retire` intent awaiting Rex `block.close`.
+/// Result of preparing `retire`.
 #[derive(Debug, Clone)]
-pub struct PreparedRetire {
-    pub operation_id: OperationId,
-    pub agent_id: AgentId,
-    pub incarnation_id: IncarnationId,
-    pub public_name: String,
-    pub rex_session_id: String,
-    pub rex_block_id: String,
+pub enum PreparedRetire {
+    /// Soft retire already committed in SQLite without closing the Rex block.
+    Completed(Value),
+    /// Close-block retire awaiting `RexJob::CloseBlock`.
+    CloseBlock {
+        operation_id: OperationId,
+        agent_id: AgentId,
+        incarnation_id: IncarnationId,
+        public_name: String,
+        rex_session_id: String,
+        rex_block_id: String,
+    },
 }
 
+/// Optional queued initial delivery and settle delay returned by `commit_start_ready`.
+pub type InitialStartDelivery = Option<(QueuedDelivery, String, u64)>;
+
 #[derive(Debug, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 struct StartParams {
     name: Option<String>,
     cwd: String,
@@ -174,6 +209,53 @@ struct StartParams {
     wait_ready: bool,
     #[serde(default = "default_readiness_timeout_ms")]
     readiness_timeout_ms: u64,
+    #[serde(default)]
+    parentless: bool,
+    #[serde(default)]
+    parent_id: Option<AgentId>,
+    #[serde(default)]
+    logical_id: Option<AgentId>,
+    #[serde(default)]
+    requested_model: Option<String>,
+    #[serde(default)]
+    requested_provider: Option<String>,
+    #[serde(default)]
+    requested_effort: Option<String>,
+    #[serde(default)]
+    placement: PlacementMode,
+    #[serde(default)]
+    split_direction: SplitDirection,
+    #[serde(default)]
+    split_side: SplitSide,
+    #[serde(default)]
+    anchor_block: Option<String>,
+    #[serde(default)]
+    window_id: Option<String>,
+    #[serde(default)]
+    window_label: Option<String>,
+    #[serde(default)]
+    ratio: Option<f64>,
+    #[serde(default)]
+    focus: bool,
+    #[serde(default)]
+    initial_kind: Option<String>,
+    #[serde(default)]
+    initial_body: Option<String>,
+    #[serde(default)]
+    remind_after_ms: Option<i64>,
+    #[serde(default)]
+    no_remind: bool,
+    #[serde(default)]
+    reply_delivery: ReplyDelivery,
+    #[serde(default = "default_settle_ms")]
+    settle_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct HandoffParams {
+    replace_incarnation_id: IncarnationId,
+    #[serde(flatten)]
+    start: StartParams,
 }
 
 fn default_backend() -> String {
@@ -182,6 +264,10 @@ fn default_backend() -> String {
 
 const fn default_readiness_timeout_ms() -> u64 {
     5_000
+}
+
+const fn default_settle_ms() -> u64 {
+    500
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,6 +279,19 @@ struct AdoptParams {
     rex_session_id: Option<String>,
     #[serde(default)]
     rex_block_id: Option<String>,
+    #[serde(default)]
+    logical_id: Option<AgentId>,
+    #[serde(default)]
+    parentless: bool,
+    #[serde(default)]
+    parent_id: Option<AgentId>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameParams {
+    #[serde(default)]
+    target: Option<String>,
+    new_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,11 +310,56 @@ fn default_unknown_backend() -> String {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct WhoParams {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
+    rex_block_id: Option<String>,
+    #[serde(default)]
+    agent_id: Option<AgentId>,
+    #[serde(default)]
+    incarnation_id: Option<IncarnationId>,
+    #[serde(default)]
     all: bool,
+    #[serde(default)]
+    history: bool,
+    #[serde(default)]
+    resolve: bool,
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct NameInfoParams {
+    name: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct AttributionParams {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    rex_block_id: Option<String>,
+    #[serde(default)]
+    agent_id: Option<AgentId>,
+    #[serde(default)]
+    incarnation_id: Option<IncarnationId>,
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ReportParams {
+    #[serde(default)]
+    live: bool,
+    #[serde(default)]
+    active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct NoticeParams {
+    body: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,7 +410,16 @@ struct PendingParams {
 #[derive(Debug, Deserialize)]
 struct SnoozeParams {
     ask_id: MessageId,
-    duration_ms: i64,
+    #[serde(default)]
+    duration_ms: Option<i64>,
+    #[serde(default)]
+    until_ms: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReminderIntervalParams {
+    ask_id: MessageId,
+    every_ms: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -281,6 +434,10 @@ struct RetireParams {
     target: Option<String>,
     #[serde(default)]
     agent_id: Option<AgentId>,
+    #[serde(default)]
+    incarnation_id: Option<IncarnationId>,
+    #[serde(default)]
+    close_block: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -313,6 +470,7 @@ pub struct DeliveryReceipt {
 pub struct CrestService {
     store: Store,
     observe_timeout: Duration,
+    workspace_trust_enabled: bool,
 }
 
 impl CrestService {
@@ -322,7 +480,13 @@ impl CrestService {
         Self {
             store,
             observe_timeout,
+            workspace_trust_enabled: true,
         }
+    }
+
+    /// Enable or disable host workspace-trust preparation during `start`/`handoff`.
+    pub const fn set_workspace_trust_enabled(&mut self, enabled: bool) {
+        self.workspace_trust_enabled = enabled;
     }
 
     /// Configured OSC 7501 submission observation window.
@@ -346,28 +510,82 @@ impl CrestService {
     pub fn is_mutating(method: &str) -> bool {
         !matches!(
             method,
-            "who" | "whoami" | "ask_info" | "pending" | "notices"
+            "who"
+                | "whoami"
+                | "name_info"
+                | "attribution"
+                | "report"
+                | "ask_info"
+                | "pending"
+                | "notices"
         )
     }
 
-    /// Look up a cached response for `req.idempotency_key` when applicable.
-    #[must_use]
-    pub fn check_idempotency(&self, req: &RpcRequest) -> Option<Value> {
+    /// Begin outcome-aware idempotency check for `req`.
+    ///
+    /// Returns `Some(Ok(cached))` on replay, `Some(Err(..))` on conflict/in-flight/unknown,
+    /// or `None` when execution should proceed.
+    pub fn begin_idempotency(
+        &mut self,
+        req: &RpcRequest,
+        now_ms: i64,
+    ) -> Option<Result<Value, ServiceError>> {
         if !Self::is_mutating(&req.method) {
             return None;
         }
         let key = req.idempotency_key.as_deref()?;
-        self.store.lookup_idempotency(key).ok().flatten()
+        let fingerprint = serde_json::json!({
+            "method": req.method,
+            "caller": req.caller,
+            "params": req.params,
+        })
+        .to_string();
+        match self
+            .store
+            .begin_idempotency(key, &req.method, &fingerprint, now_ms)
+        {
+            Ok(IdempotencyCheck::New | IdempotencyCheck::RetryAllowed) => None,
+            Ok(IdempotencyCheck::Replay(val)) => Some(Ok(val)),
+            Ok(IdempotencyCheck::Mismatch { prior_outcome }) => Some(Err(ServiceError::Invalid {
+                code: "idempotency_conflict",
+                message: format!(
+                    "idempotency key `{key}` already settled ({prior_outcome}) for a different request"
+                ),
+            })),
+            Ok(IdempotencyCheck::InFlight) => Some(Err(ServiceError::Invalid {
+                code: "idempotency_in_flight",
+                message: format!("idempotency key `{key}` has an operation in_flight"),
+            })),
+            Ok(IdempotencyCheck::Unknown) => Some(Err(ServiceError::Invalid {
+                code: "idempotency_unknown",
+                message: format!(
+                    "idempotency key `{key}` has prior outcome `unknown`; inspect notices before retrying"
+                ),
+            })),
+            Err(err) => Some(Err(err.into())),
+        }
     }
 
-    /// Persist a successful response for `req.idempotency_key`.
-    pub fn record_idempotency(&mut self, req: &RpcRequest, value: &Value, now_ms: i64) {
-        if Self::is_mutating(&req.method)
-            && let Some(key) = req.idempotency_key.as_deref()
-        {
-            let _ = self
-                .store
-                .record_idempotency(key, &req.method, value, now_ms);
+    /// Finalize the idempotency record after `req` settles.
+    pub fn finish_idempotency(&mut self, req: &RpcRequest, res: &Result<Value, ServiceError>) {
+        if !Self::is_mutating(&req.method) {
+            return;
+        }
+        let Some(key) = req.idempotency_key.as_deref() else {
+            return;
+        };
+        match res {
+            Ok(val) => {
+                let _ = self.store.finish_idempotency(key, "succeeded", val);
+            }
+            Err(err) => {
+                let outcome = match err.code() {
+                    "rex_unavailable" | "rex_malformed" | "unknown_outcome" => "unknown",
+                    _ => "failed",
+                };
+                let body = json!({ "code": err.code(), "message": err.to_string() });
+                let _ = self.store.finish_idempotency(key, outcome, &body);
+            }
         }
     }
 
@@ -380,17 +598,44 @@ impl CrestService {
         match req.method.as_str() {
             "session_report" => Some(self.handle_session_report(&req.caller, &req.params)),
             "whoami" => Some(self.handle_whoami(&req.caller)),
+            "name_info" => Some(self.handle_name_info(&req.params)),
+            "attribution" => {
+                let p: AttributionParams = match parse_params_or_default(&req.params) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+                if p.refresh {
+                    None
+                } else {
+                    Some(self.finish_attribution(&req.caller, &req.params))
+                }
+            }
+            "report" => {
+                let p: ReportParams = match parse_params_or_default(&req.params) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+                if p.live {
+                    None
+                } else {
+                    Some(self.finish_report(p.active, None, now_ms))
+                }
+            }
+            "notice" => Some(self.handle_notice(&req.caller, &req.params, now_ms)),
             "ask_info" => Some(self.handle_ask_info(&req.params)),
             "pending" => Some(self.handle_pending(&req.caller, &req.params)),
             "reminder_snooze" => {
                 Some(self.handle_reminder_snooze(&req.caller, &req.params, now_ms))
             }
+            "reminder_interval" => {
+                Some(self.handle_reminder_interval(&req.caller, &req.params, now_ms))
+            }
             "reminder_disable" => {
                 Some(self.handle_reminder_disable(&req.caller, &req.params, now_ms))
             }
             "notices" => Some(self.handle_notices(&req.params)),
-            "who" | "recover" | "adopt" | "start" | "tell" | "ask" | "reply" | "cancel"
-            | "retire" => None,
+            "who" | "recover" | "adopt" | "start" | "handoff" | "rename" | "tell" | "ask"
+            | "reply" | "cancel" | "retire" => None,
             other => Some(Err(ServiceError::Invalid {
                 code: "unknown_method",
                 message: format!("unknown Crest method `{other}`"),
@@ -421,22 +666,153 @@ impl CrestService {
         Ok(repairs)
     }
 
-    /// Complete a `who` request after snapshot reconciliation.
+    /// Return whether `who` needs a live Rex snapshot (`true` for `--refresh` or fleet listings).
+    #[must_use]
+    pub fn who_needs_snapshot(params: &Value) -> bool {
+        let Ok(p) = parse_params_or_default::<WhoParams>(params) else {
+            return false;
+        };
+        if p.history || p.resolve {
+            return false;
+        }
+        p.refresh
+            || (p.agent_id.is_none() && p.incarnation_id.is_none() && p.rex_block_id.is_none())
+    }
+
+    /// Complete a `who` request after any optional snapshot reconciliation.
     ///
     /// # Errors
     ///
-    /// Returns [`ServiceError`] on invalid params or SQLite failure.
+    /// Returns [`ServiceError`] on invalid selector combinations or lookup failure.
     pub fn finish_who(&self, params: &Value) -> Result<Value, ServiceError> {
-        let p: WhoParams = if params.is_null() {
-            WhoParams::default()
-        } else {
-            parse_params(params)?
-        };
+        let p: WhoParams = parse_params_or_default(params)?;
+        if usize::from(p.history) + usize::from(p.resolve) + usize::from(p.refresh) > 1 {
+            return Err(ServiceError::Invalid {
+                code: "conflicting_flags",
+                message: "--history, --resolve, and --refresh are mutually exclusive".into(),
+            });
+        }
+        let selector_count = usize::from(p.name.is_some())
+            + usize::from(p.rex_block_id.is_some())
+            + usize::from(p.agent_id.is_some())
+            + usize::from(p.incarnation_id.is_some());
+
+        if p.history {
+            let (Some(name), 1) = (p.name.as_deref(), selector_count) else {
+                return Err(ServiceError::Invalid {
+                    code: "invalid_params",
+                    message: "who --history requires exactly one alias".into(),
+                });
+            };
+            let info = self.store.name_info(name, true)?;
+            return Ok(serde_json::to_value(info).unwrap_or(Value::Null));
+        }
+        if p.resolve {
+            let (Some(name), 1) = (p.name.as_deref(), selector_count) else {
+                return Err(ServiceError::Invalid {
+                    code: "invalid_params",
+                    message: "who --resolve requires exactly one alias".into(),
+                });
+            };
+            let resolved = self.store.resolve_name_continue(name)?;
+            return Ok(serde_json::to_value(resolved).unwrap_or(Value::Null));
+        }
+
+        if let Some(inc_id) = p.incarnation_id {
+            if selector_count > 1 {
+                return Err(ServiceError::Invalid {
+                    code: "conflicting_selectors",
+                    message: "specify at most one identity selector".into(),
+                });
+            }
+            let rec = self.store.resolve_by_incarnation_id(inc_id)?;
+            return Ok(serde_json::to_value(rec).unwrap_or(Value::Null));
+        }
+        if let Some(agent_id) = p.agent_id {
+            if selector_count > 1 {
+                return Err(ServiceError::Invalid {
+                    code: "conflicting_selectors",
+                    message: "specify at most one identity selector".into(),
+                });
+            }
+            let rec = self.store.resolve_by_id(agent_id, false)?;
+            return Ok(serde_json::to_value(rec).unwrap_or(Value::Null));
+        }
+        if let Some(blk) = p.rex_block_id.as_deref() {
+            if selector_count > 1 {
+                return Err(ServiceError::Invalid {
+                    code: "conflicting_selectors",
+                    message: "specify at most one identity selector".into(),
+                });
+            }
+            let rec = self.store.resolve_ready_by_block(None, blk)?;
+            return Ok(serde_json::to_value(rec).unwrap_or(Value::Null));
+        }
+
         let mut agents = self.store.list_agents(p.all)?;
         if let Some(name) = p.name {
             agents.retain(|a| a.public_name == name);
         }
         Ok(json!({ "agents": agents }))
+    }
+
+    /// Complete an `attribution` request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] if the selector is invalid or the incarnation is absent.
+    pub fn finish_attribution(
+        &self,
+        caller: &CallerContext,
+        params: &Value,
+    ) -> Result<Value, ServiceError> {
+        let p: AttributionParams = parse_params_or_default(params)?;
+        let selector_count = usize::from(p.name.is_some())
+            + usize::from(p.rex_block_id.is_some())
+            + usize::from(p.agent_id.is_some())
+            + usize::from(p.incarnation_id.is_some());
+        if selector_count > 1 {
+            return Err(ServiceError::Invalid {
+                code: "conflicting_selectors",
+                message: "attribution accepts at most one target selector".into(),
+            });
+        }
+        let inc_id = if let Some(id) = p.incarnation_id {
+            id
+        } else {
+            let rec = if let Some(name) = p.name.as_deref() {
+                self.store.resolve_ready_by_name(name)?
+            } else if let Some(agent_id) = p.agent_id {
+                self.store.resolve_by_id(agent_id, false)?
+            } else if let Some(blk) = p.rex_block_id.as_deref() {
+                self.store.resolve_ready_by_block(None, blk)?
+            } else {
+                self.resolve_required_caller(caller)?
+            };
+            rec.incarnation_id.ok_or_else(|| {
+                ServiceError::Store(StoreError::NotFound(format!(
+                    "agent `{}` has no incarnation",
+                    rec.public_name
+                )))
+            })?
+        };
+        let evidence = self.store.attribution_evidence(inc_id)?;
+        Ok(serde_json::to_value(evidence).unwrap_or(Value::Null))
+    }
+
+    /// Complete a `report` request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite failure.
+    pub fn finish_report(
+        &self,
+        active: bool,
+        snapshot: Option<&RexSnapshot>,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        let report = self.store.fleet_report(active, snapshot, now_ms)?;
+        Ok(serde_json::to_value(report).unwrap_or(Value::Null))
     }
 
     /// Execute the durable part of `recover` before taking a Rex snapshot.
@@ -461,7 +837,7 @@ impl CrestService {
     ///
     /// # Errors
     ///
-    /// Returns [`ServiceError`] on validation, seat/alias conflict, or SQLite failure.
+    /// Returns [`ServiceError`] on validation, trust error, seat/alias conflict, or SQLite failure.
     pub fn prepare_start_with_snapshot(
         &mut self,
         caller: &CallerContext,
@@ -470,57 +846,124 @@ impl CrestService {
         now_ms: i64,
     ) -> Result<PreparedStart, ServiceError> {
         let p: StartParams = parse_params(params)?;
-        if p.cwd.trim().is_empty() {
+        self.prepare_launch_common(caller, p, None, snapshot, now_ms)
+    }
+
+    /// Validate `handoff` parameters against a fresh snapshot and persist `submitted` launch intent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] if predecessor is not `Ready` or launch validation fails.
+    pub fn prepare_handoff_with_snapshot(
+        &mut self,
+        caller: &CallerContext,
+        params: &Value,
+        snapshot: &RexSnapshot,
+        now_ms: i64,
+    ) -> Result<PreparedStart, ServiceError> {
+        let p: HandoffParams = parse_params(params)?;
+        let pred = self
+            .store
+            .resolve_by_incarnation_id(p.replace_incarnation_id)?;
+        if pred.incarnation_state != Some(IncarnationState::Ready) {
             return Err(ServiceError::Invalid {
-                code: "invalid_cwd",
-                message: "--cwd must not be empty".into(),
+                code: "handoff_not_ready",
+                message: format!(
+                    "predecessor incarnation {} is `{:?}`, expected `ready`",
+                    p.replace_incarnation_id, pred.incarnation_state
+                ),
             });
         }
+        let mut start_p = p.start;
+        if start_p.name.is_none() {
+            start_p.name = Some(pred.public_name);
+        }
+        start_p.logical_id = Some(pred.agent_id);
+        self.prepare_launch_common(
+            caller,
+            start_p,
+            Some(p.replace_incarnation_id),
+            snapshot,
+            now_ms,
+        )
+    }
 
+    fn prepare_launch_common(
+        &mut self,
+        caller: &CallerContext,
+        p: StartParams,
+        supersedes: Option<IncarnationId>,
+        snapshot: &RexSnapshot,
+        now_ms: i64,
+    ) -> Result<PreparedStart, ServiceError> {
+        validate_launch_params(&p)?;
+
+        let initial_message = self.parse_initial_message(caller, &p)?;
         let session_id = resolve_target_rex_session(
             p.rex_session_id.as_deref(),
             caller.rex_session_id.as_deref(),
             snapshot,
         )?;
-        let parent_agent_id = self.resolve_optional_caller_id(caller)?;
+        let parent_agent_id = if p.parentless {
+            None
+        } else if let Some(pid) = p.parent_id {
+            Some(pid)
+        } else {
+            self.resolve_optional_caller_id(caller)?
+        };
         let public_name =
-            self.resolve_or_derive_name(p.name, &p.cwd, &format!("{session_id}-new"))?;
+            self.resolve_or_derive_name(p.name.clone(), &p.cwd, &format!("{session_id}-new"))?;
 
-        let placed_blocks: Vec<&BlockObservation> = snapshot
-            .blocks
-            .iter()
-            .filter(|b| b.session_id == session_id && b.placement == "placed" && !b.exited)
-            .collect();
-        let has_placed_blocks = !placed_blocks.is_empty();
-        let anchor_block_id = caller
-            .rex_block_id
-            .as_deref()
-            .filter(|blk| placed_blocks.iter().any(|b| b.block_id == *blk))
-            .or_else(|| placed_blocks.first().map(|b| b.block_id.as_str()))
-            .map(ToString::to_string);
+        let (placement, has_placed_blocks) =
+            resolve_spawn_placement(caller, &p, &session_id, snapshot);
+
+        if self.workspace_trust_enabled {
+            workspace_trust::prepare_workspace_trust(&p.backend, &p.cwd).map_err(|err| {
+                ServiceError::Invalid {
+                    code: "workspace_trust_failed",
+                    message: format!("failed preparing workspace trust: {err}"),
+                }
+            })?;
+        }
+        let effective_args = if self.workspace_trust_enabled {
+            workspace_trust::effective_launch_args(&p.backend, &p.cwd, &p.args)
+        } else {
+            p.args.clone()
+        };
 
         let pending_placeholder = format!("pending:{public_name}:{now_ms}");
         let launch = self.store.declare_launch(LaunchSpec {
-            kind: "start",
+            kind: if supersedes.is_some() {
+                "handoff"
+            } else {
+                "start"
+            },
             public_name: &public_name,
             home_cwd: &p.cwd,
             parent_agent_id,
+            parentless: p.parentless,
+            logical_id: p.logical_id,
+            supersedes_incarnation_id: supersedes,
             rex_session_id: &session_id,
             rex_block_id: &pending_placeholder,
             backend_kind: &p.backend,
+            backend_args: &p.args,
+            requested_model: p.requested_model.as_deref(),
+            requested_provider: p.requested_provider.as_deref(),
+            requested_effort: p.requested_effort.as_deref(),
             now_ms,
         })?;
         self.store
             .mark_operation_submitted(launch.operation_id, now_ms)?;
 
-        let mut command = Vec::with_capacity(1 + p.args.len());
+        let mut command = Vec::with_capacity(1 + effective_args.len());
         command.push(p.backend.clone());
-        command.extend(p.args.iter().cloned());
+        command.extend(effective_args);
 
         Ok(PreparedStart {
             launch,
             session_id,
-            anchor_block_id,
+            placement,
             has_placed_blocks,
             public_name,
             cwd: p.cwd,
@@ -529,14 +972,65 @@ impl CrestService {
             wait_ready: p
                 .wait_ready
                 .then(|| Duration::from_millis(p.readiness_timeout_ms)),
+            initial_message,
         })
     }
 
+    fn parse_initial_message(
+        &self,
+        caller: &CallerContext,
+        p: &StartParams,
+    ) -> Result<Option<InitialMessageIntent>, ServiceError> {
+        let Some(kind_str) = p.initial_kind.as_deref() else {
+            return Ok(None);
+        };
+        let kind = match kind_str {
+            "tell" => MessageKind::Tell,
+            "ask" => MessageKind::Ask,
+            other => {
+                return Err(ServiceError::Invalid {
+                    code: "invalid_params",
+                    message: format!("invalid initial message kind `{other}`"),
+                });
+            }
+        };
+        let body = p
+            .initial_body
+            .clone()
+            .ok_or_else(|| ServiceError::Invalid {
+                code: "missing_body",
+                message: "--tell/--ask requires a message body (--body, --file, or --stdin)".into(),
+            })?;
+        let sender = if kind == MessageKind::Ask {
+            Some(self.resolve_required_caller(caller)?)
+        } else {
+            self.resolve_optional_caller(caller)?
+        };
+        let sender_name = sender
+            .as_ref()
+            .map_or_else(|| "operator".to_string(), |a| a.public_name.clone());
+        let remind_interval_ms = if kind == MessageKind::Ask && !p.no_remind {
+            Some(
+                p.remind_after_ms
+                    .unwrap_or(DEFAULT_REMIND_INTERVAL_MS)
+                    .max(1),
+            )
+        } else {
+            None
+        };
+        Ok(Some(InitialMessageIntent {
+            kind,
+            sender_agent_id: sender.map(|a| a.agent_id),
+            sender_name,
+            body,
+            remind_interval_ms,
+            reply_delivery: p.reply_delivery,
+            settle_ms: p.settle_ms,
+        }))
+    }
+
     /// Commit a failed or unknown `start` when Rex spawn fails.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ServiceError`] after persisting the non-accepted launch outcome.
+    #[must_use]
     pub fn fail_start_on_spawn_error(
         &mut self,
         prepared: &PreparedStart,
@@ -548,6 +1042,7 @@ impl CrestService {
                 prepared.launch,
                 OperationOutcome::Rejected,
                 IncarnationState::Failed,
+                None,
                 message,
                 now_ms,
             );
@@ -560,10 +1055,37 @@ impl CrestService {
                 prepared.launch,
                 OperationOutcome::Unknown,
                 IncarnationState::Unknown,
+                None,
                 &err.to_string(),
                 now_ms,
             );
             err.into()
+        }
+    }
+
+    /// Fast-fail `start` when pre-ready OSC 7501 reports `blocked`.
+    #[must_use]
+    pub fn fail_start_blocked(
+        &mut self,
+        prepared: &PreparedStart,
+        block_id: &str,
+        now_ms: i64,
+    ) -> ServiceError {
+        let message = format!(
+            "Rex block ({}, {block_id}) entered OSC 7501 `blocked` before readiness; clear the modal and run `crest adopt --logical-id {} --rex-session {} --rex-block {block_id}`",
+            prepared.session_id, prepared.launch.agent_id, prepared.session_id
+        );
+        let _ = self.store.commit_launch_outcome(
+            prepared.launch,
+            OperationOutcome::Rejected,
+            IncarnationState::Failed,
+            Some(block_id),
+            &message,
+            now_ms,
+        );
+        ServiceError::Invalid {
+            code: "agent_not_ready",
+            message,
         }
     }
 
@@ -584,6 +1106,7 @@ impl CrestService {
             prepared.launch,
             OperationOutcome::Unknown,
             IncarnationState::Unknown,
+            Some(block_id),
             &message,
             now_ms,
         );
@@ -593,7 +1116,7 @@ impl CrestService {
         }
     }
 
-    /// Commit a successful `start` launch as `ready`.
+    /// Commit a successful `start` / `handoff` launch as `ready`, and persist any initial message before settle.
     ///
     /// # Errors
     ///
@@ -603,11 +1126,40 @@ impl CrestService {
         prepared: &PreparedStart,
         block_id: &str,
         now_ms: i64,
-    ) -> Result<Value, ServiceError> {
+    ) -> Result<(Value, InitialStartDelivery), ServiceError> {
         test_fault::pause("start_after_response_before_commit");
         self.store
             .commit_launch_ready(prepared.launch, block_id, now_ms)?;
-        Ok(json!({
+
+        let initial_delivery = if let Some(init) = &prepared.initial_message {
+            let recipient = self.store.resolve_by_id(prepared.launch.agent_id, true)?;
+            let queued = self.store.create_message_and_delivery(
+                NewMessageSpec {
+                    kind: init.kind,
+                    sender_agent_id: init.sender_agent_id,
+                    recipient: &recipient,
+                    reply_to_message_id: None,
+                    body: &init.body,
+                    remind_interval_ms: init.remind_interval_ms,
+                    reply_delivery: init.reply_delivery,
+                    now_ms,
+                },
+                |msg_id| {
+                    if init.kind == MessageKind::Ask {
+                        envelope::render_ask(&init.sender_name, &msg_id.to_string(), &init.body)
+                    } else {
+                        envelope::render_tell(&init.sender_name, &msg_id.to_string(), &init.body)
+                    }
+                    .map_err(|e| e.to_string())
+                },
+            )?;
+            let item = self.load_queued_or_err(queued.delivery_id)?;
+            Some((item, recipient.public_name, init.settle_ms))
+        } else {
+            None
+        };
+
+        let start_json = json!({
             "agent_id": prepared.launch.agent_id,
             "incarnation_id": prepared.launch.incarnation_id,
             "operation_id": prepared.launch.operation_id,
@@ -617,7 +1169,21 @@ impl CrestService {
             "rex_block_id": block_id,
             "backend_kind": prepared.backend,
             "state": IncarnationState::Ready,
-        }))
+            "start_outcome": "succeeded",
+        });
+        Ok((start_json, initial_delivery))
+    }
+
+    /// Attach `initial_message` receipt onto a committed `start` / `handoff` response.
+    #[must_use]
+    pub fn attach_start_initial_receipt(mut start_json: Value, receipt: &DeliveryReceipt) -> Value {
+        if let Value::Object(ref mut map) = start_json {
+            map.insert(
+                "initial_message".into(),
+                serde_json::to_value(receipt).unwrap_or(Value::Null),
+            );
+        }
+        start_json
     }
 
     /// Validate `adopt` against a fresh snapshot and either commit immediately or stage `SetBlockLabel`.
@@ -633,8 +1199,15 @@ impl CrestService {
         now_ms: i64,
     ) -> Result<PreparedAdopt, ServiceError> {
         let p: AdoptParams = parse_params(params)?;
+        if p.parentless && p.parent_id.is_some() {
+            return Err(ServiceError::Invalid {
+                code: "conflicting_parent",
+                message: "specify either --parentless or --parent-id, not both".into(),
+            });
+        }
         let session_id = p
             .rex_session_id
+            .clone()
             .or_else(|| caller.rex_session_id.clone())
             .ok_or_else(|| ServiceError::Invalid {
                 code: "missing_rex_seat",
@@ -642,6 +1215,7 @@ impl CrestService {
             })?;
         let block_id = p
             .rex_block_id
+            .clone()
             .or_else(|| caller.rex_block_id.clone())
             .ok_or_else(|| ServiceError::Invalid {
                 code: "missing_rex_seat",
@@ -665,9 +1239,10 @@ impl CrestService {
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/".into());
-        let public_name = self.resolve_or_derive_name(p.name, &home_cwd, &block_id)?;
 
-        // Fail closed if Rex already has a different non-default label on this block.
+        let (logical_id, supersedes, public_name) =
+            self.resolve_adopt_identity(&p, &session_id, &block_id, &home_cwd)?;
+
         if !is_default_rex_label(&block.label) && block.label != public_name {
             return Err(ServiceError::Invalid {
                 code: "label_conflict",
@@ -687,10 +1262,17 @@ impl CrestService {
             kind: "adopt",
             public_name: &public_name,
             home_cwd: &home_cwd,
-            parent_agent_id: None,
+            parent_agent_id: if p.parentless { None } else { p.parent_id },
+            parentless: p.parentless,
+            logical_id,
+            supersedes_incarnation_id: supersedes,
             rex_session_id: &session_id,
             rex_block_id: &block_id,
             backend_kind: &backend_kind,
+            backend_args: &[],
+            requested_model: None,
+            requested_provider: None,
+            requested_effort: None,
             now_ms,
         })?;
 
@@ -743,6 +1325,7 @@ impl CrestService {
                 launch,
                 OperationOutcome::Unknown,
                 IncarnationState::Unknown,
+                Some(block_id),
                 &err.to_string(),
                 now_ms,
             )?;
@@ -760,6 +1343,131 @@ impl CrestService {
             "backend_kind": backend_kind,
             "state": IncarnationState::Ready,
         }))
+    }
+
+    fn resolve_adopt_identity(
+        &self,
+        p: &AdoptParams,
+        session_id: &str,
+        block_id: &str,
+        home_cwd: &str,
+    ) -> Result<(Option<AgentId>, Option<IncarnationId>, String), ServiceError> {
+        if let Some(lid) = p.logical_id {
+            let existing = self.store.resolve_by_id(lid, false)?;
+            let name = match &p.name {
+                Some(n) => {
+                    if !valid_crest_name(n) {
+                        return Err(ServiceError::Invalid {
+                            code: "invalid_name",
+                            message: format!("invalid Crest alias `{n}`"),
+                        });
+                    }
+                    n.clone()
+                }
+                None => existing.public_name,
+            };
+            return Ok((Some(lid), None, name));
+        }
+        if let Some((cont_rec, pred_id)) = self.store.find_continuable_seat(session_id, block_id)? {
+            if let Some(explicit_name) = &p.name
+                && explicit_name != &cont_rec.public_name
+            {
+                return Err(ServiceError::Invalid {
+                    code: "seat_identity_conflict",
+                    message: format!(
+                        "Rex seat ({session_id}, {block_id}) belongs to `{}` (id={}); pass --logical-id {} to rename/move explicitly",
+                        cont_rec.public_name, cont_rec.agent_id, cont_rec.agent_id
+                    ),
+                });
+            }
+            return Ok((Some(cont_rec.agent_id), pred_id, cont_rec.public_name));
+        }
+        let name = self.resolve_or_derive_name(p.name.clone(), home_cwd, block_id)?;
+        Ok((None, None, name))
+    }
+
+    /// Validate and stage a `rename` operation before setting Rex block label.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on invalid name, missing target, or conflict.
+    pub fn prepare_rename(
+        &mut self,
+        caller: &CallerContext,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<PreparedRename, ServiceError> {
+        let p: RenameParams = parse_params(params)?;
+        if !valid_crest_name(&p.new_name) {
+            return Err(ServiceError::Invalid {
+                code: "invalid_name",
+                message: format!("invalid Crest alias `{}`", p.new_name),
+            });
+        }
+        let agent = if let Some(target) = p.target.as_deref() {
+            if caller.sender_id.is_some() {
+                return Err(ServiceError::Invalid {
+                    code: "ambiguous_target",
+                    message: "specify either alias or --sender-id, not both".into(),
+                });
+            }
+            self.store.resolve_ready_by_name(target)?
+        } else {
+            self.resolve_required_caller(caller)?
+        };
+        let rex_session_id = agent.rex_session_id.clone().ok_or_else(|| {
+            ServiceError::Store(StoreError::NotFound("missing rex_session_id".into()))
+        })?;
+        let rex_block_id = agent.rex_block_id.clone().ok_or_else(|| {
+            ServiceError::Store(StoreError::NotFound("missing rex_block_id".into()))
+        })?;
+
+        let (incarnation_id, operation_id) =
+            self.store.declare_rename(&agent, &p.new_name, now_ms)?;
+        Ok(PreparedRename {
+            agent_id: agent.agent_id,
+            incarnation_id,
+            operation_id,
+            rex_session_id,
+            rex_block_id,
+            new_name: p.new_name,
+        })
+    }
+
+    /// Finalize a `rename` operation after Rex `session.set_block_label` returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] if Rex failed or SQLite failed.
+    pub fn finish_rename(
+        &mut self,
+        prepared: &PreparedRename,
+        res: Result<(), RexError>,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        if let Err(err) = res {
+            let outcome = match &err {
+                RexError::Rejected { .. } => OperationOutcome::Rejected,
+                _ => OperationOutcome::Unknown,
+            };
+            self.store.finish_rename_error(
+                prepared.agent_id,
+                prepared.incarnation_id,
+                prepared.operation_id,
+                outcome,
+                &err.to_string(),
+                now_ms,
+            )?;
+            return Err(err.into());
+        }
+        let updated = self.store.commit_rename(
+            prepared.agent_id,
+            prepared.incarnation_id,
+            prepared.operation_id,
+            &prepared.new_name,
+            now_ms,
+        )?;
+        Ok(serde_json::to_value(updated).unwrap_or(Value::Null))
     }
 
     /// Persist a `tell` message and queued delivery before dispatching Rex I/O.
@@ -788,6 +1496,7 @@ impl CrestService {
                 reply_to_message_id: None,
                 body: &p.body,
                 remind_interval_ms: None,
+                reply_delivery: ReplyDelivery::Inject,
                 now_ms,
             },
             |msg_id| {
@@ -832,6 +1541,7 @@ impl CrestService {
                 reply_to_message_id: None,
                 body: &p.body,
                 remind_interval_ms: remind_interval,
+                reply_delivery: ReplyDelivery::Inject,
                 now_ms,
             },
             |msg_id| {
@@ -895,6 +1605,7 @@ impl CrestService {
                 reply_to_message_id: Some(ob.ask_message_id),
                 body: &p.body,
                 remind_interval_ms: None,
+                reply_delivery: ReplyDelivery::Inject,
                 now_ms,
             },
             |msg_id| {
@@ -957,6 +1668,7 @@ impl CrestService {
                     reply_to_message_id: Some(updated.ask_message_id),
                     body: &p.reason,
                     remind_interval_ms: None,
+                    reply_delivery: ReplyDelivery::Inject,
                     now_ms,
                 },
                 |_| {
@@ -988,18 +1700,53 @@ impl CrestService {
         })
     }
 
-    /// Declare and mark `submitted` a `retire` operation before calling Rex `block.close`.
+    /// Perform soft `retire` or stage `block.close` `retire --close-block`.
     ///
     /// # Errors
     ///
-    /// Returns [`ServiceError`] if target is missing or not `Ready`.
+    /// Returns [`ServiceError`] if target is missing, ambiguous, or not `Ready`.
     pub fn prepare_retire(
         &mut self,
         params: &Value,
         now_ms: i64,
     ) -> Result<PreparedRetire, ServiceError> {
         let p: RetireParams = parse_params(params)?;
-        let agent = self.resolve_target(p.target.as_deref(), p.agent_id)?;
+        let selector_count = usize::from(p.target.is_some())
+            + usize::from(p.agent_id.is_some())
+            + usize::from(p.incarnation_id.is_some());
+        if selector_count != 1 {
+            return Err(ServiceError::Invalid {
+                code: "invalid_target",
+                message: "retire requires exactly one of <target>, --agent-id, or --incarnation"
+                    .into(),
+            });
+        }
+        let agent = if let Some(inc_id) = p.incarnation_id {
+            let rec = self.store.resolve_by_incarnation_id(inc_id)?;
+            if rec.incarnation_state != Some(IncarnationState::Ready) {
+                return Err(ServiceError::Store(StoreError::NotFound(format!(
+                    "incarnation {inc_id} is not ready"
+                ))));
+            }
+            rec
+        } else {
+            self.resolve_target(p.target.as_deref(), p.agent_id)?
+        };
+
+        if !p.close_block {
+            let (operation_id, incarnation_id, orphaned) =
+                self.store.retire_soft(&agent, now_ms)?;
+            return Ok(PreparedRetire::Completed(json!({
+                "agent_id": agent.agent_id,
+                "incarnation_id": incarnation_id,
+                "operation_id": operation_id,
+                "public_name": agent.public_name,
+                "state": IncarnationState::Retired,
+                "closed_block": false,
+                "orphaned_obligations": orphaned,
+            })));
+        }
+
         let incarnation_id = agent.incarnation_id.ok_or_else(|| {
             ServiceError::Store(StoreError::NotFound(format!(
                 "agent `{}` has no ready incarnation",
@@ -1015,7 +1762,7 @@ impl CrestService {
 
         let operation_id = self.store.declare_retire(&agent, now_ms)?;
         self.store.mark_operation_submitted(operation_id, now_ms)?;
-        Ok(PreparedRetire {
+        Ok(PreparedRetire::CloseBlock {
             operation_id,
             agent_id: agent.agent_id,
             incarnation_id,
@@ -1025,14 +1772,17 @@ impl CrestService {
         })
     }
 
-    /// Commit the outcome of `retire` after Rex `block.close` completes.
+    /// Commit the outcome of `retire --close-block` after Rex `block.close` completes.
     ///
     /// # Errors
     ///
     /// Returns [`ServiceError`] if Rex failed or SQLite failed.
     pub fn finish_retire(
         &mut self,
-        prepared: &PreparedRetire,
+        operation_id: OperationId,
+        agent_id: AgentId,
+        incarnation_id: IncarnationId,
+        public_name: &str,
         res: Result<(), RexError>,
         now_ms: i64,
     ) -> Result<Value, ServiceError> {
@@ -1042,9 +1792,9 @@ impl CrestService {
                 _ => OperationOutcome::Unknown,
             };
             self.store.commit_retire_non_accepted(
-                prepared.operation_id,
-                prepared.agent_id,
-                prepared.incarnation_id,
+                operation_id,
+                agent_id,
+                incarnation_id,
                 outcome,
                 &err.to_string(),
                 now_ms,
@@ -1052,19 +1802,17 @@ impl CrestService {
             return Err(err.into());
         }
 
-        let orphaned = self.store.commit_retire_accepted(
-            prepared.operation_id,
-            prepared.agent_id,
-            prepared.incarnation_id,
-            now_ms,
-        )?;
+        let orphaned =
+            self.store
+                .commit_retire_accepted(operation_id, agent_id, incarnation_id, now_ms)?;
 
         Ok(json!({
-            "agent_id": prepared.agent_id,
-            "incarnation_id": prepared.incarnation_id,
-            "operation_id": prepared.operation_id,
-            "public_name": prepared.public_name,
-            "state": IncarnationState::Ended,
+            "agent_id": agent_id,
+            "incarnation_id": incarnation_id,
+            "operation_id": operation_id,
+            "public_name": public_name,
+            "state": IncarnationState::Retired,
+            "closed_block": true,
             "orphaned_obligations": orphaned,
         }))
     }
@@ -1206,30 +1954,125 @@ impl CrestService {
         }
     }
 
-    /// Generate due reminder messages + queued deliveries in SQLite for the tick loop.
-    pub fn generate_due_reminders(&mut self, now_ms: i64) {
-        if let Ok(due) = self.store.take_due_reminders(now_ms) {
-            for ob in due {
-                if let Ok(recipient) = self.store.resolve_by_id(ob.owing_agent_id, true) {
-                    let ask_str = ob.ask_message_id.to_string();
-                    let _ = self.store.create_message_and_delivery(
-                        NewMessageSpec {
-                            kind: MessageKind::Reminder,
-                            sender_agent_id: None,
-                            recipient: &recipient,
-                            reply_to_message_id: Some(ob.ask_message_id),
-                            body: "",
-                            remind_interval_ms: None,
-                            now_ms,
-                        },
-                        |_| {
-                            envelope::render_reminder(&ob.waiting_name, &ask_str)
-                                .map_err(|e| e.to_string())
-                        },
-                    );
-                }
+    /// Return due active obligations eligible for reminder checks.
+    #[must_use]
+    pub fn list_due_reminders(&self, now_ms: i64) -> Vec<ObligationRecord> {
+        self.store.list_due_reminders(now_ms).unwrap_or_default()
+    }
+
+    /// Check whether a fresh snapshot allows injecting a reminder into `ob.owing_agent_id`
+    /// (`Idle`, `Done`, or no OSC 7501 status; never `Working` or `Blocked`), and create the
+    /// reminder delivery + advance `next_reminder_at_ms` when allowed.
+    pub fn dispatch_reminder_if_idle(
+        &mut self,
+        ob: &ObligationRecord,
+        snapshot: &RexSnapshot,
+        now_ms: i64,
+    ) {
+        let Ok(recipient) = self.store.resolve_by_id(ob.owing_agent_id, true) else {
+            return;
+        };
+        let (Some(sess), Some(blk)) = (
+            recipient.rex_session_id.as_deref(),
+            recipient.rex_block_id.as_deref(),
+        ) else {
+            return;
+        };
+        let Some(obs) = snapshot.find_block(sess, blk) else {
+            return;
+        };
+        if obs.exited {
+            return;
+        }
+        if let Some(osc) = &obs.osc_status
+            && !matches!(
+                osc.state,
+                crate::domain::OscState::Idle | crate::domain::OscState::Done
+            )
+        {
+            return;
+        }
+        let interval = ob.remind_interval_ms.unwrap_or(DEFAULT_REMIND_INTERVAL_MS);
+        if self
+            .store
+            .advance_reminder_deadline(ob.ask_message_id, interval, now_ms)
+            .is_err()
+        {
+            return;
+        }
+        let ask_str = ob.ask_message_id.to_string();
+        let _ = self.store.create_message_and_delivery(
+            NewMessageSpec {
+                kind: MessageKind::Reminder,
+                sender_agent_id: None,
+                recipient: &recipient,
+                reply_to_message_id: Some(ob.ask_message_id),
+                body: "",
+                remind_interval_ms: None,
+                reply_delivery: ReplyDelivery::Inject,
+                now_ms,
+            },
+            |_| envelope::render_reminder(&ob.waiting_name, &ask_str).map_err(|e| e.to_string()),
+        );
+    }
+
+    /// Sweep asks for sustained party absence past `grace_ms` and enqueue cancellation notices
+    /// to any still-addressable party.
+    pub fn sweep_orphan_asks(&mut self, now_ms: i64, grace_ms: i64) {
+        let Ok(orphaned) = self.store.sweep_orphan_asks(now_ms, grace_ms) else {
+            return;
+        };
+        for (ob, wait_rec, owe_rec) in orphaned {
+            let ask_str = ob.ask_message_id.to_string();
+            let reason = ob
+                .cancellation_reason
+                .unwrap_or_else(|| "party no longer running".into());
+            if let Some(waiter) = wait_rec {
+                let _ = self.store.create_message_and_delivery(
+                    NewMessageSpec {
+                        kind: MessageKind::SystemCancellation,
+                        sender_agent_id: None,
+                        recipient: &waiter,
+                        reply_to_message_id: Some(ob.ask_message_id),
+                        body: &reason,
+                        remind_interval_ms: None,
+                        reply_delivery: ReplyDelivery::Inject,
+                        now_ms,
+                    },
+                    |_| {
+                        envelope::render_waiting_cancellation(
+                            &waiter.public_name,
+                            &ask_str,
+                            &reason,
+                        )
+                        .map_err(|e| e.to_string())
+                    },
+                );
+            }
+            if let Some(ower) = owe_rec {
+                let _ = self.store.create_message_and_delivery(
+                    NewMessageSpec {
+                        kind: MessageKind::SystemCancellation,
+                        sender_agent_id: None,
+                        recipient: &ower,
+                        reply_to_message_id: Some(ob.ask_message_id),
+                        body: &reason,
+                        remind_interval_ms: None,
+                        reply_delivery: ReplyDelivery::Inject,
+                        now_ms,
+                    },
+                    |_| {
+                        envelope::render_owing_cancellation(&ower.public_name, &ask_str, &reason)
+                            .map_err(|e| e.to_string())
+                    },
+                );
             }
         }
+    }
+
+    /// Periodically archive settled dead `rex_prompt` identities older than `grace_ms`.
+    pub fn archive_dead_identities(&mut self, now_ms: i64, grace_ms: i64) {
+        let _ = self.store.archive_dead_identities(now_ms, grace_ms);
     }
 
     /// List all currently queued deliveries targeting `Ready` incarnations.
@@ -1298,6 +2141,32 @@ impl CrestService {
         Ok(serde_json::to_value(rec).unwrap_or(Value::Null))
     }
 
+    fn handle_name_info(&self, params: &Value) -> Result<Value, ServiceError> {
+        let p: NameInfoParams = parse_params(params)?;
+        let info = self.store.name_info(&p.name, false)?;
+        Ok(serde_json::to_value(info).unwrap_or(Value::Null))
+    }
+
+    fn handle_notice(
+        &mut self,
+        caller: &CallerContext,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        let p: NoticeParams = parse_params(params)?;
+        if p.body.trim().is_empty() {
+            return Err(ServiceError::Invalid {
+                code: "invalid_notice",
+                message: "notice body must not be empty".into(),
+            });
+        }
+        let agent_id = self.resolve_optional_caller_id(caller)?;
+        let notice = self
+            .store
+            .create_operator_notice("operator", &p.body, agent_id, now_ms)?;
+        Ok(serde_json::to_value(notice).unwrap_or(Value::Null))
+    }
+
     fn handle_ask_info(&self, params: &Value) -> Result<Value, ServiceError> {
         let p: AskIdParams = parse_params(params)?;
         let ob = self.store.get_obligation(p.ask_id)?;
@@ -1305,15 +2174,11 @@ impl CrestService {
     }
 
     fn handle_pending(
-        &self,
+        &mut self,
         caller: &CallerContext,
         params: &Value,
     ) -> Result<Value, ServiceError> {
-        let p: PendingParams = if params.is_null() {
-            PendingParams::default()
-        } else {
-            parse_params(params)?
-        };
+        let p: PendingParams = parse_params_or_default(params)?;
         let filter = if let Some(name) = p.agent {
             Some(self.store.resolve_ready_by_name(&name)?.agent_id)
         } else if p.mine {
@@ -1322,7 +2187,15 @@ impl CrestService {
             None
         };
         let obligations = self.store.list_pending_obligations(filter)?;
-        Ok(json!({ "obligations": obligations }))
+        let unseen_cancellations = if let Some(agent_id) = filter {
+            self.store.take_unseen_cancellations(agent_id)?
+        } else {
+            Vec::new()
+        };
+        Ok(json!({
+            "obligations": obligations,
+            "unseen_cancellations": unseen_cancellations,
+        }))
     }
 
     fn handle_reminder_snooze(
@@ -1332,16 +2205,34 @@ impl CrestService {
         now_ms: i64,
     ) -> Result<Value, ServiceError> {
         let p: SnoozeParams = parse_params(params)?;
-        if p.duration_ms <= 0 {
-            return Err(ServiceError::Invalid {
-                code: "invalid_duration",
-                message: "snooze duration must be positive".into(),
-            });
-        }
+        let until_ms = match (p.duration_ms, p.until_ms) {
+            (Some(dur), None) if dur > 0 => now_ms.saturating_add(dur),
+            (None, Some(until)) if until > 0 => until,
+            _ => {
+                return Err(ServiceError::Invalid {
+                    code: "invalid_duration",
+                    message: "specify positive --for <dur> or --until-ms <ms>".into(),
+                });
+            }
+        };
         let caller_rec = self.resolve_required_caller(caller)?;
         let updated =
             self.store
-                .snooze_reminder(p.ask_id, caller_rec.agent_id, p.duration_ms, now_ms)?;
+                .snooze_reminder_until(p.ask_id, caller_rec.agent_id, until_ms, now_ms)?;
+        Ok(serde_json::to_value(updated).unwrap_or(Value::Null))
+    }
+
+    fn handle_reminder_interval(
+        &mut self,
+        caller: &CallerContext,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        let p: ReminderIntervalParams = parse_params(params)?;
+        let caller_rec = self.resolve_required_caller(caller)?;
+        let updated =
+            self.store
+                .set_reminder_interval(p.ask_id, caller_rec.agent_id, p.every_ms, now_ms)?;
         Ok(serde_json::to_value(updated).unwrap_or(Value::Null))
     }
 
@@ -1360,11 +2251,7 @@ impl CrestService {
     }
 
     fn handle_notices(&self, params: &Value) -> Result<Value, ServiceError> {
-        let p: NoticesParams = if params.is_null() {
-            NoticesParams::default()
-        } else {
-            parse_params(params)?
-        };
+        let p: NoticesParams = parse_params_or_default(params)?;
         let notices = self.store.list_notices(p.limit)?;
         Ok(json!({ "notices": notices }))
     }
@@ -1455,11 +2342,94 @@ impl CrestService {
     }
 }
 
+fn validate_launch_params(p: &StartParams) -> Result<(), ServiceError> {
+    if p.cwd.trim().is_empty() {
+        return Err(ServiceError::Invalid {
+            code: "invalid_cwd",
+            message: "--cwd must not be empty".into(),
+        });
+    }
+    if p.parentless && p.parent_id.is_some() {
+        return Err(ServiceError::Invalid {
+            code: "conflicting_parent",
+            message: "specify either --parentless or --parent-id, not both".into(),
+        });
+    }
+    if p.anchor_block.is_some() && p.window_id.is_some() {
+        return Err(ServiceError::Invalid {
+            code: "conflicting_placement",
+            message: "cannot specify both --anchor-block and --window-id".into(),
+        });
+    }
+    if let Some(r) = p.ratio
+        && !(r > 0.0 && r < 1.0 && r.is_finite())
+    {
+        return Err(ServiceError::Invalid {
+            code: "invalid_ratio",
+            message: "--ratio must be strictly between 0.0 and 1.0".into(),
+        });
+    }
+    Ok(())
+}
+
+fn resolve_spawn_placement(
+    caller: &CallerContext,
+    p: &StartParams,
+    session_id: &str,
+    snapshot: &RexSnapshot,
+) -> (SpawnPlacement, bool) {
+    let placed_blocks: Vec<&BlockObservation> = snapshot
+        .blocks
+        .iter()
+        .filter(|b| b.session_id == session_id && b.placement == "placed" && !b.exited)
+        .collect();
+    let has_placed_blocks = !placed_blocks.is_empty();
+    let anchor_block_id = p.anchor_block.clone().or_else(|| {
+        caller
+            .rex_block_id
+            .as_deref()
+            .filter(|blk| placed_blocks.iter().any(|b| b.block_id == *blk))
+            .or_else(|| placed_blocks.first().map(|b| b.block_id.as_str()))
+            .map(ToString::to_string)
+    });
+
+    let placement = match p.placement {
+        PlacementMode::Split => SpawnPlacement::Split {
+            direction: p.split_direction,
+            side: p.split_side,
+            anchor_id: if p.window_id.is_some() {
+                None
+            } else {
+                anchor_block_id
+            },
+            window_id: p.window_id.clone(),
+            ratio: p.ratio,
+            focus: p.focus,
+        },
+        PlacementMode::Window => SpawnPlacement::Window {
+            window_label: p.window_label.clone(),
+            focus: p.focus,
+        },
+        PlacementMode::Detached => SpawnPlacement::Detached,
+    };
+    (placement, has_placed_blocks)
+}
+
 fn parse_params<T: for<'de> Deserialize<'de>>(params: &Value) -> Result<T, ServiceError> {
     serde_json::from_value(params.clone()).map_err(|err| ServiceError::Invalid {
         code: "invalid_params",
         message: err.to_string(),
     })
+}
+
+fn parse_params_or_default<T: for<'de> Deserialize<'de> + Default>(
+    params: &Value,
+) -> Result<T, ServiceError> {
+    if params.is_null() {
+        Ok(T::default())
+    } else {
+        parse_params(params)
+    }
 }
 
 fn resolve_target_rex_session(

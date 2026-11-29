@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::rex::{OscStatusObservation, PromptInjectionResult, RexClient, RexError, RexSnapshot};
+use crate::rex::{
+    OscStatusObservation, PromptInjectionResult, RexClient, RexError, RexSnapshot, SpawnPlacement,
+};
 
 /// Default worker threads serving Rex lanes concurrently.
 const DEFAULT_WORKERS: usize = 4;
@@ -16,11 +18,11 @@ const DEFAULT_WORKERS: usize = 4;
 pub enum RexJob {
     /// Full live Rex snapshot (`session.list` + `session.list_blocks` + block details).
     Snapshot { job_id: u64 },
-    /// Spawn a terminal block via `session.new_split` or `session.new_window`.
+    /// Spawn a terminal block via `session.new_split`, `session.new_window`, or `session.new_block`.
     SpawnTerminal {
         job_id: u64,
         session_id: String,
-        anchor_block_id: Option<String>,
+        placement: SpawnPlacement,
         has_placed_blocks: bool,
         label: String,
         cwd: String,
@@ -32,6 +34,7 @@ pub enum RexJob {
         session_id: String,
         block_id: String,
         label: String,
+        with_faults: bool,
     },
     /// Close a Rex block via `block.close`.
     CloseBlock {
@@ -294,7 +297,7 @@ fn execute_job(client: &RexClient, job: RexJob) -> Result<RexJobResult, RexError
         RexJob::Snapshot { .. } => client.snapshot().map(RexJobResult::Snapshot),
         RexJob::SpawnTerminal {
             session_id,
-            anchor_block_id,
+            placement,
             has_placed_blocks,
             label,
             cwd,
@@ -304,7 +307,7 @@ fn execute_job(client: &RexClient, job: RexJob) -> Result<RexJobResult, RexError
             let mut conn = client.connect()?;
             let block_id = conn.spawn_terminal(
                 &session_id,
-                anchor_block_id.as_deref(),
+                &placement,
                 has_placed_blocks,
                 &label,
                 &cwd,
@@ -316,10 +319,11 @@ fn execute_job(client: &RexClient, job: RexJob) -> Result<RexJobResult, RexError
             session_id,
             block_id,
             label,
+            with_faults,
             ..
         } => {
             let mut conn = client.connect()?;
-            conn.set_block_label(&session_id, &block_id, &label)?;
+            conn.set_block_label_with_faults(&session_id, &block_id, &label, with_faults)?;
             Ok(RexJobResult::Unit)
         }
         RexJob::CloseBlock {

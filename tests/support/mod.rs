@@ -378,7 +378,9 @@ fn dispatch_rex_method(
             }
             DispatchOutcome::ok(json!({ "attached": true }))
         }
-        "session.new_split" | "session.new_window" => handle_spawn_block(payload, inner),
+        "session.new_split" | "session.new_window" | "session.new_block" => {
+            handle_spawn_block(method, payload, inner)
+        }
         "session.set_block_label" => {
             let blk = payload["block_id"].as_str().unwrap_or_default();
             let label = payload["label"].as_str().unwrap_or_default().to_string();
@@ -406,12 +408,30 @@ fn dispatch_rex_method(
     }
 }
 
-fn handle_spawn_block(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> DispatchOutcome {
+fn handle_spawn_block(
+    method: &str,
+    payload: &Value,
+    inner: &Arc<Mutex<FakeRexInner>>,
+) -> DispatchOutcome {
     let sess = payload["session_id"]
         .as_str()
         .unwrap_or_default()
         .to_string();
-    let block_node = &payload["layout"]["block"];
+    let (block_node, placement) = if method == "session.new_block" {
+        (payload, "detached")
+    } else {
+        if method == "session.new_split"
+            && payload.get("anchor_id").is_some_and(|v| !v.is_null())
+            && payload.get("window_id").is_some_and(|v| !v.is_null())
+        {
+            return DispatchOutcome::err(
+                "bad_request",
+                400,
+                "cannot specify both anchor_id and window_id".into(),
+            );
+        }
+        (&payload["layout"]["block"], "placed")
+    };
     let options = &block_node["options"];
     assert!(
         options.get("env").is_none(),
@@ -444,7 +464,7 @@ fn handle_spawn_block(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> Disp
             label,
             cwd,
             command,
-            placement: "placed".into(),
+            placement: placement.into(),
             osc_state: "idle".into(),
             osc_kind: None,
             auto_work_on_enter: true,
@@ -454,12 +474,19 @@ fn handle_spawn_block(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> Disp
             delay_ms: 0,
         },
     );
-    DispatchOutcome::ok(json!({
-        "anchor_id": payload.get("anchor_id").cloned().unwrap_or(Value::Null),
-        "block_ids": [block_id],
-        "split_ids": ["split:1"],
-        "revision": 1,
-    }))
+    if method == "session.new_block" {
+        DispatchOutcome::ok(json!({
+            "block_id": block_id,
+            "revision": 1,
+        }))
+    } else {
+        DispatchOutcome::ok(json!({
+            "anchor_id": payload.get("anchor_id").cloned().unwrap_or(Value::Null),
+            "block_ids": [block_id],
+            "split_ids": ["split:1"],
+            "revision": 1,
+        }))
+    }
 }
 
 fn handle_block_method(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> DispatchOutcome {
@@ -587,6 +614,7 @@ impl DaemonProcess {
             .arg(tick_ms.to_string())
             .arg("--observe-ms")
             .arg(observe_ms.to_string())
+            .env("CREST_DISABLE_WORKSPACE_TRUST", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 

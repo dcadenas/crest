@@ -1,6 +1,7 @@
 //! Non-blocking multiplexed NDJSON Unix-socket daemon (`crestd`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -13,14 +14,17 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::domain::{DeliveryId, MessageId, OscState};
+use crate::domain::{AgentId, DeliveryId, IncarnationId, MessageId, OperationId, OscState};
 use crate::rex::{PromptInjectionResult, RexClient, RexError, RexSnapshot};
 use crate::rex_exec::{RexEvent, RexExec, RexJob, RexJobResult};
 use crate::service::{
-    CrestService, DeliveryReceipt, PreparedAdopt, PreparedCancel, PreparedRetire, PreparedStart,
-    RpcRequest, RpcResponse, ServiceError,
+    CrestService, DeliveryReceipt, PreparedAdopt, PreparedCancel, PreparedRename, PreparedRetire,
+    PreparedStart, RpcRequest, RpcResponse, ServiceError,
 };
-use crate::store::{DeclaredLaunch, QueuedDelivery, RecoveryReport, Store, StoreError};
+use crate::store::{
+    DEFAULT_ARCHIVE_GRACE_MS, DEFAULT_ASK_ORPHAN_GRACE_MS, DeclaredLaunch, QueuedDelivery,
+    RecoveryReport, Store, StoreError,
+};
 use crate::test_fault;
 
 const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -46,6 +50,32 @@ pub struct DaemonConfig {
     pub rex_socket_path: std::path::PathBuf,
     pub tick_interval: Duration,
     pub observe_timeout: Duration,
+    pub ask_orphan_grace: Duration,
+    pub archive_grace: Duration,
+}
+
+impl DaemonConfig {
+    /// Construct a configuration with default intervals and grace windows.
+    #[must_use]
+    pub fn with_defaults(
+        socket_path: std::path::PathBuf,
+        db_path: std::path::PathBuf,
+        rex_socket_path: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            socket_path,
+            db_path,
+            rex_socket_path,
+            tick_interval: Duration::from_millis(100),
+            observe_timeout: Duration::from_millis(500),
+            ask_orphan_grace: Duration::from_millis(
+                u64::try_from(DEFAULT_ASK_ORPHAN_GRACE_MS).unwrap_or(300_000),
+            ),
+            archive_grace: Duration::from_millis(
+                u64::try_from(DEFAULT_ARCHIVE_GRACE_MS).unwrap_or(600_000),
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +130,7 @@ enum DeliveryReplyMode {
     Receipt,
     Reply { ask_id: MessageId },
     Cancel { updated_json: Value },
+    StartInitial { start_json: Value },
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +146,15 @@ enum PendingJob {
     Who {
         client_id: u64,
         req: RpcRequest,
+    },
+    Attribution {
+        client_id: u64,
+        req: RpcRequest,
+    },
+    Report {
+        client_id: u64,
+        req: RpcRequest,
+        active: bool,
     },
     Recover {
         client_id: u64,
@@ -136,9 +176,15 @@ enum PendingJob {
         home_cwd: String,
         backend_kind: String,
     },
+    RenameLabel {
+        client_id: u64,
+        req: RpcRequest,
+        prepared: PreparedRename,
+    },
     StartSnapshot {
         client_id: u64,
         req: RpcRequest,
+        is_handoff: bool,
         now_ms: i64,
     },
     StartSpawn {
@@ -157,7 +203,10 @@ enum PendingJob {
     RetireClose {
         client_id: u64,
         req: RpcRequest,
-        prepared: PreparedRetire,
+        operation_id: OperationId,
+        agent_id: AgentId,
+        incarnation_id: IncarnationId,
+        public_name: String,
     },
     DeliveryCheckStatus {
         task: DeliveryTask,
@@ -165,17 +214,28 @@ enum PendingJob {
     DeliveryInject {
         task: DeliveryTask,
     },
+    TickSnapshot,
     BackgroundLabelRepair,
 }
 
-struct ReadyPollTimer {
-    at: Instant,
-    client_id: u64,
-    req: RpcRequest,
-    prepared: PreparedStart,
-    block_id: String,
-    deadline: Instant,
-    timeout: Duration,
+enum DaemonTimer {
+    ReadyPoll {
+        at: Instant,
+        client_id: u64,
+        req: RpcRequest,
+        prepared: PreparedStart,
+        block_id: String,
+        deadline: Instant,
+        timeout: Duration,
+    },
+    StartSettle {
+        at: Instant,
+        client_id: u64,
+        req: RpcRequest,
+        start_json: Value,
+        item: QueuedDelivery,
+        recipient_name: String,
+    },
 }
 
 struct DaemonState {
@@ -185,14 +245,22 @@ struct DaemonState {
     next_client_id: u64,
     next_job_id: u64,
     pending_jobs: HashMap<u64, PendingJob>,
-    ready_timers: Vec<ReadyPollTimer>,
+    timers: Vec<DaemonTimer>,
     active_deliveries: HashSet<DeliveryId>,
     active_blocks: HashSet<(String, String)>,
     queued_block_tasks: HashMap<(String, String), VecDeque<DeliveryTask>>,
+    tick_snapshot_in_flight: bool,
+    ask_orphan_grace_ms: i64,
+    archive_grace_ms: i64,
 }
 
 impl DaemonState {
-    fn new(service: CrestService, exec: RexExec) -> Self {
+    fn new(
+        service: CrestService,
+        exec: RexExec,
+        ask_orphan_grace_ms: i64,
+        archive_grace_ms: i64,
+    ) -> Self {
         Self {
             service,
             exec,
@@ -200,10 +268,13 @@ impl DaemonState {
             next_client_id: 1,
             next_job_id: 1,
             pending_jobs: HashMap::new(),
-            ready_timers: Vec::new(),
+            timers: Vec::new(),
             active_deliveries: HashSet::new(),
             active_blocks: HashSet::new(),
             queued_block_tasks: HashMap::new(),
+            tick_snapshot_in_flight: false,
+            ask_orphan_grace_ms,
+            archive_grace_ms,
         }
     }
 
@@ -224,13 +295,10 @@ impl DaemonState {
         client_id: u64,
         req: &RpcRequest,
         res: Result<Value, ServiceError>,
-        now_ms: i64,
     ) {
+        self.service.finish_idempotency(req, &res);
         let response = match res {
-            Ok(value) => {
-                self.service.record_idempotency(req, &value, now_ms);
-                RpcResponse::success(value)
-            }
+            Ok(value) => RpcResponse::success(value),
             Err(err) => RpcResponse::failure(err.code(), err.to_string()),
         };
         self.send_client_response(client_id, &response);
@@ -238,17 +306,43 @@ impl DaemonState {
 
     fn handle_parsed_request(&mut self, client_id: u64, req: RpcRequest) {
         let now_ms = Store::now_ms();
-        if let Some(cached) = self.service.check_idempotency(&req) {
-            self.send_client_response(client_id, &RpcResponse::success(cached));
+        if let Some(idem_res) = self.service.begin_idempotency(&req, now_ms) {
+            let response = match idem_res {
+                Ok(value) => RpcResponse::success(value),
+                Err(err) => RpcResponse::failure(err.code(), err.to_string()),
+            };
+            self.send_client_response(client_id, &response);
             return;
         }
         if let Some(sync_res) = self.service.try_handle_sync(&req, now_ms) {
-            self.send_client_result(client_id, &req, sync_res, now_ms);
+            self.send_client_result(client_id, &req, sync_res);
             return;
         }
 
         match req.method.as_str() {
-            "who" => self.submit_snapshot_job(PendingJob::Who { client_id, req }),
+            "who" => {
+                if CrestService::who_needs_snapshot(&req.params) {
+                    self.submit_snapshot_job(PendingJob::Who { client_id, req });
+                } else {
+                    let res = self.service.finish_who(&req.params);
+                    self.send_client_result(client_id, &req, res);
+                }
+            }
+            "attribution" => {
+                self.submit_snapshot_job(PendingJob::Attribution { client_id, req });
+            }
+            "report" => {
+                let active = req
+                    .params
+                    .get("active")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.submit_snapshot_job(PendingJob::Report {
+                    client_id,
+                    req,
+                    active,
+                });
+            }
             "recover" => self.dispatch_recover(client_id, req, now_ms),
             "adopt" => self.submit_snapshot_job(PendingJob::AdoptSnapshot {
                 client_id,
@@ -258,8 +352,16 @@ impl DaemonState {
             "start" => self.submit_snapshot_job(PendingJob::StartSnapshot {
                 client_id,
                 req,
+                is_handoff: false,
                 now_ms,
             }),
+            "handoff" => self.submit_snapshot_job(PendingJob::StartSnapshot {
+                client_id,
+                req,
+                is_handoff: true,
+                now_ms,
+            }),
+            "rename" => self.dispatch_rename(client_id, req, now_ms),
             "tell" | "ask" | "reply" | "cancel" => {
                 self.dispatch_message_rpc(client_id, req, now_ms);
             }
@@ -284,7 +386,37 @@ impl DaemonState {
                 req,
                 report,
             }),
-            Err(err) => self.send_client_result(client_id, &req, Err(err), now_ms),
+            Err(err) => self.send_client_result(client_id, &req, Err(err)),
+        }
+    }
+
+    fn dispatch_rename(&mut self, client_id: u64, req: RpcRequest, now_ms: i64) {
+        match self
+            .service
+            .prepare_rename(&req.caller, &req.params, now_ms)
+        {
+            Ok(prepared) => {
+                let job_id = self.alloc_job_id();
+                let session_id = prepared.rex_session_id.clone();
+                let block_id = prepared.rex_block_id.clone();
+                let label = prepared.new_name.clone();
+                self.pending_jobs.insert(
+                    job_id,
+                    PendingJob::RenameLabel {
+                        client_id,
+                        req,
+                        prepared,
+                    },
+                );
+                self.exec.submit(RexJob::SetBlockLabel {
+                    job_id,
+                    session_id,
+                    block_id,
+                    label,
+                    with_faults: true,
+                });
+            }
+            Err(err) => self.send_client_result(client_id, &req, Err(err)),
         }
     }
 
@@ -298,7 +430,7 @@ impl DaemonState {
                     recipient_name,
                     reply_mode: DeliveryReplyMode::Receipt,
                 }),
-                Err(err) => self.send_client_result(client_id, &req, Err(err), now_ms),
+                Err(err) => self.send_client_result(client_id, &req, Err(err)),
             },
             "ask" => match self.service.prepare_ask(&req.caller, &req.params, now_ms) {
                 Ok((item, recipient_name)) => self.enqueue_delivery(DeliveryTask {
@@ -308,7 +440,7 @@ impl DaemonState {
                     recipient_name,
                     reply_mode: DeliveryReplyMode::Receipt,
                 }),
-                Err(err) => self.send_client_result(client_id, &req, Err(err), now_ms),
+                Err(err) => self.send_client_result(client_id, &req, Err(err)),
             },
             "reply" => match self.service.prepare_reply(&req.caller, &req.params, now_ms) {
                 Ok((item, recipient_name, ask_id)) => self.enqueue_delivery(DeliveryTask {
@@ -318,7 +450,7 @@ impl DaemonState {
                     recipient_name,
                     reply_mode: DeliveryReplyMode::Reply { ask_id },
                 }),
-                Err(err) => self.send_client_result(client_id, &req, Err(err), now_ms),
+                Err(err) => self.send_client_result(client_id, &req, Err(err)),
             },
             "cancel" => match self
                 .service
@@ -342,9 +474,9 @@ impl DaemonState {
                         "obligation": updated_json,
                         "notification_receipt": Value::Null,
                     });
-                    self.send_client_result(client_id, &req, Ok(value), now_ms);
+                    self.send_client_result(client_id, &req, Ok(value));
                 }
-                Err(err) => self.send_client_result(client_id, &req, Err(err), now_ms),
+                Err(err) => self.send_client_result(client_id, &req, Err(err)),
             },
             _ => unreachable!(),
         }
@@ -352,25 +484,36 @@ impl DaemonState {
 
     fn dispatch_retire(&mut self, client_id: u64, req: RpcRequest, now_ms: i64) {
         match self.service.prepare_retire(&req.params, now_ms) {
-            Ok(prepared) => {
+            Ok(PreparedRetire::Completed(val)) => {
+                self.send_client_result(client_id, &req, Ok(val));
+            }
+            Ok(PreparedRetire::CloseBlock {
+                operation_id,
+                agent_id,
+                incarnation_id,
+                public_name,
+                rex_session_id,
+                rex_block_id,
+            }) => {
                 let job_id = self.alloc_job_id();
-                let session_id = prepared.rex_session_id.clone();
-                let block_id = prepared.rex_block_id.clone();
                 self.pending_jobs.insert(
                     job_id,
                     PendingJob::RetireClose {
                         client_id,
                         req,
-                        prepared,
+                        operation_id,
+                        agent_id,
+                        incarnation_id,
+                        public_name,
                     },
                 );
                 self.exec.submit(RexJob::CloseBlock {
                     job_id,
-                    session_id,
-                    block_id,
+                    session_id: rex_session_id,
+                    block_id: rex_block_id,
                 });
             }
-            Err(err) => self.send_client_result(client_id, &req, Err(err), now_ms),
+            Err(err) => self.send_client_result(client_id, &req, Err(err)),
         }
     }
 
@@ -385,6 +528,7 @@ impl DaemonState {
                     session_id,
                     block_id,
                     label,
+                    with_faults: false,
                 });
             }
         }
@@ -436,10 +580,9 @@ impl DaemonState {
         );
         self.active_blocks.remove(&block_key);
 
-        self.reply_for_delivery_task(task, res, now_ms);
+        self.reply_for_delivery_task(task, res);
 
         if held {
-            // Preserve strict FIFO in SQLite: do not bypass a held earlier delivery on this block.
             if let Some(mut queue) = self.queued_block_tasks.remove(&block_key) {
                 let reason = hold_reason.unwrap_or("interactive_blocked");
                 while let Some(queued_task) = queue.pop_front() {
@@ -451,7 +594,7 @@ impl DaemonState {
                         hold_err.map(ToString::to_string),
                         now_ms,
                     );
-                    self.reply_for_delivery_task(queued_task, r, now_ms);
+                    self.reply_for_delivery_task(queued_task, r);
                 }
             }
         } else if let Some(queue) = self.queued_block_tasks.get_mut(&block_key)
@@ -468,7 +611,6 @@ impl DaemonState {
         &mut self,
         task: DeliveryTask,
         res: Result<DeliveryReceipt, ServiceError>,
-        now_ms: i64,
     ) {
         let Some(client_id) = task.client_id else {
             return;
@@ -487,11 +629,25 @@ impl DaemonState {
                 "obligation": updated_json,
                 "notification_receipt": receipt,
             })),
+            (DeliveryReplyMode::StartInitial { start_json }, Ok(receipt)) => Ok(
+                CrestService::attach_start_initial_receipt(start_json, &receipt),
+            ),
+            (DeliveryReplyMode::StartInitial { start_json }, Err(err)) => {
+                let mut map = start_json;
+                if let Value::Object(ref mut obj) = map {
+                    obj.insert(
+                        "initial_message_error".into(),
+                        serde_json::json!({ "code": err.code(), "message": err.to_string() }),
+                    );
+                }
+                Ok(map)
+            }
             (_, Err(err)) => Err(err),
         };
-        self.send_client_result(client_id, &req, payload, now_ms);
+        self.send_client_result(client_id, &req, payload);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_rex_event(&mut self, ev: RexEvent) {
         let Some(pending) = self.pending_jobs.remove(&ev.job_id) else {
             return;
@@ -499,12 +655,25 @@ impl DaemonState {
         let now_ms = Store::now_ms();
         match pending {
             PendingJob::BackgroundLabelRepair => {}
+            PendingJob::TickSnapshot => self.on_tick_snapshot(&ev.result, now_ms),
             PendingJob::Who { client_id, req } => {
-                if let Ok(RexJobResult::Snapshot(snapshot)) = ev.result {
-                    self.reconcile_and_repair(&snapshot, now_ms);
-                }
-                let res = self.service.finish_who(&req.params);
-                self.send_client_result(client_id, &req, res, now_ms);
+                self.on_read_snapshot(client_id, &req, ev.result, now_ms, |svc, req, _| {
+                    svc.finish_who(&req.params)
+                });
+            }
+            PendingJob::Attribution { client_id, req } => {
+                self.on_read_snapshot(client_id, &req, ev.result, now_ms, |svc, req, _| {
+                    svc.finish_attribution(&req.caller, &req.params)
+                });
+            }
+            PendingJob::Report {
+                client_id,
+                req,
+                active,
+            } => {
+                self.on_read_snapshot(client_id, &req, ev.result, now_ms, |svc, _, snap| {
+                    svc.finish_report(active, snap, now_ms)
+                });
             }
             PendingJob::Recover {
                 client_id,
@@ -518,13 +687,13 @@ impl DaemonState {
                     false
                 };
                 let val = self.service.finish_recover(report, reconciled);
-                self.send_client_result(client_id, &req, Ok(val), now_ms);
+                self.send_client_result(client_id, &req, Ok(val));
             }
             PendingJob::AdoptSnapshot {
                 client_id,
                 req,
                 now_ms: req_now_ms,
-            } => self.on_adopt_snapshot(client_id, req, req_now_ms, ev.result, now_ms),
+            } => self.on_adopt_snapshot(client_id, req, req_now_ms, ev.result),
             PendingJob::AdoptLabel {
                 client_id,
                 req,
@@ -535,7 +704,6 @@ impl DaemonState {
                 home_cwd,
                 backend_kind,
             } => {
-                let unit_res = ev.result.map(|_| ());
                 let res = self.service.finish_adopt_label(
                     launch,
                     &session_id,
@@ -543,16 +711,27 @@ impl DaemonState {
                     &public_name,
                     &home_cwd,
                     &backend_kind,
-                    unit_res,
+                    ev.result.map(|_| ()),
                     now_ms,
                 );
-                self.send_client_result(client_id, &req, res, now_ms);
+                self.send_client_result(client_id, &req, res);
+            }
+            PendingJob::RenameLabel {
+                client_id,
+                req,
+                prepared,
+            } => {
+                let res = self
+                    .service
+                    .finish_rename(&prepared, ev.result.map(|_| ()), now_ms);
+                self.send_client_result(client_id, &req, res);
             }
             PendingJob::StartSnapshot {
                 client_id,
                 req,
+                is_handoff,
                 now_ms: req_now_ms,
-            } => self.on_start_snapshot(client_id, req, req_now_ms, ev.result, now_ms),
+            } => self.on_start_snapshot(client_id, req, is_handoff, req_now_ms, ev.result),
             PendingJob::StartSpawn {
                 client_id,
                 req,
@@ -571,11 +750,20 @@ impl DaemonState {
             PendingJob::RetireClose {
                 client_id,
                 req,
-                prepared,
+                operation_id,
+                agent_id,
+                incarnation_id,
+                public_name,
             } => {
-                let unit_res = ev.result.map(|_| ());
-                let res = self.service.finish_retire(&prepared, unit_res, now_ms);
-                self.send_client_result(client_id, &req, res, now_ms);
+                let res = self.service.finish_retire(
+                    operation_id,
+                    agent_id,
+                    incarnation_id,
+                    &public_name,
+                    ev.result.map(|_| ()),
+                    now_ms,
+                );
+                self.send_client_result(client_id, &req, res);
             }
             PendingJob::DeliveryCheckStatus { task } => {
                 self.on_delivery_check_status(task, ev.result, now_ms);
@@ -586,13 +774,48 @@ impl DaemonState {
         }
     }
 
+    fn on_read_snapshot<F>(
+        &mut self,
+        client_id: u64,
+        req: &RpcRequest,
+        result: Result<RexJobResult, RexError>,
+        now_ms: i64,
+        finish: F,
+    ) where
+        F: FnOnce(&CrestService, &RpcRequest, Option<&RexSnapshot>) -> Result<Value, ServiceError>,
+    {
+        let res = if let Ok(RexJobResult::Snapshot(snapshot)) = result {
+            self.reconcile_and_repair(&snapshot, now_ms);
+            finish(&self.service, req, Some(&snapshot))
+        } else {
+            finish(&self.service, req, None)
+        };
+        self.send_client_result(client_id, req, res);
+    }
+
+    fn on_tick_snapshot(&mut self, result: &Result<RexJobResult, RexError>, now_ms: i64) {
+        self.tick_snapshot_in_flight = false;
+        let Ok(RexJobResult::Snapshot(snapshot)) = result else {
+            return;
+        };
+        self.reconcile_and_repair(snapshot, now_ms);
+        self.service
+            .sweep_orphan_asks(now_ms, self.ask_orphan_grace_ms);
+        self.service
+            .archive_dead_identities(now_ms, self.archive_grace_ms);
+        for ob in self.service.list_due_reminders(now_ms) {
+            self.service
+                .dispatch_reminder_if_idle(&ob, snapshot, now_ms);
+        }
+        self.drain_queued_deliveries();
+    }
+
     fn on_adopt_snapshot(
         &mut self,
         client_id: u64,
         req: RpcRequest,
         req_now_ms: i64,
         result: Result<RexJobResult, RexError>,
-        now_ms: i64,
     ) {
         match result {
             Ok(RexJobResult::Snapshot(snapshot)) => {
@@ -604,7 +827,7 @@ impl DaemonState {
                     req_now_ms,
                 ) {
                     Ok(PreparedAdopt::Ready(val)) => {
-                        self.send_client_result(client_id, &req, Ok(val), now_ms);
+                        self.send_client_result(client_id, &req, Ok(val));
                     }
                     Ok(PreparedAdopt::NeedsLabel {
                         launch,
@@ -633,9 +856,10 @@ impl DaemonState {
                             session_id,
                             block_id,
                             label: public_name,
+                            with_faults: false,
                         });
                     }
-                    Err(err) => self.send_client_result(client_id, &req, Err(err), now_ms),
+                    Err(err) => self.send_client_result(client_id, &req, Err(err)),
                 }
             }
             Ok(_) => self.send_client_result(
@@ -644,9 +868,8 @@ impl DaemonState {
                 Err(ServiceError::Rex(RexError::Malformed(
                     "unexpected Rex job result for adopt snapshot".into(),
                 ))),
-                now_ms,
             ),
-            Err(err) => self.send_client_result(client_id, &req, Err(err.into()), now_ms),
+            Err(err) => self.send_client_result(client_id, &req, Err(err.into())),
         }
     }
 
@@ -654,23 +877,33 @@ impl DaemonState {
         &mut self,
         client_id: u64,
         req: RpcRequest,
+        is_handoff: bool,
         req_now_ms: i64,
         result: Result<RexJobResult, RexError>,
-        now_ms: i64,
     ) {
         match result {
             Ok(RexJobResult::Snapshot(snapshot)) => {
                 self.reconcile_and_repair(&snapshot, req_now_ms);
-                match self.service.prepare_start_with_snapshot(
-                    &req.caller,
-                    &req.params,
-                    &snapshot,
-                    req_now_ms,
-                ) {
+                let prep = if is_handoff {
+                    self.service.prepare_handoff_with_snapshot(
+                        &req.caller,
+                        &req.params,
+                        &snapshot,
+                        req_now_ms,
+                    )
+                } else {
+                    self.service.prepare_start_with_snapshot(
+                        &req.caller,
+                        &req.params,
+                        &snapshot,
+                        req_now_ms,
+                    )
+                };
+                match prep {
                     Ok(prepared) => {
                         let job_id = self.alloc_job_id();
                         let session_id = prepared.session_id.clone();
-                        let anchor_block_id = prepared.anchor_block_id.clone();
+                        let placement = prepared.placement.clone();
                         let has_placed_blocks = prepared.has_placed_blocks;
                         let label = prepared.public_name.clone();
                         let cwd = prepared.cwd.clone();
@@ -686,14 +919,14 @@ impl DaemonState {
                         self.exec.submit(RexJob::SpawnTerminal {
                             job_id,
                             session_id,
-                            anchor_block_id,
+                            placement,
                             has_placed_blocks,
                             label,
                             cwd,
                             command,
                         });
                     }
-                    Err(err) => self.send_client_result(client_id, &req, Err(err), now_ms),
+                    Err(err) => self.send_client_result(client_id, &req, Err(err)),
                 }
             }
             Ok(_) => self.send_client_result(
@@ -702,9 +935,8 @@ impl DaemonState {
                 Err(ServiceError::Rex(RexError::Malformed(
                     "unexpected Rex job result for start snapshot".into(),
                 ))),
-                now_ms,
             ),
-            Err(err) => self.send_client_result(client_id, &req, Err(err.into()), now_ms),
+            Err(err) => self.send_client_result(client_id, &req, Err(err.into())),
         }
     }
 
@@ -739,10 +971,9 @@ impl DaemonState {
                         block_id,
                     });
                 } else {
-                    let res = self
-                        .service
-                        .commit_start_ready(&prepared, &block_id, now_ms);
-                    self.send_client_result(client_id, &req, res, now_ms);
+                    self.commit_start_and_maybe_settle(
+                        client_id, req, &prepared, &block_id, now_ms,
+                    );
                 }
             }
             Ok(_) => {
@@ -751,13 +982,13 @@ impl DaemonState {
                     RexError::Malformed("unexpected Rex job result for spawn".into()),
                     now_ms,
                 );
-                self.send_client_result(client_id, &req, Err(err), now_ms);
+                self.send_client_result(client_id, &req, Err(err));
             }
             Err(err) => {
                 let svc_err = self
                     .service
                     .fail_start_on_spawn_error(&prepared, err, now_ms);
-                self.send_client_result(client_id, &req, Err(svc_err), now_ms);
+                self.send_client_result(client_id, &req, Err(svc_err));
             }
         }
     }
@@ -774,27 +1005,27 @@ impl DaemonState {
         result: &Result<RexJobResult, RexError>,
         now_ms: i64,
     ) {
-        let ready = matches!(
-            result,
-            Ok(RexJobResult::ProgramStatus(Some(obs)))
-                if matches!(
-                    obs.state,
-                    OscState::Idle | OscState::Working | OscState::Blocked
-                )
-        );
-        if ready {
-            let res = self
-                .service
-                .commit_start_ready(&prepared, &block_id, now_ms);
-            self.send_client_result(client_id, &req, res, now_ms);
-        } else if Instant::now() >= deadline {
+        if let Ok(RexJobResult::ProgramStatus(Some(obs))) = result {
+            if obs.state == OscState::Blocked {
+                let err = self
+                    .service
+                    .fail_start_blocked(&prepared, &block_id, now_ms);
+                self.send_client_result(client_id, &req, Err(err));
+                return;
+            }
+            if matches!(obs.state, OscState::Idle | OscState::Working) {
+                self.commit_start_and_maybe_settle(client_id, req, &prepared, &block_id, now_ms);
+                return;
+            }
+        }
+        if Instant::now() >= deadline {
             let err = self
                 .service
                 .fail_start_readiness_timeout(&prepared, &block_id, timeout, now_ms);
-            self.send_client_result(client_id, &req, Err(err), now_ms);
+            self.send_client_result(client_id, &req, Err(err));
         } else {
             let next_at = (Instant::now() + READY_POLL_INTERVAL).min(deadline);
-            self.ready_timers.push(ReadyPollTimer {
+            self.timers.push(DaemonTimer::ReadyPoll {
                 at: next_at,
                 client_id,
                 req,
@@ -803,6 +1034,45 @@ impl DaemonState {
                 deadline,
                 timeout,
             });
+        }
+    }
+
+    fn commit_start_and_maybe_settle(
+        &mut self,
+        client_id: u64,
+        req: RpcRequest,
+        prepared: &PreparedStart,
+        block_id: &str,
+        now_ms: i64,
+    ) {
+        match self.service.commit_start_ready(prepared, block_id, now_ms) {
+            Ok((start_json, None)) => {
+                self.send_client_result(client_id, &req, Ok(start_json));
+            }
+            Ok((start_json, Some((item, recipient_name, settle_ms)))) => {
+                // Keep delivery marked active so periodic tick() won't inject before settle elapses.
+                self.active_deliveries.insert(item.delivery_id);
+                if settle_ms == 0 {
+                    self.active_deliveries.remove(&item.delivery_id);
+                    self.enqueue_delivery(DeliveryTask {
+                        client_id: Some(client_id),
+                        req: Some(req),
+                        item,
+                        recipient_name,
+                        reply_mode: DeliveryReplyMode::StartInitial { start_json },
+                    });
+                } else {
+                    self.timers.push(DaemonTimer::StartSettle {
+                        at: Instant::now() + Duration::from_millis(settle_ms),
+                        client_id,
+                        req,
+                        start_json,
+                        item,
+                        recipient_name,
+                    });
+                }
+            }
+            Err(err) => self.send_client_result(client_id, &req, Err(err)),
         }
     }
 
@@ -908,38 +1178,98 @@ impl DaemonState {
     fn process_due_timers(&mut self) {
         let now = Instant::now();
         let mut remaining = Vec::new();
-        let timers = std::mem::take(&mut self.ready_timers);
+        let timers = std::mem::take(&mut self.timers);
         for timer in timers {
-            if timer.at <= now {
-                let session_id = timer.prepared.session_id.clone();
-                let block_id = timer.block_id.clone();
-                let job_id = self.alloc_job_id();
-                self.pending_jobs.insert(
-                    job_id,
-                    PendingJob::StartWaitReady {
-                        client_id: timer.client_id,
-                        req: timer.req,
-                        prepared: timer.prepared,
-                        block_id: block_id.clone(),
-                        deadline: timer.deadline,
-                        timeout: timer.timeout,
-                    },
-                );
-                self.exec.submit(RexJob::WaitReadyStep {
-                    job_id,
-                    session_id,
+            match timer {
+                DaemonTimer::ReadyPoll {
+                    at,
+                    client_id,
+                    req,
+                    prepared,
                     block_id,
-                });
-            } else {
-                remaining.push(timer);
+                    deadline,
+                    timeout,
+                } => {
+                    if at <= now {
+                        let session_id = prepared.session_id.clone();
+                        let job_id = self.alloc_job_id();
+                        self.pending_jobs.insert(
+                            job_id,
+                            PendingJob::StartWaitReady {
+                                client_id,
+                                req,
+                                prepared,
+                                block_id: block_id.clone(),
+                                deadline,
+                                timeout,
+                            },
+                        );
+                        self.exec.submit(RexJob::WaitReadyStep {
+                            job_id,
+                            session_id,
+                            block_id,
+                        });
+                    } else {
+                        remaining.push(DaemonTimer::ReadyPoll {
+                            at,
+                            client_id,
+                            req,
+                            prepared,
+                            block_id,
+                            deadline,
+                            timeout,
+                        });
+                    }
+                }
+                DaemonTimer::StartSettle {
+                    at,
+                    client_id,
+                    req,
+                    start_json,
+                    item,
+                    recipient_name,
+                } => {
+                    if at <= now {
+                        self.active_deliveries.remove(&item.delivery_id);
+                        self.enqueue_delivery(DeliveryTask {
+                            client_id: Some(client_id),
+                            req: Some(req),
+                            item,
+                            recipient_name,
+                            reply_mode: DeliveryReplyMode::StartInitial { start_json },
+                        });
+                    } else {
+                        remaining.push(DaemonTimer::StartSettle {
+                            at,
+                            client_id,
+                            req,
+                            start_json,
+                            item,
+                            recipient_name,
+                        });
+                    }
+                }
             }
         }
-        self.ready_timers = remaining;
+        self.timers = remaining;
     }
 
     fn tick(&mut self) {
         let now_ms = Store::now_ms();
-        self.service.generate_due_reminders(now_ms);
+        self.drain_queued_deliveries();
+
+        if !self.tick_snapshot_in_flight {
+            let needs_snapshot = !self.service.list_due_reminders(now_ms).is_empty()
+                || self.ask_orphan_grace_ms <= 5_000
+                || now_ms % 5_000 < 200;
+            if needs_snapshot {
+                self.tick_snapshot_in_flight = true;
+                self.submit_snapshot_job(PendingJob::TickSnapshot);
+            }
+        }
+    }
+
+    fn drain_queued_deliveries(&mut self) {
         if let Ok(queued) = self.service.list_queued_deliveries() {
             for item in queued {
                 let block_key = (item.rex_session_id.clone(), item.rex_block_id.clone());
@@ -1098,6 +1428,11 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     let store = Store::open(&config.db_path)?;
     let rex = RexClient::new(&config.rex_socket_path, Duration::from_secs(5));
     let mut service = CrestService::new(store, config.observe_timeout);
+    if env::var_os("CREST_TEST_FAULT_SOCKET").is_some()
+        || env::var("CREST_DISABLE_WORKSPACE_TRUST").ok().as_deref() == Some("1")
+    {
+        service.set_workspace_trust_enabled(false);
+    }
     service.startup_recover()?;
 
     prepare_socket_path(&config.socket_path)?;
@@ -1106,7 +1441,10 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     test_fault::pause("daemon_bound");
 
     let exec = RexExec::spawn(rex);
-    let mut state = DaemonState::new(service, exec);
+    let ask_orphan_grace_ms =
+        i64::try_from(config.ask_orphan_grace.as_millis()).unwrap_or(i64::MAX);
+    let archive_grace_ms = i64::try_from(config.archive_grace.as_millis()).unwrap_or(i64::MAX);
+    let mut state = DaemonState::new(service, exec, ask_orphan_grace_ms, archive_grace_ms);
     let mut last_tick = Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {

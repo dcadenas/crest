@@ -23,18 +23,25 @@ Supply message bodies through exactly one of `--file`, `--stdin`, or `--body`. U
 ```sh
 crest adopt --name coordinator
 crest start --name reviewer --cwd /path/to/repo --backend codex
-crest who
+crest handoff --replace reviewer --cwd /path/to/repo --backend codex
+crest rename reviewer --name reviewer-v2
+crest who [--all] [--history | --resolve | --refresh]
 crest whoami
+crest name-info reviewer
+crest attribution reviewer [--refresh]
+crest report [--live] [--active]
 crest tell coordinator --file ./update.md
 crest ask reviewer --file ./task.md
 crest reply <ask-id> --progress --body "started"
 crest reply <ask-id> --final --file ./answer.md
 crest ask-info <ask-id>
 crest pending --mine
-crest reminder-snooze <ask-id> --for 2h
+crest reminder-snooze <ask-id> (--for 2h | --until-ms MS)
+crest reminder-interval <ask-id> --every 2h
 crest reminder-disable <ask-id>
 crest cancel <ask-id> --reason "no longer needed"
-crest retire reviewer
+crest retire reviewer [--close-block]
+crest notice --body "context note"
 crest notices
 crest recover
 crest session-report --session-id <native-id> --backend claude
@@ -63,9 +70,9 @@ Crest IDs (`agent_id`, `incarnation_id`, `message_id`, `delivery_id`, `operation
 
 ## Reminders and cancellation
 
-Asks deliver immediately and default to 45-minute reminders (`--remind-after-ms` or `--no-remind` overrides on `ask`). Only the owing agent can snooze reminders (`crest reminder-snooze <ask-id> --for 2h`). Either participant (owing or waiting) can disable reminders (`crest reminder-disable <ask-id>`) or cancel with a non-empty reason (`crest cancel <ask-id> --reason TEXT`).
+Asks deliver immediately and default to 45-minute reminders (`--remind-after-ms` or `--no-remind` overrides on `ask`). Reminders fire only when a fresh Rex check sees the owing block is `idle` or `done`. Only the owing agent can snooze (`crest reminder-snooze <ask-id> (--for 2h | --until-ms MS)`) or lengthen (`crest reminder-interval <ask-id> --every 2h`, never decrease) reminders. Either participant (owing or waiting) can disable reminders (`crest reminder-disable <ask-id>`) or cancel with a non-empty reason (`crest cancel <ask-id> --reason TEXT`).
 
-`crest pending --mine` lists asks you owe; bare `crest pending` lists all active asks, and `--agent NAME` filters by owing agent.
+`crest pending --mine` lists asks you owe (plus once-only `unseen_cancellations` when asks involving you cancelled/orphaned while absent); bare `crest pending` lists all active asks, and `--agent NAME` filters by owing agent.
 
 - On `<crest-reminder waiting=… reply-to=ID>`, recover context with `crest ask-info ID`, then answer with `--final`, snooze while working, or cancel.
 - On `<crest-system cancellation owing=… cancelled-ask=ID>`, stop working on that ask; no reply is owed.
@@ -73,7 +80,7 @@ Asks deliver immediately and default to 45-minute reminders (`--remind-after-ms`
 
 ## Read only the procedure being used
 
-- Before `adopt`, `start`, `session-report`, `retire`, or `recover`, read [lifecycle](references/lifecycle.md).
+- Before `adopt`, `start`, `handoff`, `rename`, `report`, `session-report`, `retire`, or `recover`, read [lifecycle](references/lifecycle.md).
 - When reconciling `interactive_blocked`, `stalled`, or `unknown` deliveries, or handling reminders and cancellations, read [messaging](references/messaging.md).
 
 `crest --skill` prints this entry from the installed binary; it does not print `references/`. An installed skill must retain its complete `references/` directory alongside `SKILL.md`.

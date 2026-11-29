@@ -171,7 +171,10 @@ macro_rules! define_enum {
 pub enum IncarnationState {
     Starting,
     Ready,
-    Ended,
+    Retiring,
+    Retired,
+    Lost,
+    Superseded,
     Failed,
     Unknown,
 }
@@ -179,20 +182,39 @@ pub enum IncarnationState {
 define_enum!(IncarnationState, "incarnation_state", {
     Starting => "starting",
     Ready => "ready",
-    Ended => "ended",
+    Retiring => "retiring",
+    Retired => "retired",
+    Lost => "lost",
+    Superseded => "superseded",
     Failed => "failed",
     Unknown => "unknown",
 });
 
-/// Outcome of a durable coordination operation (`start`, `adopt`, `retire`).
+impl IncarnationState {
+    /// Return whether this incarnation state holds a live seat/alias claim.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        matches!(self, Self::Starting | Self::Ready | Self::Retiring)
+    }
+
+    /// Return whether a prior incarnation in this state can be continued onto a live seat.
+    #[must_use]
+    pub const fn is_continuable(self) -> bool {
+        matches!(self, Self::Lost | Self::Unknown | Self::Failed)
+    }
+}
+
+/// Outcome of a durable coordination operation (`start`, `adopt`, `retire`, `rename`, `handoff`, `prompt`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationOutcome {
     Declared,
     Submitted,
     Accepted,
+    Succeeded,
     Rejected,
     Failed,
+    Superseded,
     Unknown,
 }
 
@@ -200,9 +222,82 @@ define_enum!(OperationOutcome, "operation_outcome", {
     Declared => "declared",
     Submitted => "submitted",
     Accepted => "accepted",
+    Succeeded => "succeeded",
     Rejected => "rejected",
     Failed => "failed",
+    Superseded => "superseded",
     Unknown => "unknown",
+});
+
+/// Delivery transport fixed at logical-agent creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryTransport {
+    RexPrompt,
+    SocketInbox,
+}
+
+define_enum!(DeliveryTransport, "delivery_transport", {
+    RexPrompt => "rex_prompt",
+    SocketInbox => "socket_inbox",
+});
+
+/// Ask reply delivery mode chosen by the waiting agent at ask creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyDelivery {
+    #[default]
+    Inject,
+    Pull,
+}
+
+define_enum!(ReplyDelivery, "reply_delivery", {
+    Inject => "inject",
+    Pull => "pull",
+});
+
+/// Placement mode for spawning a new Rex terminal block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementMode {
+    #[default]
+    Split,
+    Window,
+    Detached,
+}
+
+define_enum!(PlacementMode, "placement_mode", {
+    Split => "split",
+    Window => "window",
+    Detached => "detached",
+});
+
+/// Split orientation in Rex `session.new_split`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitDirection {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+define_enum!(SplitDirection, "split_direction", {
+    Horizontal => "horizontal",
+    Vertical => "vertical",
+});
+
+/// Which side of the anchor a Rex split places the new block on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitSide {
+    Before,
+    #[default]
+    After,
+}
+
+define_enum!(SplitSide, "split_side", {
+    Before => "before",
+    After => "after",
 });
 
 /// Outcome of a single message delivery attempt.

@@ -240,3 +240,79 @@ fn kill_after_start_write_marks_unknown_and_never_respawns() {
     let notices: Value = serde_json::from_str(&out).expect("notices json");
     assert_eq!(notices["notices"][0]["kind"], "operation_unknown");
 }
+
+#[test]
+fn kill_after_rename_write_recovers_and_commits_new_name_from_rex() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let init = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    init.wait_socket_ready();
+    assert!(
+        run_crest(
+            &init,
+            &[
+                ("REX_SESSION", "session:main"),
+                ("REX_BLOCK", "block:worker"),
+            ],
+            &["adopt", "--name", "worker"],
+        )
+        .0
+    );
+    drop(init);
+
+    let fault_sock = dir.path().join("fault.sock");
+    let fault_listener = UnixListener::bind(&fault_sock).expect("bind fault sock");
+    let mut daemon = DaemonProcess::spawn(
+        dir.path(),
+        &rex_sock,
+        40,
+        200,
+        Some("daemon_bound,rename_after_write_before_response"),
+        Some(&fault_sock),
+    );
+    release_fault(accept_fault(&fault_listener, "daemon_bound"));
+
+    let sock_copy = daemon.socket_path.clone();
+    let receipt_copy = daemon.receipt_path.clone();
+    let cli_thread = thread::spawn(move || {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_crest"))
+            .arg("--socket")
+            .arg(&sock_copy)
+            .env("CREST_RECEIPT_PATH", &receipt_copy)
+            .args(["rename", "worker", "--name", "worker-renamed"])
+            .output()
+            .expect("run crest rename");
+        out.status.success()
+    });
+
+    let _paused = accept_fault(&fault_listener, "rename_after_write_before_response");
+    for _ in 0..50 {
+        if rex.block_label("block:worker").as_deref() == Some("worker-renamed") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        rex.block_label("block:worker").as_deref(),
+        Some("worker-renamed")
+    );
+    daemon.child.kill().expect("sigkill crestd");
+    let _ = daemon.child.wait();
+    assert!(!cli_thread.join().expect("join cli"));
+
+    let daemon2 = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon2.wait_socket_ready();
+
+    // `who` reconciles against Rex and completes the pending rename cleanly without losing the agent.
+    let (ok, out, err) = run_crest(&daemon2, &[], &["who"]);
+    assert!(ok, "who failed: {err}");
+    let who: Value = serde_json::from_str(&out).expect("who json");
+    let agents = who["agents"].as_array().expect("agents");
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0]["public_name"], "worker-renamed");
+    assert_eq!(agents[0]["incarnation_state"], "ready");
+}

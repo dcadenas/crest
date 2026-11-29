@@ -1,8 +1,8 @@
 # Crest Specification
 
-Status: Normative contract (Phase 1)
+Status: Normative contract (Phase 2)
 
-**Crest** is a durable inter-agent coordination layer for interactive coding agents managed by Superlogical's **Rex** terminal multiplexer (`rex.control.v1`, API revision 18).
+**Crest** is a durable inter-agent coordination layer for interactive coding agents managed by Superlogical's **Rex** terminal multiplexer (`rex.control.v1`, API revisions `18..=24`).
 
 ## Normative Language
 
@@ -34,7 +34,7 @@ Crest **MUST** provide:
 8. Direct integration with Rex's `rex.control.v1` WebSocket-over-Unix-socket protocol (API revision 18).
 9. Deterministic `SIGKILL` fault-injection tests proving intent-before-effect and non-resend invariants.
 
-## Non-Goals (Phase 1)
+## Non-Goals
 
 Crest **MUST NOT**:
 
@@ -42,7 +42,6 @@ Crest **MUST NOT**:
 - Infer task completion from OSC 7501 `idle`, `done`, `blocked`, or terminal text scraping.
 - Put `"env"` in Rex's `com.superlogical.terminal.shell` launch options (Rex API rev 18 rejects unknown option keys with `additionalProperties: false`).
 - Resend `submitted`, `accepted`, `queued`, or `unknown` deliveries automatically.
-- Implement `renew`, pull-delivery inboxes (`inbox.claim`), or repeating cron schedules in Phase 1 (tracked in [docs/open-questions.md](docs/open-questions.md)).
 
 ## Authority Boundaries
 
@@ -67,17 +66,24 @@ All Crest domain IDs (`AgentId`, `IncarnationId`, `OperationId`, `MessageId`, `D
 
 Public aliases **MUST** satisfy `^[a-z][a-z0-9_-]{0,31}$` (lowercase ASCII start, length 1..=32, lowercase alphanumeric plus `-` and `_`).
 
-### Seat Model and Identity Continuity
+### Seat Model, Lifecycle, and Identity Continuity
 
 1. A live incarnation seat is `(rex_session_id, rex_block_id)`.
-2. Only one `Ready` (or `Starting`) incarnation **MAY** hold a given public alias or a given `(rex_session_id, rex_block_id)` seat at a time.
+2. Only one `Ready` incarnation **MAY** hold a given public alias or a given `(rex_session_id, rex_block_id)` seat at a time. At most one `Starting` incarnation **MAY** hold a given `(rex_session_id, rex_block_id)` seat at a time; during `handoff`, a `Starting` replacement **MAY** coexist with its targeted `Ready` predecessor until `commit_launch_ready` atomically promotes the replacement and marks the predecessor `superseded`.
 3. A `Ready` seat's Rex block label **MUST** project Crest's public alias:
    - If the live Rex block label is empty or Rex's default label (`shell`, `sh`, `bash`, `zsh`, `fish`, `Terminal`, or `Block <hex>`), Crest **MUST** repair it via `session.set_block_label`.
    - If the live Rex block label is a different non-default string, Crest **MUST** fail closed rather than overwriting user/external ownership.
 4. Starting or adopting an existing logical agent's public alias when no live `Ready`/`Starting` incarnation holds it:
-   - If the requested `home_cwd` matches the logical agent's recorded `home_cwd`, Crest **MUST** continue that `AgentId` with a new `IncarnationId`, preserving its open obligations.
+   - If the requested `home_cwd` matches the logical agent's recorded `home_cwd` (and `--logical-id` matches if supplied), Crest **MUST** continue that `AgentId` with a new `IncarnationId`, preserving its open obligations.
    - If `home_cwd` differs, Crest **MUST** refuse with an explicit conflict error.
-5. `crest session-report` records `(backend_kind, native_session_id)` onto the `Ready` incarnation bound to `(rex_session_id, rex_block_id)` so `crest whoami --session <id>` resolves unambiguously.
+5. `start` supports Rex-native placement (`split`, `window`, `detached`, with `--split-direction`, `--split-side`, `--anchor-block`, `--window-id`, `--window-label`, `--ratio`, `--focus`), parent linkage (`--parentless`, `--parent-id`), requested attribution (`--requested-model`, `--requested-provider`, `--requested-effort`), pre-authorized workspace trust (via `workspace_trust` unless disabled), and an atomic initial message (`--tell`/`--ask`, with optional `--settle-ms` wait before initial delivery).
+6. `handoff` starts a replacement incarnation for a `Ready` target agent (optionally via `--replace`), superseding the predecessor cleanly upon readiness.
+7. `rename` validates the new public alias grammar, fails closed if the new alias is held live, persists `pending_rename_name` before invoking Rex `session.set_block_label`, and reconciles cleanly across crashes (`recover` commits or clears `pending_rename_name` from the live Rex block label).
+8. `retire` defaults to soft-retirement (`--close-block` closes the Rex block via `block.close`); both mark the `Ready` incarnation `retired` and orphan open/in-progress obligations owed by that agent.
+9. `crest session-report` records `(backend_kind, native_session_id)` onto the `Ready` incarnation bound to `(rex_session_id, rex_block_id)` so `crest whoami --session <id>` resolves unambiguously.
+10. `who`, `name-info`, `attribution`, and `report` expose live vs durable agent bindings, parent/attribution metadata, active obligation counts, notices, and historical states (`--agent-id`, `--incarnation-id`, `--history`, `--resolve`, `--refresh`, `--live`, `--active`).
+11. `crest notice` persists durable `operator_notices` (`--kind`, `--agent`, `--message-id`, etc.).
+12. `crestd` executes all blocking Rex RPCs and readiness polling off the main NDJSON accept/tick thread (`rex_exec.rs`) so slow blocks never starve concurrent client requests.
 
 ## Delivery Semantics & Interactive-Pane Safety
 
@@ -117,11 +123,13 @@ Machine-to-daemon RPC stays strict NDJSON. Terminal-injected envelopes escape `&
 ## Obligations & Reminders
 
 1. `tell` creates no obligation.
-2. `ask` creates an `Obligation` in state `open` (`owing_agent_id`, `waiting_agent_id`, `ask_message_id`). Default reminder cadence is `45m` (`2_700_000` ms), configurable via `--remind-after-ms` or disabled via `--no-remind`.
+2. `ask` creates an `Obligation` in state `open` (`owing_agent_id`, `waiting_agent_id`, `ask_message_id`). Default reminder cadence is `45m` (`2_700_000` ms), configurable via `--remind-after-ms` or disabled via `--no-remind`, armed once initial delivery commits `accepted`.
 3. `reply --progress` transitions `open → in_progress` when accepted, leaving the obligation open.
 4. `reply --final` transitions `open | in_progress → resolved` **only** when the reply delivery commits `accepted`. Only the owing agent **MAY** reply.
-5. `cancel <ask-id> --reason <text>` **MAY** be invoked by either the waiting or owing agent on a non-terminal obligation, transitioning it to `cancelled` and queuing a `<crest-system cancellation …>` notice to the counterparty.
-6. Retiring an agent closes its Rex block (`block.close`), transitions its `Ready` incarnation to `ended`, and transitions open/in-progress obligations it owed to `orphaned`.
+5. Due reminders **MUST** be idle-gated: `crestd` dispatches a reminder only when the owing block's root OSC 7501 status is `idle`, `done`, or unavailable.
+6. `reminder-snooze <ask-id> (--for DUR | --ms N | --until-ms TS)` **MAY** only be invoked by the owing agent. `reminder-interval <ask-id> --every DUR` **MAY** only be invoked by the owing agent to **increase** the reminder interval (decreasing is refused with `interval_decrease_refused`). `reminder-disable <ask-id>` **MAY** be invoked by either participant.
+7. `cancel <ask-id> --reason <text>` **MAY** be invoked by either the waiting or owing agent on a non-terminal obligation, transitioning it to `cancelled` and queuing a `<crest-system cancellation …>` notice to the counterparty (and recording unseen cancellation surfacing for offline participants on `pending --mine`).
+8. Retiring an agent (`retire`, with optional `--close-block`) transitions its `Ready` incarnation to `retired` and transitions open/in-progress obligations it owed to `orphaned`. Active obligations whose owing agent has no live seat after `--ask-orphan-grace-ms` are likewise orphaned. Dead agents past `--archive-grace-ms` with no active obligations/notices are archived.
 
 ## Crash Recovery & Idempotency
 

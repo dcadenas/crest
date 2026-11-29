@@ -46,13 +46,8 @@ fn parse_cli(
     args: impl IntoIterator<Item = String>,
     paths: CrestPaths,
 ) -> Result<ParsedAction, String> {
-    let mut config = DaemonConfig {
-        socket_path: paths.socket_path,
-        db_path: paths.db_path,
-        rex_socket_path: paths.rex_socket_path,
-        tick_interval: Duration::from_millis(100),
-        observe_timeout: Duration::from_millis(500),
-    };
+    let mut config =
+        DaemonConfig::with_defaults(paths.socket_path, paths.db_path, paths.rex_socket_path);
     let mut migrate_only = false;
     let mut rex_wait_ms: u64 = 0;
 
@@ -104,6 +99,25 @@ fn parse_cli(
                 rex_wait_ms = raw
                     .parse::<u64>()
                     .map_err(|_| "--rex-wait-ms requires an integer >= 0".to_string())?;
+            }
+            "--ask-orphan-grace-ms" => {
+                let raw = iter.next().ok_or_else(|| {
+                    "--ask-orphan-grace-ms requires a positive integer".to_string()
+                })?;
+                let ms = raw.parse::<u64>().ok().filter(|v| *v > 0).ok_or_else(|| {
+                    "--ask-orphan-grace-ms requires a positive integer".to_string()
+                })?;
+                config.ask_orphan_grace = Duration::from_millis(ms);
+            }
+            "--archive-grace-ms" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--archive-grace-ms requires a positive integer".to_string())?;
+                let ms =
+                    raw.parse::<u64>().ok().filter(|v| *v > 0).ok_or_else(|| {
+                        "--archive-grace-ms requires a positive integer".to_string()
+                    })?;
+                config.archive_grace = Duration::from_millis(ms);
             }
             "--migrate-only" => migrate_only = true,
             "--version" | "-V" => return Ok(ParsedAction::Version),
@@ -164,7 +178,7 @@ fn main() -> ExitCode {
         }
         ParsedAction::Help => {
             println!(
-                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--migrate-only]"
+                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--ask-orphan-grace-ms MS] [--archive-grace-ms MS] [--migrate-only]"
             );
             return ExitCode::SUCCESS;
         }

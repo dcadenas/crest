@@ -15,14 +15,15 @@ systemctl --user cat crestd.service
 
 ## Schema facts
 
-All timestamps in `migrations/001_initial.sql` are Unix epoch **milliseconds**. Render locally with `datetime(<col>/1000, 'unixepoch', 'localtime')`.
+All timestamps in `migrations/001_*.sql`+ are Unix epoch **milliseconds**. Render locally with `datetime(<col>/1000, 'unixepoch', 'localtime')`.
 
-- `agents`: `id`, `public_name`, `home_cwd`, `parent_agent_id`, `created_at_ms`.
-- `incarnations`: `id`, `agent_id`, `rex_session_id`, `rex_block_id`, `backend_kind`, `native_session_id`, `state` (`starting`, `ready`, `ended`, `failed`, `unknown`), `start_operation_id`, `started_at_ms`, `ended_at_ms`.
-- `operations`: `id`, `kind` (`start`, `adopt`, `retire`), `agent_id`, `incarnation_id`, `idempotency_key`, `outcome` (`declared`, `submitted`, `accepted`, `rejected`, `failed`, `unknown`), `detail_json`, `response_json`, `created_at_ms`, `updated_at_ms`.
+- `agents`: `id`, `public_name`, `home_cwd`, `parent_agent_id`, `parentless`, `delivery_transport` (`rex_prompt`, `socket_inbox`), `archived_at_ms`, `created_at_ms`.
+- `incarnations`: `id`, `agent_id`, `rex_session_id`, `rex_block_id`, `backend_kind`, `native_session_id`, `native_session_updated_at_ms`, `pending_rename_name`, `backend_args_json`, `requested_model`, `requested_provider`, `requested_effort`, `supersedes_incarnation_id`, `state` (`starting`, `ready`, `retiring`, `retired`, `lost`, `superseded`, `failed`, `unknown`), `start_operation_id`, `started_at_ms`, `ended_at_ms`.
+- `operations`: `id`, `kind` (`start`, `adopt`, `retire`, `rename`, `handoff`, `prompt`), `agent_id`, `incarnation_id`, `idempotency_key`, `outcome` (`declared`, `submitted`, `accepted`, `succeeded`, `rejected`, `failed`, `superseded`, `unknown`), `intent_json`, `detail_json`, `response_json`, `created_at_ms`, `updated_at_ms`.
 - `messages`: `id`, `kind` (`tell`, `ask`, `progress_reply`, `final_reply`, `reminder`, `system_cancellation`), `sender_agent_id`, `recipient_agent_id`, `reply_to_message_id`, `body`, `envelope_text`, `idempotency_key`, `created_at_ms`.
-- `obligations`: `id`, `ask_message_id`, `waiting_agent_id`, `owing_agent_id`, `state` (`open`, `in_progress`, `resolved`, `cancelled`, `orphaned`), `resolving_message_id`, `cancelled_by_agent_id`, `cancellation_reason`, `remind_interval_ms`, `next_reminder_at_ms`, `reminders_disabled`, `created_at_ms`, `last_activity_at_ms`.
+- `obligations`: `id`, `ask_message_id`, `waiting_agent_id`, `owing_agent_id`, `state` (`open`, `in_progress`, `resolved`, `cancelled`, `orphaned`), `resolving_message_id`, `cancelled_by_agent_id`, `cancellation_reason`, `remind_interval_ms`, `next_reminder_at_ms`, `snooze_until_ms`, `reminders_disabled`, `absent_since_ms`, `cancelled_waiting_surfaced`, `cancelled_owing_surfaced`, `reply_delivery` (`inject`, `pull`), `created_at_ms`, `last_activity_at_ms`.
 - `deliveries`: `id`, `message_id`, `target_agent_id`, `target_incarnation_id`, `outcome` (`queued`, `submitted`, `accepted`, `failed`, `unknown`), `submission_evidence` (`unchecked`, `observed`, `stalled`, `unobserved`), `hold_reason`, `error_message`, `created_at_ms`, `updated_at_ms`.
+- `idempotency_records`: `idempotency_key`, `method`, `response_json`, `outcome`, `fingerprint`, `created_at_ms`.
 - `operator_notices`: `id`, `kind`, `agent_id`, `incarnation_id`, `message_id`, `delivery_id`, `operation_id`, `summary`, `created_at_ms`.
 
 ## Queries that settle most reports

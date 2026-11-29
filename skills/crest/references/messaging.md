@@ -58,7 +58,7 @@ Contents: [Method details](#method-details); [Delivery outcomes and holds](#deli
   crest ask-info 5
   ```
 
-- `pending`: list open and `in_progress` obligations in creation order:
+- `pending`: list open and `in_progress` obligations in creation order (with `pending --mine` also surfacing and clearing any once-only `unseen_cancellations` that happened while you had no live seat):
 
   ```sh
   crest pending
@@ -81,8 +81,11 @@ Keep one `--idempotency-key KEY` per logical mutating call (`start`, `adopt`, `t
 
 ## Reminders and cancellation
 
-- `reminder-snooze <ask-id> (--for DUR | --ms N)`: owing agent only. Pushes `next_reminder_at_ms` forward (compact durations like `30s`, `15m`, `2h`) and re-enables reminders if previously disabled. Does not clear a reminder already dispatched.
+Reminders only fire when a fresh Rex check observes that the owing block's root OSC 7501 status is `idle`, `done`, or unavailable (never interrupting `working` or `blocked`).
+
+- `reminder-snooze <ask-id> (--for DUR | --until-ms MS)`: owing agent only. Pushes `next_reminder_at_ms` forward (compact durations like `30s`, `15m`, `2h`, or absolute epoch milliseconds) and re-enables reminders if previously disabled. Does not clear a reminder already dispatched.
+- `reminder-interval <ask-id> --every DUR`: owing agent only. Strictly increases `remind_interval_ms` and schedules the next reminder no earlier than the new interval from now (decreasing is refused with `interval_decrease_refused`).
 - `reminder-disable <ask-id>`: owing or waiting participant. Permanently stops scheduled reminders for that ask.
-- `cancel <ask-id> --reason TEXT`: owing or waiting participant. Marks the obligation `cancelled`, stops reminders, and delivers `<crest-system cancellation …>` to the counterparty if that counterparty still has a `ready` binding:
+- `cancel <ask-id> --reason TEXT`: owing or waiting participant. Marks the obligation `cancelled`, stops reminders, and delivers `<crest-system cancellation …>` to the counterparty if that counterparty still has a `ready` binding (otherwise surfaces once in `pending --mine` → `unseen_cancellations`):
   - Waiting agent cancels -> owing agent receives `<crest-system cancellation owing=… cancelled-ask=ID>`. Stop working; no reply is owed.
   - Owing agent cancels -> waiting agent receives `<crest-system cancellation waiting=… cancelled-ask=ID>`. Stop waiting for an answer from that agent.

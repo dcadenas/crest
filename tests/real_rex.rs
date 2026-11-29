@@ -298,10 +298,91 @@ fn real_rex_adopt_start_ask_reply_and_retire() {
         "coordinator capture did not show reply: {coord_screen:?}"
     );
 
-    let _retired = run_json(&daemon, &[], &["retire", "worker"]);
+    let _retired = run_json(&daemon, &[], &["retire", "worker", "--close-block"]);
     let remaining = rex.list_blocks(&sess);
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0]["block_id"], coord_blk);
+}
+
+#[test]
+fn real_rex_placement_and_soft_retire() {
+    let Some(rex_bin) = find_rex_binary() else {
+        return;
+    };
+    let dir = tempdir().expect("tempdir");
+    let rex = RealRexServer::start(dir.path(), rex_bin);
+    let (sess, coord_blk) = rex.new_shell_session("main");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex.socket_path, 40, 150, None, None);
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", sess.as_str()),
+        ("REX_BLOCK", coord_blk.as_str()),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coordinator"]);
+
+    let cwd_str = dir.path().to_string_lossy().into_owned();
+    let vsplit = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "start",
+            "--name",
+            "vworker",
+            "--cwd",
+            &cwd_str,
+            "--backend",
+            "sh",
+            "--placement",
+            "split",
+            "--split-direction",
+            "vertical",
+            "--arg",
+            "-i",
+        ],
+    );
+    let v_blk = vsplit["rex_block_id"].as_str().expect("v_blk").to_string();
+    assert_eq!(rex.list_blocks(&sess).len(), 2);
+
+    let soft_ret = run_json(&daemon, &[], &["retire", "vworker"]);
+    assert_eq!(soft_ret["state"], "retired");
+    assert_eq!(soft_ret["closed_block"], false);
+    assert_eq!(rex.list_blocks(&sess).len(), 2);
+
+    let win = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "start",
+            "--name",
+            "winworker",
+            "--cwd",
+            &cwd_str,
+            "--backend",
+            "sh",
+            "--placement",
+            "window",
+            "--window-label",
+            "extra",
+            "--arg",
+            "-i",
+        ],
+    );
+    let w_blk = win["rex_block_id"].as_str().expect("w_blk").to_string();
+    assert_eq!(rex.list_blocks(&sess).len(), 3);
+    assert!(
+        rex.list_blocks(&sess)
+            .iter()
+            .any(|b| b["block_id"] == v_blk)
+    );
+    assert!(
+        rex.list_blocks(&sess)
+            .iter()
+            .any(|b| b["block_id"] == w_blk)
+    );
+    let _ = run_json(&daemon, &[], &["retire", "winworker", "--close-block"]);
+    assert_eq!(rex.list_blocks(&sess).len(), 2);
 }
 
 #[test]

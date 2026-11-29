@@ -352,10 +352,302 @@ fn stalled_submission_reminders_snooze_and_cancel() {
         "worker should receive cancellation notice"
     );
 
-    // Retire worker closes Rex block.
-    let (ok, _, err) = run_crest(&daemon, &[], &["retire", "worker"]);
+    // Retire worker --close-block closes Rex block.
+    let (ok, _, err) = run_crest(&daemon, &[], &["retire", "worker", "--close-block"]);
     assert!(ok, "retire failed: {err}");
     assert!(!rex.block_exists("block:worker"));
+}
+
+#[test]
+fn start_initial_ask_attribution_handoff_rename_and_soft_retire() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let _ = run_json(
+        &daemon,
+        &coord_env,
+        &["adopt", "--name", "coord", "--parentless"],
+    );
+
+    // Start with --ask, --settle-ms, --requested-* attribution, and --placement detached.
+    let started = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "start",
+            "--name",
+            "worker",
+            "--cwd",
+            "/tmp/repo",
+            "--backend",
+            "codex",
+            "--placement",
+            "detached",
+            "--requested-model",
+            "gpt-5",
+            "--requested-provider",
+            "openai",
+            "--requested-effort",
+            "high",
+            "--ask",
+            "--body",
+            "initial task",
+            "--no-remind",
+            "--settle-ms",
+            "40",
+            "--",
+            "--model",
+            "gpt-5",
+        ],
+    );
+    assert_eq!(started["start_outcome"], "succeeded");
+    assert_eq!(started["initial_message"]["outcome"], "accepted");
+    let worker_blk = started["rex_block_id"].as_str().expect("blk").to_string();
+    let worker_inc = started["incarnation_id"].as_i64().expect("inc");
+    let worker_agent = started["agent_id"].as_i64().expect("agent");
+
+    let attr = run_json(
+        &daemon,
+        &[],
+        &["attribution", "--incarnation-id", &worker_inc.to_string()],
+    );
+    assert_eq!(attr["requested"]["model"], "gpt-5");
+    assert_eq!(attr["requested"]["provider"], "openai");
+    assert_eq!(attr["requested"]["effort"], "high");
+    assert_eq!(
+        attr["requested_backend_args"],
+        serde_json::json!(["--model", "gpt-5"])
+    );
+
+    // Rename keeps incarnation_id unchanged and updates Rex block label.
+    let renamed = run_json(&daemon, &[], &["rename", "worker", "--name", "worker-v2"]);
+    assert_eq!(renamed["public_name"], "worker-v2");
+    assert_eq!(renamed["incarnation_id"], worker_inc);
+    assert_eq!(rex.block_label(&worker_blk).as_deref(), Some("worker-v2"));
+
+    let by_blk = run_json(&daemon, &[], &["who", "--rex-block", &worker_blk]);
+    assert_eq!(by_blk["public_name"], "worker-v2");
+    let hist = run_json(&daemon, &[], &["who", "worker-v2", "--history"]);
+    assert_eq!(hist["claimants"].as_array().expect("c").len(), 1);
+    let resolved = run_json(&daemon, &[], &["who", "worker-v2", "--resolve"]);
+    assert_eq!(resolved["selection_reason"], "unique_addressable");
+
+    // Handoff replaces Ready incarnation by alias and supersedes the old one.
+    let handed = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "handoff",
+            "--replace",
+            "worker-v2",
+            "--cwd",
+            "/tmp/repo",
+            "--backend",
+            "claude",
+        ],
+    );
+    assert_eq!(handed["agent_id"], worker_agent);
+    assert_ne!(handed["incarnation_id"], worker_inc);
+
+    let report = run_json(&daemon, &[], &["report", "--live", "--active"]);
+    assert_eq!(report["agents"].as_array().expect("agents").len(), 2);
+
+    // Soft retire ends incarnation without closing Rex block.
+    let new_blk = handed["rex_block_id"].as_str().expect("blk").to_string();
+    let soft = run_json(&daemon, &[], &["retire", "worker-v2"]);
+    assert_eq!(soft["state"], "retired");
+    assert_eq!(soft["closed_block"], false);
+    assert!(rex.block_exists(&new_blk));
+
+    // Notice creation + name-info.
+    let note = run_json(&daemon, &coord_env, &["notice", "--body", "manual check"]);
+    assert_eq!(note["kind"], "operator");
+    let ni = run_json(&daemon, &[], &["name-info", "worker-v2"]);
+    assert_eq!(ni["claimants"][0]["has_ready_incarnation"], false);
+}
+
+#[test]
+fn idle_gated_reminder_interval_and_unseen_cancellation() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:old", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 150, None, None);
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let old_env = [("REX_SESSION", "session:main"), ("REX_BLOCK", "block:old")];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coord"]);
+    let _ = run_json(&daemon, &old_env, &["adopt", "--name", "reusable"]);
+
+    let ask = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "ask",
+            "reusable",
+            "--body",
+            "idle check",
+            "--remind-after-ms",
+            "80",
+        ],
+    );
+    let ask_id = ask["message_id"].as_i64().expect("id").to_string();
+
+    // Decrease interval must fail; increase must succeed.
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &old_env,
+        &["reminder-interval", &ask_id, "--every", "40ms"],
+    );
+    assert!(!ok && err.contains("interval_decrease_refused"), "{err}");
+
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &old_env,
+        &["reminder-interval", &ask_id, "--every", "120ms"],
+    );
+    assert!(ok, "increasing interval should succeed: {err}");
+
+    // While block:old is working, reminder must NOT be injected!
+    rex.set_osc_status("block:old", "working", None, true);
+    thread::sleep(Duration::from_millis(220));
+    assert!(
+        !rex.pastes("block:old")
+            .iter()
+            .any(|p| p.contains("<crest-reminder")),
+        "working block must not receive reminder"
+    );
+
+    // Return to idle -> reminder fires on tick!
+    rex.set_osc_status("block:old", "idle", None, true);
+    let mut reminded = false;
+    for _ in 0..30 {
+        if rex
+            .pastes("block:old")
+            .iter()
+            .any(|p| p.contains("<crest-reminder"))
+        {
+            reminded = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(reminded, "idle block should receive due reminder");
+
+    // Soft-retire reusable (orphans open ask) -> re-adopt -> unseen cancellation surfaces on pending!
+    let _ = run_json(&daemon, &[], &["retire", "reusable"]);
+    let _ = run_json(&daemon, &old_env, &["adopt", "--name", "reusable"]);
+    let pending = run_json(&daemon, &old_env, &["pending", "--mine"]);
+    assert_eq!(
+        pending["unseen_cancellations"]
+            .as_array()
+            .expect("uc")
+            .len(),
+        1
+    );
+    let pending2 = run_json(&daemon, &old_env, &["pending", "--mine"]);
+    assert_eq!(
+        pending2["unseen_cancellations"]
+            .as_array()
+            .expect("uc2")
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn ask_absence_orphans_after_grace() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let socket_path = dir.path().join("crest.sock");
+    let db_path = dir.path().join("crest.sqlite3");
+    let receipt_path = dir.path().join("last-response.ndjson");
+    let child = Command::new(env!("CARGO_BIN_EXE_crestd"))
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--rex-socket")
+        .arg(&rex_sock)
+        .arg("--tick-ms")
+        .arg("40")
+        .arg("--observe-ms")
+        .arg("100")
+        .arg("--ask-orphan-grace-ms")
+        .arg("120")
+        .env("CREST_DISABLE_WORKSPACE_TRUST", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn crestd");
+    let daemon = DaemonProcess {
+        child,
+        socket_path,
+        db_path,
+        rex_socket_path: rex_sock,
+        receipt_path,
+    };
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coord"]);
+    let _ = run_json(
+        &daemon,
+        &[
+            ("REX_SESSION", "session:main"),
+            ("REX_BLOCK", "block:worker"),
+        ],
+        &["adopt", "--name", "worker"],
+    );
+    let ask = run_json(
+        &daemon,
+        &coord_env,
+        &["ask", "worker", "--body", "orphan me"],
+    );
+    let ask_id = ask["message_id"].as_i64().expect("id").to_string();
+
+    // Soft-retire worker? Wait: soft-retire already orphans owed obligations immediately.
+    // To test absence-grace orphaning, close coord (the waiting party!) or lose a block in Rex.
+    let _ = run_json(&daemon, &[], &["retire", "coord"]);
+
+    let mut orphaned = false;
+    for _ in 0..30 {
+        let info = run_json(&daemon, &[], &["ask-info", &ask_id]);
+        if info["state"] == "orphaned" {
+            orphaned = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        orphaned,
+        "ask with absent waiting party should orphan after grace"
+    );
 }
 
 #[test]

@@ -35,8 +35,10 @@ Crest enforces a strict **authority split**: **Rex** is the sole authority for l
 - `src/name.rs` — Crest public alias grammar (`^[a-z][a-z0-9_-]{0,31}$`), working-directory alias derivation, and default Rex block label detection (`""`, `"terminal"`, `"shell"`, `"untitled"`, etc.).
 - `src/paths.rs` — XDG/platform paths (`crest.sock`, `crest.sqlite3`, `last-response.ndjson`, Rex `server.sock`) and ambient `$REX_SESSION` / `$REX_BLOCK`.
 - `src/envelope.rs` — Escaped `<crest …>`, `<crest-reminder …>`, and `<crest-system …>` terminal envelopes (`<`, `>`, `&` XML-escaped).
-- `src/rex.rs` — Typed synchronous WebSocket-over-Unix-socket client for `rex.control.v1` (API revisions `18..=24`). Calls `session.attach` per connection before session-scoped RPCs (`ensure_attached`), omits `"env"` from `com.superlogical.terminal.shell` launch options (`additionalProperties: false`), and polls OSC 7501 `program_status`.
-- `src/store.rs` & `migrations/001_initial.sql` — SQLite WAL durable state, idempotency, obligations, recovery, and operator notices.
+- `src/rex.rs` — Typed synchronous WebSocket-over-Unix-socket client for `rex.control.v1` (API revisions `18..=24`). Calls `session.attach` per connection before session-scoped RPCs (`ensure_attached`), omits `"env"` from `com.superlogical.terminal.shell` launch options (`additionalProperties: false`), supports split/window/detached placement, and polls OSC 7501 `program_status`.
+- `src/rex_exec.rs` — Off-thread bounded Rex RPC executor with `Snapshot` (coalesced), `Session`, and `Block` lanes so `crestd` never stalls its accept/tick loop on slow Rex RPCs.
+- `src/workspace_trust.rs` — Per-backend workspace trust pre-authorization (`claude`, `codex`, `agy`, `pi`).
+- `src/store.rs` & `migrations/001_*.sql`..`002_*.sql` — SQLite WAL durable state, idempotency, obligations, recovery, and operator notices.
 - `src/service.rs` — `CrestService` coordinating intent-before-effect ordering across `Store` and `RexClient`.
 - `src/daemon.rs` & `src/bin/crestd.rs` — Foreground NDJSON daemon: opens and recovers the store *before* binding the Unix socket, then serves a non-blocking accept loop with `tick()` delivery draining and reminder sweeps.
 - `src/cli.rs` & `src/bin/crest.rs` — CLI client, atomic receipt persistence (`last-response.ndjson`), and `crest --skill`.
@@ -61,7 +63,7 @@ Crest enforces a strict **authority split**: **Rex** is the sole authority for l
 
 ## Fault-Injection & Live Tests
 
-`tests/process_kill_faults.rs` spawns real `crestd` subprocesses, pauses deterministically over `CREST_TEST_FAULT_SOCKET` against a `FakeRexServer`, and sends `SIGKILL`. Registered fault points live in `src/daemon.rs` (`daemon_bound`), `src/service.rs` (`start_after_response_before_commit`, `deliver_before_write`), and `src/rex.rs` (`start_before_write`, `start_after_write_before_response`, `retire_before_write`, `retire_after_write_before_response`, `deliver_after_paste_before_enter`, `deliver_after_write_before_commit`). When adding a mutating Rex RPC, add matching fault points and kill tests. See [docs/testing.md](docs/testing.md).
+`tests/process_kill_faults.rs` spawns real `crestd` subprocesses, pauses deterministically over `CREST_TEST_FAULT_SOCKET` against a `FakeRexServer`, and sends `SIGKILL`. Registered fault points live in `src/daemon.rs` (`daemon_bound`), `src/service.rs` (`start_after_response_before_commit`, `deliver_before_write`), and `src/rex.rs` (`start_before_write`, `start_after_write_before_response`, `retire_before_write`, `retire_after_write_before_response`, `rename_before_write`, `rename_after_write_before_response`, `deliver_after_paste_before_enter`, `deliver_after_write_before_commit`). When adding a mutating Rex RPC, add matching fault points and kill tests. See [docs/testing.md](docs/testing.md).
 
 ## Skills
 
