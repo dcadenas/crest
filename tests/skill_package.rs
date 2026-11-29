@@ -36,6 +36,8 @@ fn skill_flag_matches_canonical_skill_markdown_byte_for_byte() {
         "crest attribution",
         "crest report",
         "crest tell",
+        "crest schedules",
+        "crest schedule-cancel",
         "crest ask",
         "crest reply",
         "crest ask-info",

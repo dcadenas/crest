@@ -38,7 +38,8 @@ Crest enforces a strict **authority split**: **Rex** is the sole authority for l
 - `src/rex.rs` — Typed synchronous WebSocket-over-Unix-socket client for `rex.control.v1` (API revisions `18..=24`). Calls `session.attach` per connection before session-scoped RPCs (`ensure_attached`), omits `"env"` from `com.superlogical.terminal.shell` launch options (`additionalProperties: false`), supports split/window/detached placement, and polls OSC 7501 `program_status`.
 - `src/rex_exec.rs` — Off-thread bounded Rex RPC executor with `Snapshot` (coalesced), `Session`, and `Block` lanes so `crestd` never stalls its accept/tick loop on slow Rex RPCs.
 - `src/workspace_trust.rs` — Per-backend workspace trust pre-authorization (`claude`, `codex`, `agy`, `pi`).
-- `src/store.rs` & `migrations/001_*.sql`..`002_*.sql` — SQLite WAL durable state, idempotency, obligations, recovery, and operator notices.
+- `src/store.rs` & `migrations/001_*.sql`..`003_*.sql` — SQLite WAL durable state, idempotency, obligations, schedules, recovery, and operator notices.
+- `src/time.rs` — Zero-dependency RFC 3339 timestamp and compact duration parser.
 - `src/service.rs` — `CrestService` coordinating intent-before-effect ordering across `Store` and `RexClient`.
 - `src/daemon.rs` & `src/bin/crestd.rs` — Foreground NDJSON daemon: opens and recovers the store *before* binding the Unix socket, then serves a non-blocking accept loop with `tick()` delivery draining and reminder sweeps.
 - `src/cli.rs` & `src/bin/crest.rs` — CLI client, atomic receipt persistence (`last-response.ndjson`), and `crest --skill`.

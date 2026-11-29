@@ -6,14 +6,22 @@ Contents: [Method details](#method-details); [Delivery outcomes and holds](#deli
 
 ## Method details
 
-- `tell`: deliver one-way information to `<TARGET>` (alias or `--recipient-id ID`) with no reply obligation:
+- `tell`: deliver one-way information to `<TARGET>` (alias or `--recipient-id ID`) with no reply obligation (optionally delayed or repeating):
 
   ```sh
   crest tell coordinator --file ./update.md
   crest tell --recipient-id 1 --stdin <<'EOF'
   Finished verifying the patch.
   EOF
+  crest tell worker --due-in 15m --body "follow-up"
+  crest tell worker --due-at 2026-12-01T12:00:00Z --body "release window"
+  crest tell worker --every 30m --body "check queue"
+  crest schedules [--agent worker] [--all]
+  crest schedule-cancel <schedule-id> --reason "obsolete"
+  crest schedule-cancel --delivery-id <del-id> --reason "not needed"
   ```
+
+  One-shot delayed tells remain `queued` (`hold_reason = "scheduled"`) until their due timestamp (`now_ms >= scheduled_at_ms`), can be cancelled before first Rex write (`--delivery-id`), and transition to `unknown` (`missed_scheduled_delivery`) if `crestd` was down past their due time. Repeating `tell --every` schedules coalesce missed wall intervals on recovery, skip when a prior materialized delivery is still `queued`/`submitted` (never suppressing after `unknown`), emit at most one `schedule_target_unavailable` notice per unavailable streak, and are cancellable by the requester, target agent, or operator.
 
   Envelope written into the target Rex block:
 

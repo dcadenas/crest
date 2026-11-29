@@ -749,3 +749,237 @@ fn crestd_migrate_only_and_rex_wait_ms() {
         "expected timeout msg: {stderr}"
     );
 }
+
+#[test]
+fn delayed_tell_delivery_and_prewrite_cancel() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 35, 150, None, None);
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coord"]);
+    let _ = run_json(
+        &daemon,
+        &[
+            ("REX_SESSION", "session:main"),
+            ("REX_BLOCK", "block:worker"),
+        ],
+        &["adopt", "--name", "worker"],
+    );
+
+    let delayed = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "tell",
+            "worker",
+            "--due-in",
+            "140ms",
+            "--body",
+            "later hello",
+        ],
+    );
+    assert_eq!(delayed["outcome"], "queued");
+    assert_eq!(delayed["hold_reason"], "scheduled");
+    assert!(rex.pastes("block:worker").is_empty());
+
+    let to_cancel = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "tell",
+            "worker",
+            "--due-in",
+            "250ms",
+            "--body",
+            "never sent",
+        ],
+    );
+    let cancel_del_id = to_cancel["delivery_id"].as_i64().expect("del").to_string();
+    let cancelled_del = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "schedule-cancel",
+            "--delivery-id",
+            &cancel_del_id,
+            "--reason",
+            "obsolete",
+        ],
+    );
+    assert_eq!(cancelled_del["outcome"], "cancelled");
+
+    let mut delivered = false;
+    for _ in 0..30 {
+        if rex
+            .pastes("block:worker")
+            .iter()
+            .any(|p| p.contains("later hello"))
+        {
+            delivered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(delivered, "delayed tell did not drain when due");
+    thread::sleep(Duration::from_millis(260));
+    assert!(
+        !rex.pastes("block:worker")
+            .iter()
+            .any(|p| p.contains("never sent"))
+    );
+}
+
+#[test]
+fn repeating_tell_schedule_list_and_cancel_auth() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+    rex.add_block("session:main", "block:bystander", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 35, 150, None, None);
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let bystander_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:bystander"),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coord"]);
+    let _ = run_json(
+        &daemon,
+        &[
+            ("REX_SESSION", "session:main"),
+            ("REX_BLOCK", "block:worker"),
+        ],
+        &["adopt", "--name", "worker"],
+    );
+    let _ = run_json(&daemon, &bystander_env, &["adopt", "--name", "bystander"]);
+
+    let sched = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "tell",
+            "worker",
+            "--every",
+            "90ms",
+            "--body",
+            "heartbeat ping",
+        ],
+    );
+    let sched_id = sched["schedule_id"].as_i64().expect("sched_id").to_string();
+    let list = run_json(&daemon, &[], &["schedules"]);
+    assert_eq!(list["schedules"].as_array().expect("arr").len(), 1);
+    assert_eq!(list["schedules"][0]["body"], "heartbeat ping");
+
+    let mut heartbeat_seen = false;
+    for _ in 0..30 {
+        if rex
+            .pastes("block:worker")
+            .iter()
+            .any(|p| p.contains("heartbeat ping"))
+        {
+            heartbeat_seen = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(heartbeat_seen, "repeating schedule did not fire");
+
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &bystander_env,
+        &["schedule-cancel", &sched_id, "--reason", "not mine"],
+    );
+    assert!(
+        !ok && err.contains("forbidden"),
+        "bystander must be refused: {err}"
+    );
+
+    let cancelled = run_json(
+        &daemon,
+        &coord_env,
+        &["schedule-cancel", &sched_id, "--reason", "done checking"],
+    );
+    assert_eq!(cancelled["state"], "cancelled");
+}
+
+#[test]
+fn missed_oneshot_schedule_marks_unknown_across_restart() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let mut daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 150, None, None);
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coord"]);
+    let _ = run_json(
+        &daemon,
+        &[
+            ("REX_SESSION", "session:main"),
+            ("REX_BLOCK", "block:worker"),
+        ],
+        &["adopt", "--name", "worker"],
+    );
+
+    let delayed = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "tell",
+            "worker",
+            "--due-in",
+            "120ms",
+            "--body",
+            "missed wake",
+        ],
+    );
+    assert_eq!(delayed["outcome"], "queued");
+
+    // Stop crestd across the due deadline, then restart and wait for recovery.
+    let _ = daemon.child.kill();
+    let _ = daemon.child.wait();
+    let _ = fs::remove_file(&daemon.socket_path);
+    thread::sleep(Duration::from_millis(180));
+
+    let daemon2 = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 150, None, None);
+    daemon2.wait_socket_ready();
+    thread::sleep(Duration::from_millis(120));
+
+    assert!(
+        rex.pastes("block:worker").is_empty(),
+        "missed wake must not inject stale prompt"
+    );
+    let notices = run_json(&daemon2, &[], &["notices"]);
+    assert!(
+        notices["notices"]
+            .as_array()
+            .expect("notices")
+            .iter()
+            .any(|n| n["kind"] == "missed_scheduled_delivery")
+    );
+}

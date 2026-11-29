@@ -11,4 +11,5 @@ pub mod rex_exec;
 pub mod service;
 pub mod store;
 pub mod test_fault;
+pub mod time;
 pub mod workspace_trust;

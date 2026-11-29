@@ -8,8 +8,8 @@ use thiserror::Error;
 
 use crate::domain::{
     AgentId, DeliveryId, DeliveryOutcome, IncarnationId, IncarnationState, MessageId, MessageKind,
-    OperationId, OperationOutcome, PlacementMode, ReplyDelivery, SplitDirection, SplitSide,
-    SubmissionEvidence,
+    OperationId, OperationOutcome, PlacementMode, ReplyDelivery, ScheduleId, SplitDirection,
+    SplitSide, SubmissionEvidence,
 };
 use crate::envelope;
 use crate::name::{aligned_live_name, is_default_rex_label, valid_crest_name};
@@ -17,6 +17,7 @@ use crate::rex::{BlockObservation, PromptInjectionResult, RexError, RexSnapshot,
 use crate::store::{
     AgentRecord, DEFAULT_REMIND_INTERVAL_MS, DeclaredLaunch, IdempotencyCheck, LaunchSpec,
     NewMessageSpec, ObligationRecord, QueuedDelivery, RecoveryReport, Store, StoreError,
+    TellScheduleSpec,
 };
 use crate::test_fault;
 use crate::workspace_trust;
@@ -189,6 +190,13 @@ pub enum PreparedRetire {
         rex_session_id: String,
         rex_block_id: String,
     },
+}
+
+/// Result of preparing a `tell` (`Immediate` vs `Deferred` delayed/scheduled receipt).
+#[derive(Debug)]
+pub enum PreparedTell {
+    Immediate(QueuedDelivery, String),
+    Deferred(Value),
 }
 
 /// Optional queued initial delivery and settle delay returned by `commit_start_ready`.
@@ -369,6 +377,31 @@ struct TellParams {
     #[serde(default)]
     recipient_id: Option<AgentId>,
     body: String,
+    #[serde(default)]
+    due_in_ms: Option<i64>,
+    #[serde(default)]
+    due_at_ms: Option<i64>,
+    #[serde(default)]
+    every_ms: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ScheduleListParams {
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    agent_id: Option<AgentId>,
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScheduleCancelParams {
+    #[serde(default)]
+    schedule_id: Option<ScheduleId>,
+    #[serde(default)]
+    delivery_id: Option<DeliveryId>,
+    reason: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -518,6 +551,7 @@ impl CrestService {
                 | "ask_info"
                 | "pending"
                 | "notices"
+                | "schedule_list"
         )
     }
 
@@ -634,6 +668,10 @@ impl CrestService {
                 Some(self.handle_reminder_disable(&req.caller, &req.params, now_ms))
             }
             "notices" => Some(self.handle_notices(&req.params)),
+            "schedule_list" => Some(self.handle_schedule_list(&req.params)),
+            "schedule_cancel" => {
+                Some(self.handle_schedule_cancel(&req.caller, &req.params, now_ms))
+            }
             "who" | "recover" | "adopt" | "start" | "handoff" | "rename" | "tell" | "ask"
             | "reply" | "cancel" | "retire" => None,
             other => Some(Err(ServiceError::Invalid {
@@ -1470,7 +1508,7 @@ impl CrestService {
         Ok(serde_json::to_value(updated).unwrap_or(Value::Null))
     }
 
-    /// Persist a `tell` message and queued delivery before dispatching Rex I/O.
+    /// Persist a `tell`, delayed one-shot `tell`, or repeating `tell --every` schedule.
     ///
     /// # Errors
     ///
@@ -1479,14 +1517,70 @@ impl CrestService {
         &mut self,
         caller: &CallerContext,
         params: &Value,
+        idempotency_key: Option<&str>,
         now_ms: i64,
-    ) -> Result<(QueuedDelivery, String), ServiceError> {
+    ) -> Result<PreparedTell, ServiceError> {
         let p: TellParams = parse_params(params)?;
+        validate_tell_timing(&p)?;
         let sender = self.resolve_optional_caller(caller)?;
         let sender_name = sender
             .as_ref()
             .map_or_else(|| "operator".to_string(), |a| a.public_name.clone());
         let recipient = self.resolve_target(p.recipient.as_deref(), p.recipient_id)?;
+
+        if let Some(every_ms) = p.every_ms {
+            let first_due = p
+                .due_in_ms
+                .map(|d| now_ms.saturating_add(d))
+                .or(p.due_at_ms)
+                .unwrap_or_else(|| now_ms.saturating_add(every_ms));
+            let sched = self.store.create_tell_schedule(TellScheduleSpec {
+                recipient: &recipient,
+                requester_agent_id: sender.as_ref().map(|a| a.agent_id),
+                body: &p.body,
+                interval_ms: every_ms,
+                next_fire_at_ms: first_due,
+                idempotency_key,
+                now_ms,
+            })?;
+            return Ok(PreparedTell::Deferred(
+                serde_json::to_value(sched).unwrap_or(Value::Null),
+            ));
+        }
+
+        let explicit_due = p
+            .due_in_ms
+            .map(|d| now_ms.saturating_add(d))
+            .or(p.due_at_ms);
+        if let Some(due_ms) = explicit_due
+            && due_ms > now_ms
+        {
+            let queued = self.store.create_delayed_tell(
+                NewMessageSpec {
+                    kind: MessageKind::Tell,
+                    sender_agent_id: sender.as_ref().map(|a| a.agent_id),
+                    recipient: &recipient,
+                    reply_to_message_id: None,
+                    body: &p.body,
+                    remind_interval_ms: None,
+                    reply_delivery: ReplyDelivery::Inject,
+                    now_ms,
+                },
+                due_ms,
+                |msg_id| {
+                    envelope::render_tell(&sender_name, &msg_id.to_string(), &p.body)
+                        .map_err(|e| e.to_string())
+                },
+            )?;
+            return Ok(PreparedTell::Deferred(json!({
+                "message_id": queued.message_id,
+                "delivery_id": queued.delivery_id,
+                "recipient": recipient.public_name,
+                "outcome": "queued",
+                "hold_reason": "scheduled",
+                "scheduled_at_ms": due_ms,
+            })));
+        }
 
         let queued = self.store.create_message_and_delivery(
             NewMessageSpec {
@@ -1505,7 +1599,7 @@ impl CrestService {
             },
         )?;
         let item = self.load_queued_or_err(queued.delivery_id)?;
-        Ok((item, recipient.public_name))
+        Ok(PreparedTell::Immediate(item, recipient.public_name))
     }
 
     /// Persist an `ask` message, obligation, and queued delivery before dispatching Rex I/O.
@@ -2075,13 +2169,22 @@ impl CrestService {
         let _ = self.store.archive_dead_identities(now_ms, grace_ms);
     }
 
-    /// List all currently queued deliveries targeting `Ready` incarnations.
+    /// Evaluate due wall-clock repeating `tell` schedules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite failure.
+    pub fn sweep_due_tell_schedules(&mut self, now_ms: i64) -> Result<usize, ServiceError> {
+        Ok(self.store.sweep_due_tell_schedules(now_ms)?)
+    }
+
+    /// Fetch queued deliveries that are due (`scheduled_at_ms <= now_ms`) and target a `Ready` incarnation.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite failure.
-    pub fn list_queued_deliveries(&self) -> Result<Vec<QueuedDelivery>, StoreError> {
-        self.store.list_queued_deliveries()
+    pub fn list_queued_deliveries(&self, now_ms: i64) -> Result<Vec<QueuedDelivery>, StoreError> {
+        self.store.list_queued_deliveries(now_ms)
     }
 
     /// Look up the public alias for `agent_id` (falling back to `"unknown"`).
@@ -2171,6 +2274,48 @@ impl CrestService {
         let p: AskIdParams = parse_params(params)?;
         let ob = self.store.get_obligation(p.ask_id)?;
         Ok(serde_json::to_value(ob).unwrap_or(Value::Null))
+    }
+
+    fn handle_schedule_list(&self, params: &Value) -> Result<Value, ServiceError> {
+        let p: ScheduleListParams = parse_params_or_default(params)?;
+        if p.agent.is_some() && p.agent_id.is_some() {
+            return Err(ServiceError::Invalid {
+                code: "conflicting_target",
+                message: "specify at most one of --agent or --agent-id".into(),
+            });
+        }
+        let agent_filter = if let Some(name) = p.agent {
+            Some(self.store.resolve_ready_by_name(&name)?.agent_id)
+        } else {
+            p.agent_id
+        };
+        let schedules = self.store.list_schedules(agent_filter, p.all)?;
+        Ok(json!({ "schedules": schedules }))
+    }
+
+    fn handle_schedule_cancel(
+        &mut self,
+        caller: &CallerContext,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        let p: ScheduleCancelParams = parse_params(params)?;
+        let caller_id = self.resolve_optional_caller_id(caller)?;
+        match (p.schedule_id, p.delivery_id) {
+            (Some(sched_id), None) => {
+                let updated = self
+                    .store
+                    .cancel_schedule(sched_id, caller_id, &p.reason, now_ms)?;
+                Ok(serde_json::to_value(updated).unwrap_or(Value::Null))
+            }
+            (None, Some(del_id)) => Ok(self
+                .store
+                .cancel_scheduled_delivery(del_id, caller_id, &p.reason, now_ms)?),
+            _ => Err(ServiceError::Invalid {
+                code: "conflicting_target",
+                message: "specify exactly one of <schedule_id> or --delivery-id".into(),
+            }),
+        }
     }
 
     fn handle_pending(
@@ -2413,6 +2558,34 @@ fn resolve_spawn_placement(
         PlacementMode::Detached => SpawnPlacement::Detached,
     };
     (placement, has_placed_blocks)
+}
+
+fn validate_tell_timing(p: &TellParams) -> Result<(), ServiceError> {
+    if p.due_in_ms.is_some() && p.due_at_ms.is_some() {
+        return Err(ServiceError::Invalid {
+            code: "conflicting_due_flags",
+            message: "specify at most one of --due-in or --due-at/--due-at-ms".into(),
+        });
+    }
+    if p.due_in_ms.is_some_and(|d| d <= 0) {
+        return Err(ServiceError::Invalid {
+            code: "invalid_due",
+            message: "--due-in must be positive".into(),
+        });
+    }
+    if p.due_at_ms.is_some_and(|ts| ts < 0) {
+        return Err(ServiceError::Invalid {
+            code: "invalid_due",
+            message: "--due-at-ms must be non-negative".into(),
+        });
+    }
+    if p.every_ms.is_some_and(|e| e <= 0) {
+        return Err(ServiceError::Invalid {
+            code: "invalid_interval",
+            message: "--every must be positive".into(),
+        });
+    }
+    Ok(())
 }
 
 fn parse_params<T: for<'de> Deserialize<'de>>(params: &Value) -> Result<T, ServiceError> {

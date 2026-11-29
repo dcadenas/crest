@@ -60,7 +60,7 @@ Crest **MUST** negotiate Rex `rex.control.v1` API revision within `18..=24` duri
 
 ### Identifiers
 
-All Crest domain IDs (`AgentId`, `IncarnationId`, `OperationId`, `MessageId`, `DeliveryId`, `NoticeId`) **MUST** be strictly positive signed 64-bit decimal integers (`>= 1`). Zero, negative integers, and UUID strings **MUST** be rejected at parsing boundaries.
+All Crest domain IDs (`AgentId`, `IncarnationId`, `OperationId`, `MessageId`, `DeliveryId`, `NoticeId`, `ScheduleId`) **MUST** be strictly positive signed 64-bit decimal integers (`>= 1`). Zero, negative integers, and UUID strings **MUST** be rejected at parsing boundaries.
 
 ### Public Aliases
 
@@ -136,6 +136,14 @@ Machine-to-daemon RPC stays strict NDJSON. Terminal-injected envelopes escape `&
 1. On startup (`crestd`) and via `crest recover`, Crest **MUST**:
    - Transition every `operations` row in `submitted` to `unknown` and record an `operator_notices` row.
    - Transition every `deliveries` row in `submitted` to `unknown` and record an `operator_notices` row (never re-queuing it).
+   - Transition every missed one-shot scheduled delivery (`outcome = 'queued'`, `hold_reason = 'scheduled'`, `scheduled_at_ms < now_ms`) to `unknown` and emit a `missed_scheduled_delivery` notice (never re-firing missed wakes after downtime).
    - Transition every `incarnations` row in `starting` whose operation is no longer active to match (`unknown` or `failed`).
 2. `recover()` **MUST** be idempotent: repeating `recover()` against unchanged durable state produces zero new mutations or notices.
 3. Explicit `--idempotency-key` values on mutating requests **MUST** return the stored prior receipt without re-executing external effects.
+
+## Scheduled & Repeating Tells
+
+1. `tell` accepts one-shot scheduling (`--due-in DUR`, `--due-at RFC3339`, `--due-at-ms MS`) and repeating wall-clock schedules (`--every DUR`, optionally paired with an initial `--due-*`).
+2. Delayed one-shot tells stay `queued` (`hold_reason = 'scheduled'`) until `scheduled_at_ms <= now_ms` and can be cancelled prior to first Rex write via `crest schedule-cancel --delivery-id <id> --reason TEXT`.
+3. Repeating `tell --every` schedules survive incarnation changes, coalesce missed intervals during downtime into a single firing (`next_fire_at_ms = now_ms + interval_ms`), skip with `skipped_in_flight` while a prior materialized delivery remains `queued` or `submitted` (an `unknown` prior delivery does not suppress subsequent cycles), and emit at most one `schedule_target_unavailable` notice per unavailable run until a cycle succeeds.
+4. `crest schedules` lists schedules read-only (hiding `body` and `idempotency_key` for `renew` schedules). `crest schedule-cancel <schedule-id> --reason TEXT` allows cancellation only by the requester, target agent, or operator.

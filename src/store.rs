@@ -13,12 +13,15 @@ use thiserror::Error;
 use crate::domain::{
     AgentId, DeliveryId, DeliveryOutcome, DeliveryTransport, IncarnationId, IncarnationState,
     MessageId, MessageKind, NoticeId, ObligationState, OperationId, OperationOutcome,
-    ReplyDelivery, SubmissionEvidence,
+    ReplyDelivery, ScheduleClock, ScheduleFiringOutcome, ScheduleId, ScheduleKind, ScheduleState,
+    SubmissionEvidence,
 };
+use crate::envelope;
 use crate::rex::RexSnapshot;
 
 const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_lifecycle_and_inspection.sql");
+const MIGRATION_003: &str = include_str!("../migrations/003_schedules.sql");
 
 /// Default ask reminder cadence (45 minutes).
 pub const DEFAULT_REMIND_INTERVAL_MS: i64 = 45 * 60 * 1000;
@@ -360,6 +363,63 @@ pub struct QueuedMessage {
     pub target_incarnation_id: IncarnationId,
 }
 
+/// Parameters for creating a repeating `tell` schedule in SQLite.
+#[derive(Debug, Clone, Copy)]
+pub struct TellScheduleSpec<'a> {
+    pub recipient: &'a AgentRecord,
+    pub requester_agent_id: Option<AgentId>,
+    pub body: &'a str,
+    pub interval_ms: i64,
+    pub next_fire_at_ms: i64,
+    pub idempotency_key: Option<&'a str>,
+    pub now_ms: i64,
+}
+
+/// Latest cycle firing summary on a repeating schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleFiringRecord {
+    pub schedule_id: ScheduleId,
+    pub cycle: i64,
+    pub due_at_ms: i64,
+    pub fired_at_ms: i64,
+    pub outcome: ScheduleFiringOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renew_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Repeating schedule record returned by `schedule.list` / `schedule.cancel` / `tell --every`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRecord {
+    pub schedule_id: ScheduleId,
+    pub kind: ScheduleKind,
+    pub agent_id: AgentId,
+    pub public_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incarnation_id: Option<IncarnationId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requester_agent_id: Option<AgentId>,
+    pub body: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub interval_ms: i64,
+    pub clock: ScheduleClock,
+    pub next_fire_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_remaining_ms: Option<i64>,
+    pub cycle: i64,
+    pub state: ScheduleState,
+    pub created_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_firing: Option<ScheduleFiringRecord>,
+}
+
 /// SQLite-backed durable state store for Crest.
 #[derive(Debug)]
 pub struct Store {
@@ -555,6 +615,8 @@ impl Store {
             "UPDATE idempotency_records SET outcome = 'unknown' WHERE outcome = 'in_flight'",
             [],
         )?;
+
+        recover_missed_scheduled_deliveries_tx(&tx, now_ms, &mut report)?;
 
         let orphan_starting = tx.execute(
             "UPDATE incarnations
@@ -1696,106 +1758,301 @@ impl Store {
     where
         F: FnOnce(MessageId) -> Result<String, String>,
     {
-        let target_incarnation_id = spec.recipient.incarnation_id.ok_or_else(|| {
-            StoreError::NotFound(format!(
-                "recipient `{}` has no ready incarnation",
-                spec.recipient.public_name
-            ))
-        })?;
-
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO messages (kind, sender_agent_id, recipient_agent_id, reply_to_message_id, body, envelope_text, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, '', ?6)",
-            params![
-                spec.kind,
-                spec.sender_agent_id,
-                spec.recipient.agent_id,
-                spec.reply_to_message_id,
-                spec.body,
-                spec.now_ms
-            ],
-        )?;
-        let message_id =
-            MessageId::new(tx.last_insert_rowid()).map_err(|err| StoreError::Conflict {
-                code: "internal_id",
-                message: err.to_string(),
-            })?;
-        let envelope_text = render_envelope(message_id).map_err(|msg| StoreError::Conflict {
-            code: "envelope_error",
-            message: msg,
-        })?;
-        tx.execute(
-            "UPDATE messages SET envelope_text = ?1 WHERE id = ?2",
-            params![envelope_text, message_id],
-        )?;
-
-        if spec.kind == MessageKind::Ask {
-            let waiting_id = spec.sender_agent_id.ok_or_else(|| StoreError::Conflict {
-                code: "sender_required",
-                message: "ask requires an identified sender agent".into(),
-            })?;
-            let reminders_disabled = i64::from(spec.remind_interval_ms.is_none());
-            tx.execute(
-                "INSERT INTO obligations (
-                     ask_message_id, waiting_agent_id, owing_agent_id, state,
-                     remind_interval_ms, next_reminder_at_ms, reminders_disabled,
-                     reply_delivery, created_at_ms, last_activity_at_ms
-                 ) VALUES (?1, ?2, ?3, 'open', ?4, NULL, ?5, ?6, ?7, ?7)",
-                params![
-                    message_id,
-                    waiting_id,
-                    spec.recipient.agent_id,
-                    spec.remind_interval_ms,
-                    reminders_disabled,
-                    spec.reply_delivery,
-                    spec.now_ms
-                ],
-            )?;
-        }
-
-        tx.execute(
-            "INSERT INTO deliveries (
-                 message_id, target_agent_id, target_incarnation_id,
-                 outcome, submission_evidence, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, 'queued', 'unchecked', ?4, ?4)",
-            params![
-                message_id,
-                spec.recipient.agent_id,
-                target_incarnation_id,
-                spec.now_ms
-            ],
-        )?;
-        let delivery_id =
-            DeliveryId::new(tx.last_insert_rowid()).map_err(|err| StoreError::Conflict {
-                code: "internal_id",
-                message: err.to_string(),
-            })?;
-
+        let queued =
+            insert_message_and_delivery_in_tx(&tx, spec, spec.now_ms, None, None, render_envelope)?;
         tx.commit()?;
-        Ok(QueuedMessage {
-            message_id,
-            delivery_id,
-            target_incarnation_id,
-        })
+        Ok(queued)
     }
 
-    /// Fetch queued deliveries whose target incarnation is currently `Ready`.
+    /// Persist a delayed one-shot `tell` whose delivery waits until `scheduled_at_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or validation error.
+    pub fn create_delayed_tell<F>(
+        &mut self,
+        spec: NewMessageSpec<'_>,
+        scheduled_at_ms: i64,
+        render_envelope: F,
+    ) -> Result<QueuedMessage, StoreError>
+    where
+        F: FnOnce(MessageId) -> Result<String, String>,
+    {
+        let tx = self.conn.transaction()?;
+        let queued = insert_message_and_delivery_in_tx(
+            &tx,
+            spec,
+            scheduled_at_ms,
+            None,
+            Some("scheduled"),
+            render_envelope,
+        )?;
+        tx.commit()?;
+        Ok(queued)
+    }
+
+    /// Create a repeating wall-clock `tell` schedule bound to a logical agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on validation, idempotency conflict, or SQLite error.
+    pub fn create_tell_schedule(
+        &mut self,
+        spec: TellScheduleSpec<'_>,
+    ) -> Result<ScheduleRecord, StoreError> {
+        if spec.interval_ms <= 0 {
+            return Err(StoreError::Conflict {
+                code: "invalid_interval",
+                message: "--every interval must be positive".into(),
+            });
+        }
+        let tx = self.conn.transaction()?;
+        if let Some(key) = spec.idempotency_key
+            && let Some(existing_id) = tx
+                .query_row(
+                    "SELECT id FROM schedules WHERE idempotency_key = ?1 AND state = 'active'",
+                    params![key],
+                    |row| row.get::<_, ScheduleId>(0),
+                )
+                .optional()?
+        {
+            return load_schedule_record(&tx, existing_id);
+        }
+        tx.execute(
+            "INSERT INTO schedules (
+                 kind, agent_id, incarnation_id, requester_agent_id, body,
+                 interval_ms, clock, next_fire_at_ms, cycle, state,
+                 idempotency_key, created_at_ms
+             ) VALUES ('tell', ?1, NULL, ?2, ?3, ?4, 'wall', ?5, 1, 'active', ?6, ?7)",
+            params![
+                spec.recipient.agent_id,
+                spec.requester_agent_id,
+                spec.body,
+                spec.interval_ms,
+                spec.next_fire_at_ms,
+                spec.idempotency_key,
+                spec.now_ms
+            ],
+        )?;
+        let schedule_id =
+            ScheduleId::new(tx.last_insert_rowid()).map_err(|err| StoreError::Conflict {
+                code: "internal_id",
+                message: err.to_string(),
+            })?;
+        let record = load_schedule_record(&tx, schedule_id)?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    /// Evaluate all due active wall-clock `tell` schedules once, coalescing missed intervals.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn sweep_due_tell_schedules(&mut self, now_ms: i64) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        let due = {
+            let mut stmt = tx.prepare(
+                "SELECT id, agent_id, requester_agent_id, body, interval_ms,
+                        next_fire_at_ms, cycle, unavailable_notified
+                 FROM schedules
+                 WHERE kind = 'tell'
+                   AND state = 'active'
+                   AND clock = 'wall'
+                   AND next_fire_at_ms <= ?1
+                 ORDER BY next_fire_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![now_ms], |row| {
+                Ok(DueTellSchedule {
+                    schedule_id: row.get(0)?,
+                    agent_id: row.get(1)?,
+                    requester_agent_id: row.get(2)?,
+                    body: row.get(3)?,
+                    interval_ms: row.get(4)?,
+                    due_at_ms: row.get(5)?,
+                    cycle: row.get(6)?,
+                    unavailable_notified: row.get::<_, i64>(7)? != 0,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let processed = due.len();
+        for sched in &due {
+            sweep_one_tell_schedule_tx(&tx, sched, now_ms)?;
+        }
+
+        tx.commit()?;
+        Ok(processed)
+    }
+
+    /// List repeating schedules (read-only) optionally filtered by target agent and state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn list_schedules(
+        &self,
+        agent_id: Option<AgentId>,
+        include_all: bool,
+    ) -> Result<Vec<ScheduleRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id
+             FROM schedules
+             WHERE (?1 IS NULL OR agent_id = ?1)
+               AND (?2 = 1 OR state = 'active')
+             ORDER BY id ASC",
+        )?;
+        let ids: Vec<ScheduleId> = stmt
+            .query_map(params![agent_id, i64::from(include_all)], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(load_schedule_record(&self.conn, id)?);
+        }
+        Ok(out)
+    }
+
+    /// Cancel an active repeating schedule (`requester`, `target`, or operator when `caller` is `None`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on validation, authorization, state, or SQLite error.
+    pub fn cancel_schedule(
+        &mut self,
+        schedule_id: ScheduleId,
+        caller: Option<AgentId>,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<ScheduleRecord, StoreError> {
+        if reason.trim().is_empty() {
+            return Err(StoreError::Conflict {
+                code: "invalid_reason",
+                message: "schedule cancellation requires a non-empty --reason".into(),
+            });
+        }
+        let current = load_schedule_record(&self.conn, schedule_id)?;
+        if current.state != ScheduleState::Active {
+            return Err(StoreError::Conflict {
+                code: "schedule_terminal",
+                message: format!("schedule {schedule_id} is already `{}`", current.state),
+            });
+        }
+        if let Some(caller_id) = caller
+            && caller_id != current.agent_id
+            && Some(caller_id) != current.requester_agent_id
+        {
+            return Err(StoreError::Conflict {
+                code: "forbidden",
+                message: "only the schedule requester, target agent, or operator may cancel it"
+                    .into(),
+            });
+        }
+        self.conn.execute(
+            "UPDATE schedules
+             SET state = 'cancelled', resolved_at_ms = ?1, termination_reason = ?2
+             WHERE id = ?3",
+            params![now_ms, reason, schedule_id],
+        )?;
+        load_schedule_record(&self.conn, schedule_id)
+    }
+
+    /// Cancel a pending one-shot scheduled delivery before its first Rex write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on validation, authorization, state, or SQLite error.
+    pub fn cancel_scheduled_delivery(
+        &mut self,
+        delivery_id: DeliveryId,
+        caller: Option<AgentId>,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Value, StoreError> {
+        if reason.trim().is_empty() {
+            return Err(StoreError::Conflict {
+                code: "invalid_reason",
+                message: "cancellation requires a non-empty --reason".into(),
+            });
+        }
+        let row: Option<(
+            MessageId,
+            AgentId,
+            Option<AgentId>,
+            DeliveryOutcome,
+            i64,
+        )> = self
+            .conn
+            .query_row(
+                "SELECT d.message_id, d.target_agent_id, m.sender_agent_id, d.outcome, d.scheduled_at_ms
+                 FROM deliveries d
+                 JOIN messages m ON m.id = d.message_id
+                 WHERE d.id = ?1",
+                params![delivery_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let (message_id, target_agent_id, sender_agent_id, outcome, scheduled_at_ms) =
+            row.ok_or_else(|| StoreError::NotFound(format!("delivery {delivery_id} not found")))?;
+        if outcome != DeliveryOutcome::Queued {
+            return Err(StoreError::Conflict {
+                code: "delivery_not_cancellable",
+                message: format!(
+                    "delivery {delivery_id} is `{outcome}` and cannot be cancelled after submission"
+                ),
+            });
+        }
+        if let Some(caller_id) = caller
+            && caller_id != target_agent_id
+            && Some(caller_id) != sender_agent_id
+        {
+            return Err(StoreError::Conflict {
+                code: "forbidden",
+                message:
+                    "only the sender, target agent, or operator may cancel a scheduled delivery"
+                        .into(),
+            });
+        }
+        self.conn.execute(
+            "UPDATE deliveries
+             SET outcome = 'cancelled',
+                 hold_reason = NULL,
+                 cancellation_requester_agent_id = ?1,
+                 cancellation_reason = ?2,
+                 cancelled_at_ms = ?3,
+                 updated_at_ms = ?3
+             WHERE id = ?4 AND outcome = 'queued'",
+            params![caller, reason, now_ms, delivery_id],
+        )?;
+        Ok(serde_json::json!({
+            "delivery_id": delivery_id,
+            "message_id": message_id,
+            "scheduled_at_ms": scheduled_at_ms,
+            "outcome": "cancelled",
+            "cancellation_reason": reason,
+            "cancelled_at_ms": now_ms,
+        }))
+    }
+
+    /// Fetch queued deliveries whose scheduled due time (`scheduled_at_ms <= now_ms`) has arrived and target is `Ready`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite error.
-    pub fn list_queued_deliveries(&self) -> Result<Vec<QueuedDelivery>, StoreError> {
+    pub fn list_queued_deliveries(&self, now_ms: i64) -> Result<Vec<QueuedDelivery>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT d.id, d.message_id, m.kind, m.reply_to_message_id, m.sender_agent_id,
                     d.target_agent_id, i.id, i.rex_session_id, i.rex_block_id, m.envelope_text
              FROM deliveries d
              JOIN messages m ON m.id = d.message_id
              JOIN incarnations i ON i.id = d.target_incarnation_id
-             WHERE d.outcome = 'queued' AND i.state = 'ready'
-             ORDER BY d.id ASC",
+             WHERE d.outcome = 'queued'
+               AND d.scheduled_at_ms <= ?1
+               AND i.state = 'ready'
+             ORDER BY d.scheduled_at_ms ASC, d.id ASC",
         )?;
-        let rows = stmt.query_map([], map_queued_delivery)?;
+        let rows = stmt.query_map(params![now_ms], map_queued_delivery)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -2841,6 +3098,339 @@ fn continue_explicit_logical_id_tx(
     Ok(target_id)
 }
 
+struct DueTellSchedule {
+    schedule_id: ScheduleId,
+    agent_id: AgentId,
+    requester_agent_id: Option<AgentId>,
+    body: String,
+    interval_ms: i64,
+    due_at_ms: i64,
+    cycle: i64,
+    unavailable_notified: bool,
+}
+
+fn recover_missed_scheduled_deliveries_tx(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+    report: &mut RecoveryReport,
+) -> Result<(), StoreError> {
+    let missed: Vec<(DeliveryId, MessageId, AgentId, Option<IncarnationId>, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, message_id, target_agent_id, target_incarnation_id, scheduled_at_ms
+             FROM deliveries
+             WHERE outcome = 'queued'
+               AND hold_reason = 'scheduled'
+               AND scheduled_at_ms < ?1",
+        )?;
+        let rows = stmt.query_map(params![now_ms], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    for (del_id, msg_id, agent_id, inc_id, scheduled_at_ms) in missed {
+        tx.execute(
+            "UPDATE deliveries
+             SET outcome = 'unknown', submission_evidence = 'unobserved', updated_at_ms = ?1
+             WHERE id = ?2",
+            params![now_ms, del_id],
+        )?;
+        report.deliveries_marked_unknown += 1;
+
+        let summary = format!(
+            "scheduled delivery {del_id} for message {msg_id} missed its due window ({scheduled_at_ms} < {now_ms}) while crestd was stopped; marked `unknown`"
+        );
+        tx.execute(
+            "INSERT INTO operator_notices (kind, agent_id, incarnation_id, message_id, delivery_id, summary, created_at_ms)
+             VALUES ('missed_scheduled_delivery', ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![agent_id, inc_id, msg_id, del_id, summary, now_ms],
+        )?;
+        report.notices_created += 1;
+    }
+    Ok(())
+}
+
+fn sweep_one_tell_schedule_tx(
+    tx: &Transaction<'_>,
+    sched: &DueTellSchedule,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let next_due = now_ms.saturating_add(sched.interval_ms);
+    let next_cycle = sched.cycle.saturating_add(1);
+
+    let has_in_flight: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM deliveries
+             WHERE schedule_id = ?1 AND outcome IN ('queued', 'submitted')
+         )",
+        params![sched.schedule_id],
+        |row| row.get(0),
+    )?;
+    if has_in_flight {
+        tx.execute(
+            "INSERT INTO schedule_firings (schedule_id, cycle, due_at_ms, fired_at_ms, outcome, detail)
+             VALUES (?1, ?2, ?3, ?4, 'skipped', 'skipped_in_flight')",
+            params![sched.schedule_id, sched.cycle, sched.due_at_ms, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE schedules SET cycle = ?1, next_fire_at_ms = ?2 WHERE id = ?3",
+            params![next_cycle, next_due, sched.schedule_id],
+        )?;
+        return Ok(());
+    }
+
+    let target = load_agent_by_id(tx, sched.agent_id)?;
+    if target.incarnation_state != Some(IncarnationState::Ready) || target.incarnation_id.is_none()
+    {
+        tx.execute(
+            "INSERT INTO schedule_firings (schedule_id, cycle, due_at_ms, fired_at_ms, outcome, detail)
+             VALUES (?1, ?2, ?3, ?4, 'target_unavailable', 'target_unavailable')",
+            params![sched.schedule_id, sched.cycle, sched.due_at_ms, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE schedules
+             SET cycle = ?1, next_fire_at_ms = ?2, unavailable_notified = 1
+             WHERE id = ?3",
+            params![next_cycle, next_due, sched.schedule_id],
+        )?;
+        if !sched.unavailable_notified {
+            let summary = format!(
+                "schedule {} target `{}` (agent {}) is unavailable; cycles will continue checking without repeating this notice",
+                sched.schedule_id, target.public_name, sched.agent_id
+            );
+            tx.execute(
+                "INSERT INTO operator_notices (kind, agent_id, summary, created_at_ms)
+                 VALUES ('schedule_target_unavailable', ?1, ?2, ?3)",
+                params![sched.agent_id, summary, now_ms],
+            )?;
+        }
+        return Ok(());
+    }
+
+    let sender_name = match sched.requester_agent_id {
+        Some(req_id) => {
+            load_agent_by_id(tx, req_id).map_or_else(|_| "operator".to_string(), |a| a.public_name)
+        }
+        None => "operator".to_string(),
+    };
+    let queued = insert_message_and_delivery_in_tx(
+        tx,
+        NewMessageSpec {
+            kind: MessageKind::Tell,
+            sender_agent_id: sched.requester_agent_id,
+            recipient: &target,
+            reply_to_message_id: None,
+            body: &sched.body,
+            remind_interval_ms: None,
+            reply_delivery: ReplyDelivery::Inject,
+            now_ms,
+        },
+        now_ms,
+        Some(sched.schedule_id),
+        None,
+        |msg_id| {
+            envelope::render_tell(&sender_name, &msg_id.to_string(), &sched.body)
+                .map_err(|e| e.to_string())
+        },
+    )?;
+
+    tx.execute(
+        "INSERT INTO schedule_firings (schedule_id, cycle, due_at_ms, fired_at_ms, outcome, message_id)
+         VALUES (?1, ?2, ?3, ?4, 'materialized', ?5)",
+        params![
+            sched.schedule_id,
+            sched.cycle,
+            sched.due_at_ms,
+            now_ms,
+            queued.message_id
+        ],
+    )?;
+    tx.execute(
+        "UPDATE schedules
+         SET cycle = ?1, next_fire_at_ms = ?2, unavailable_notified = 0
+         WHERE id = ?3",
+        params![next_cycle, next_due, sched.schedule_id],
+    )?;
+    Ok(())
+}
+
+fn insert_message_and_delivery_in_tx<F>(
+    tx: &Transaction<'_>,
+    spec: NewMessageSpec<'_>,
+    scheduled_at_ms: i64,
+    schedule_id: Option<ScheduleId>,
+    hold_reason: Option<&str>,
+    render_envelope: F,
+) -> Result<QueuedMessage, StoreError>
+where
+    F: FnOnce(MessageId) -> Result<String, String>,
+{
+    let target_incarnation_id = spec.recipient.incarnation_id.ok_or_else(|| {
+        StoreError::NotFound(format!(
+            "recipient `{}` has no ready incarnation",
+            spec.recipient.public_name
+        ))
+    })?;
+
+    tx.execute(
+        "INSERT INTO messages (kind, sender_agent_id, recipient_agent_id, reply_to_message_id, body, envelope_text, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, '', ?6)",
+        params![
+            spec.kind,
+            spec.sender_agent_id,
+            spec.recipient.agent_id,
+            spec.reply_to_message_id,
+            spec.body,
+            spec.now_ms
+        ],
+    )?;
+    let message_id =
+        MessageId::new(tx.last_insert_rowid()).map_err(|err| StoreError::Conflict {
+            code: "internal_id",
+            message: err.to_string(),
+        })?;
+    let envelope_text = render_envelope(message_id).map_err(|msg| StoreError::Conflict {
+        code: "envelope_error",
+        message: msg,
+    })?;
+    tx.execute(
+        "UPDATE messages SET envelope_text = ?1 WHERE id = ?2",
+        params![envelope_text, message_id],
+    )?;
+
+    if spec.kind == MessageKind::Ask {
+        let waiting_id = spec.sender_agent_id.ok_or_else(|| StoreError::Conflict {
+            code: "sender_required",
+            message: "ask requires an identified sender agent".into(),
+        })?;
+        let reminders_disabled = i64::from(spec.remind_interval_ms.is_none());
+        tx.execute(
+            "INSERT INTO obligations (
+                 ask_message_id, waiting_agent_id, owing_agent_id, state,
+                 remind_interval_ms, next_reminder_at_ms, reminders_disabled,
+                 reply_delivery, created_at_ms, last_activity_at_ms
+             ) VALUES (?1, ?2, ?3, 'open', ?4, NULL, ?5, ?6, ?7, ?7)",
+            params![
+                message_id,
+                waiting_id,
+                spec.recipient.agent_id,
+                spec.remind_interval_ms,
+                reminders_disabled,
+                spec.reply_delivery,
+                spec.now_ms
+            ],
+        )?;
+    }
+
+    tx.execute(
+        "INSERT INTO deliveries (
+             message_id, target_agent_id, target_incarnation_id, schedule_id,
+             scheduled_at_ms, outcome, submission_evidence, hold_reason,
+             created_at_ms, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', 'unchecked', ?6, ?7, ?7)",
+        params![
+            message_id,
+            spec.recipient.agent_id,
+            target_incarnation_id,
+            schedule_id,
+            scheduled_at_ms,
+            hold_reason,
+            spec.now_ms
+        ],
+    )?;
+    let delivery_id =
+        DeliveryId::new(tx.last_insert_rowid()).map_err(|err| StoreError::Conflict {
+            code: "internal_id",
+            message: err.to_string(),
+        })?;
+
+    Ok(QueuedMessage {
+        message_id,
+        delivery_id,
+        target_incarnation_id,
+    })
+}
+
+fn load_schedule_record(conn: &Connection, id: ScheduleId) -> Result<ScheduleRecord, StoreError> {
+    let rec = conn
+        .query_row(
+            "SELECT s.id, s.kind, s.agent_id, a.public_name, s.incarnation_id,
+                    s.requester_agent_id, s.body, s.idempotency_key, s.interval_ms,
+                    s.clock, s.next_fire_at_ms, s.active_remaining_ms, s.cycle, s.state,
+                    s.created_at_ms, s.resolved_at_ms, s.termination_reason
+             FROM schedules s
+             JOIN agents a ON a.id = s.agent_id
+             WHERE s.id = ?1",
+            params![id],
+            |row| {
+                let kind: ScheduleKind = row.get(1)?;
+                let raw_body: Option<String> = row.get(6)?;
+                let raw_idem: Option<String> = row.get(7)?;
+                let (body, idempotency_key) = if kind == ScheduleKind::Tell {
+                    (raw_body, raw_idem)
+                } else {
+                    (None, None)
+                };
+                Ok(ScheduleRecord {
+                    schedule_id: row.get(0)?,
+                    kind,
+                    agent_id: row.get(2)?,
+                    public_name: row.get(3)?,
+                    incarnation_id: row.get(4)?,
+                    requester_agent_id: row.get(5)?,
+                    body,
+                    idempotency_key,
+                    interval_ms: row.get(8)?,
+                    clock: row.get(9)?,
+                    next_fire_at_ms: row.get(10)?,
+                    active_remaining_ms: row.get(11)?,
+                    cycle: row.get(12)?,
+                    state: row.get(13)?,
+                    created_at_ms: row.get(14)?,
+                    resolved_at_ms: row.get(15)?,
+                    termination_reason: row.get(16)?,
+                    latest_firing: None,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("schedule {id} not found")))?;
+
+    let latest_firing = conn
+        .query_row(
+            "SELECT schedule_id, cycle, due_at_ms, fired_at_ms, outcome, message_id, renew_id, detail
+             FROM schedule_firings
+             WHERE schedule_id = ?1
+             ORDER BY cycle DESC
+             LIMIT 1",
+            params![id],
+            |row| {
+                Ok(ScheduleFiringRecord {
+                    schedule_id: row.get(0)?,
+                    cycle: row.get(1)?,
+                    due_at_ms: row.get(2)?,
+                    fired_at_ms: row.get(3)?,
+                    outcome: row.get(4)?,
+                    message_id: row.get(5)?,
+                    renew_id: row.get(6)?,
+                    detail: row.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+
+    Ok(ScheduleRecord {
+        latest_firing,
+        ..rec
+    })
+}
+
 fn agent_present_in_tx(tx: &Transaction<'_>, agent_id: AgentId) -> Result<bool, StoreError> {
     let live: i64 = tx.query_row(
         "SELECT EXISTS(
@@ -2857,7 +3447,11 @@ fn agent_present_in_tx(tx: &Transaction<'_>, agent_id: AgentId) -> Result<bool, 
 }
 
 fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
-    let migrations: &[(i64, &str, bool)] = &[(1, MIGRATION_001, false), (2, MIGRATION_002, true)];
+    let migrations: &[(i64, &str, bool)] = &[
+        (1, MIGRATION_001, false),
+        (2, MIGRATION_002, true),
+        (3, MIGRATION_003, true),
+    ];
 
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
@@ -3363,5 +3957,117 @@ mod tests {
         assert_eq!(cont.agent_id, launch.agent_id);
         let after = store.resolve_by_id(cont.agent_id, false).expect("loaded");
         assert_eq!(after.archived_at_ms, None);
+    }
+
+    #[test]
+    fn schedules_coalesce_skip_inflight_notify_unavailable_and_recover_missed_wakes() {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("crest.sqlite3");
+        let mut store = Store::open(&db).expect("open store");
+
+        let coord = store
+            .declare_launch(basic_launch(
+                "adopt",
+                "coord",
+                "/tmp/proj",
+                "s1",
+                "b1",
+                "claude",
+                100,
+            ))
+            .expect("coord");
+        store.commit_launch_ready(coord, "b1", 101).expect("ready");
+        let worker = store
+            .declare_launch(basic_launch(
+                "adopt",
+                "worker",
+                "/tmp/proj",
+                "s1",
+                "b2",
+                "codex",
+                102,
+            ))
+            .expect("worker");
+        store.commit_launch_ready(worker, "b2", 103).expect("ready");
+
+        let worker_rec = store.resolve_ready_by_name("worker").expect("worker");
+        let delayed = store
+            .create_delayed_tell(
+                NewMessageSpec {
+                    kind: MessageKind::Tell,
+                    sender_agent_id: Some(coord.agent_id),
+                    recipient: &worker_rec,
+                    reply_to_message_id: None,
+                    body: "delayed hello",
+                    remind_interval_ms: None,
+                    reply_delivery: ReplyDelivery::Inject,
+                    now_ms: 110,
+                },
+                500,
+                |id| {
+                    Ok(format!(
+                        "<crest from=coord msg={id}>\ndelayed hello\n</crest>"
+                    ))
+                },
+            )
+            .expect("delayed tell");
+        assert!(store.list_queued_deliveries(499).expect("q").is_empty());
+        assert_eq!(store.list_queued_deliveries(500).expect("q2").len(), 1);
+
+        // Missed one-shot wake across daemon downtime becomes unknown + notice.
+        let recov = store.recover(600).expect("recover missed wake");
+        assert_eq!(recov.deliveries_marked_unknown, 1);
+        assert_eq!(recov.notices_created, 1);
+        assert!(store.list_queued_deliveries(700).expect("q3").is_empty());
+
+        // Repeating tell schedule: coalesces, skips while queued/submitted, warns once while unavailable.
+        let sched = store
+            .create_tell_schedule(TellScheduleSpec {
+                recipient: &worker_rec,
+                requester_agent_id: Some(coord.agent_id),
+                body: "ping",
+                interval_ms: 100,
+                next_fire_at_ms: 1000,
+                idempotency_key: None,
+                now_ms: 700,
+            })
+            .expect("create schedule");
+        assert_eq!(store.sweep_due_tell_schedules(1500).expect("coalesced"), 1);
+        let listed = store.list_schedules(None, false).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].schedule_id, sched.schedule_id);
+        assert_eq!(listed[0].cycle, 2);
+        assert_eq!(listed[0].next_fire_at_ms, 1600);
+        assert_eq!(
+            listed[0].latest_firing.as_ref().expect("firing").outcome,
+            ScheduleFiringOutcome::Materialized
+        );
+
+        // Prior delivery is still queued -> next due sweep skips as skipped_in_flight.
+        assert_eq!(store.sweep_due_tell_schedules(1600).expect("skip"), 1);
+        let listed2 = store.list_schedules(None, false).expect("list2");
+        assert_eq!(listed2[0].cycle, 3);
+        assert_eq!(
+            listed2[0].latest_firing.as_ref().expect("f2").outcome,
+            ScheduleFiringOutcome::Skipped
+        );
+
+        // Mark that first delivery unknown -> should NOT block subsequent cycles.
+        let queued = store.list_queued_deliveries(1600).expect("qd");
+        store
+            .mark_delivery_submitted(queued[0].delivery_id, 1601)
+            .expect("sub");
+        store.recover(1650).expect("recover unknown");
+        let _ = store.retire_soft(&worker_rec, 1660).expect("retire");
+        assert_eq!(store.sweep_due_tell_schedules(1700).expect("unavail1"), 1);
+        assert_eq!(store.sweep_due_tell_schedules(1800).expect("unavail2"), 1);
+        let unavail_notices = store
+            .list_notices(20)
+            .expect("notices")
+            .into_iter()
+            .filter(|n| n.kind == "schedule_target_unavailable")
+            .count();
+        assert_eq!(unavail_notices, 1, "only one notice per unavailable run");
+        assert_ne!(delayed.delivery_id.get(), 0);
     }
 }

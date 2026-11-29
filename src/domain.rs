@@ -117,6 +117,7 @@ define_id!(OperationId, "operation");
 define_id!(MessageId, "message");
 define_id!(DeliveryId, "delivery");
 define_id!(NoticeId, "notice");
+define_id!(ScheduleId, "schedule");
 
 macro_rules! define_enum {
     ($name:ident, $label:literal, { $($variant:ident => $wire:literal),+ $(,)? }) => {
@@ -309,6 +310,7 @@ pub enum DeliveryOutcome {
     Accepted,
     Failed,
     Unknown,
+    Cancelled,
 }
 
 define_enum!(DeliveryOutcome, "delivery_outcome", {
@@ -317,6 +319,63 @@ define_enum!(DeliveryOutcome, "delivery_outcome", {
     Accepted => "accepted",
     Failed => "failed",
     Unknown => "unknown",
+    Cancelled => "cancelled",
+});
+
+/// Kind of repeating schedule in `schedules`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleKind {
+    Tell,
+    Renew,
+}
+
+define_enum!(ScheduleKind, "schedule_kind", {
+    Tell => "tell",
+    Renew => "renew",
+});
+
+/// Clock mode driving a repeating schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleClock {
+    Wall,
+    Active,
+}
+
+define_enum!(ScheduleClock, "schedule_clock", {
+    Wall => "wall",
+    Active => "active",
+});
+
+/// Lifecycle state of a repeating schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleState {
+    Active,
+    Cancelled,
+    Terminated,
+}
+
+define_enum!(ScheduleState, "schedule_state", {
+    Active => "active",
+    Cancelled => "cancelled",
+    Terminated => "terminated",
+});
+
+/// Outcome recorded for one cycle firing in `schedule_firings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleFiringOutcome {
+    Materialized,
+    TargetUnavailable,
+    Skipped,
+}
+
+define_enum!(ScheduleFiringOutcome, "schedule_firing_outcome", {
+    Materialized => "materialized",
+    TargetUnavailable => "target_unavailable",
+    Skipped => "skipped",
 });
 
 /// Post-injection Rex OSC 7501 observation status.

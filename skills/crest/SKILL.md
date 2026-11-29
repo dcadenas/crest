@@ -31,6 +31,10 @@ crest name-info reviewer
 crest attribution reviewer [--refresh]
 crest report [--live] [--active]
 crest tell coordinator --file ./update.md
+crest tell worker --due-in 15m --body "follow-up"
+crest tell worker --every 30m --body "status check"
+crest schedules [--agent worker] [--all]
+crest schedule-cancel <schedule-id> --reason "no longer needed"
 crest ask reviewer --file ./task.md
 crest reply <ask-id> --progress --body "started"
 crest reply <ask-id> --final --file ./answer.md

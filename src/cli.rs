@@ -168,6 +168,8 @@ fn dispatch_subcommand(sub: &str, tail: &[String]) -> Result<(&'static str, Valu
         "report" => Ok(("report", parse_report(tail)?)),
         "notice" => Ok(("notice", parse_notice(tail)?)),
         "tell" => Ok(("tell", parse_tell(tail)?)),
+        "schedules" => Ok(("schedule_list", parse_schedule_list(tail)?)),
+        "schedule-cancel" => Ok(("schedule_cancel", parse_schedule_cancel(tail)?)),
         "ask" => Ok(("ask", parse_ask(tail)?)),
         "reply" => Ok(("reply", parse_reply(tail)?)),
         "ask-info" => Ok(("ask_info", parse_ask_id_only(tail, "ask-info")?)),
@@ -942,6 +944,9 @@ fn parse_tell(args: &[String]) -> Result<Value, CliError> {
     let mut recipient: Option<String> = None;
     let mut recipient_id: Option<AgentId> = None;
     let mut body = BodySource::default();
+    let mut due_in_ms: Option<i64> = None;
+    let mut due_at_ms: Option<i64> = None;
+    let mut every_ms: Option<i64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -953,6 +958,49 @@ fn parse_tell(args: &[String]) -> Result<Value, CliError> {
                     raw.parse::<AgentId>()
                         .map_err(|e| CliError::Usage(e.to_string()))?,
                 );
+            }
+            "--due-in" => {
+                if due_in_ms.is_some() || due_at_ms.is_some() {
+                    return Err(CliError::Usage(
+                        "tell allows at most one of --due-in, --due-at, or --due-at-ms".into(),
+                    ));
+                }
+                i += 1;
+                let raw = take_arg(args, i, "--due-in")?;
+                due_in_ms = Some(parse_duration_ms(&raw)?);
+            }
+            "--due-at" => {
+                if due_in_ms.is_some() || due_at_ms.is_some() {
+                    return Err(CliError::Usage(
+                        "tell allows at most one of --due-in, --due-at, or --due-at-ms".into(),
+                    ));
+                }
+                i += 1;
+                let raw = take_arg(args, i, "--due-at")?;
+                due_at_ms = Some(crate::time::parse_rfc3339_ms(&raw).map_err(CliError::Usage)?);
+            }
+            "--due-at-ms" => {
+                if due_in_ms.is_some() || due_at_ms.is_some() {
+                    return Err(CliError::Usage(
+                        "tell allows at most one of --due-in, --due-at, or --due-at-ms".into(),
+                    ));
+                }
+                i += 1;
+                let raw = take_arg(args, i, "--due-at-ms")?;
+                let ms: i64 = raw
+                    .parse()
+                    .map_err(|_| CliError::Usage(format!("invalid --due-at-ms `{raw}`")))?;
+                if ms < 0 {
+                    return Err(CliError::Usage(
+                        "--due-at-ms must be a non-negative integer".into(),
+                    ));
+                }
+                due_at_ms = Some(ms);
+            }
+            "--every" => {
+                i += 1;
+                let raw = take_arg(args, i, "--every")?;
+                every_ms = Some(parse_duration_ms(&raw)?);
             }
             "--body" => {
                 i += 1;
@@ -979,6 +1027,101 @@ fn parse_tell(args: &[String]) -> Result<Value, CliError> {
         "recipient": recipient,
         "recipient_id": recipient_id,
         "body": body_text,
+        "due_in_ms": due_in_ms,
+        "due_at_ms": due_at_ms,
+        "every_ms": every_ms,
+    }))
+}
+
+fn parse_schedule_list(args: &[String]) -> Result<Value, CliError> {
+    let mut agent: Option<String> = None;
+    let mut agent_id: Option<AgentId> = None;
+    let mut all = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--agent" => {
+                i += 1;
+                agent = Some(take_arg(args, i, "--agent")?);
+            }
+            "--agent-id" => {
+                i += 1;
+                let raw = take_arg(args, i, "--agent-id")?;
+                agent_id = Some(
+                    raw.parse::<AgentId>()
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--all" => all = true,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `schedules` arg `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(json!({
+        "agent": agent,
+        "agent_id": agent_id,
+        "all": all,
+    }))
+}
+
+fn parse_schedule_cancel(args: &[String]) -> Result<Value, CliError> {
+    let mut schedule_id: Option<crate::domain::ScheduleId> = None;
+    let mut delivery_id: Option<crate::domain::DeliveryId> = None;
+    let mut reason: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--delivery-id" => {
+                i += 1;
+                let raw = take_arg(args, i, "--delivery-id")?;
+                delivery_id = Some(
+                    raw.parse()
+                        .map_err(|e: crate::domain::DomainError| CliError::Usage(e.to_string()))?,
+                );
+            }
+            "--reason" => {
+                i += 1;
+                reason = Some(take_arg(args, i, "--reason")?);
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `schedule-cancel` flag `{other}`"
+                )));
+            }
+            pos if schedule_id.is_none() => {
+                schedule_id = Some(
+                    pos.parse()
+                        .map_err(|e: crate::domain::DomainError| CliError::Usage(e.to_string()))?,
+                );
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `schedule-cancel` arg `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let reason =
+        reason.ok_or_else(|| CliError::Usage("schedule-cancel requires --reason TEXT".into()))?;
+    if schedule_id.is_none() && delivery_id.is_none() {
+        return Err(CliError::Usage(
+            "schedule-cancel requires <SCHEDULE_ID> or --delivery-id ID".into(),
+        ));
+    }
+    if schedule_id.is_some() && delivery_id.is_some() {
+        return Err(CliError::Usage(
+            "schedule-cancel accepts either <SCHEDULE_ID> or --delivery-id ID, not both".into(),
+        ));
+    }
+    Ok(json!({
+        "schedule_id": schedule_id,
+        "delivery_id": delivery_id,
+        "reason": reason,
     }))
 }
 
@@ -1322,32 +1465,13 @@ fn take_arg(args: &[String], index: usize, flag: &str) -> Result<String, CliErro
         .ok_or_else(|| CliError::Usage(format!("{flag} requires a value")))
 }
 
-/// Parse compact durations such as `250ms`, `30s`, `5m`, `2h`.
+/// Parse compact durations such as `250ms`, `30s`, `5m`, `2h`, `1d`.
 ///
 /// # Errors
 ///
 /// Returns [`CliError::Usage`] if the duration format is invalid or non-positive.
 pub fn parse_duration_ms(raw: &str) -> Result<i64, CliError> {
-    let trimmed = raw.trim();
-    let (digits, scale) = if let Some(rest) = trimmed.strip_suffix("ms") {
-        (rest, 1_i64)
-    } else if let Some(rest) = trimmed.strip_suffix('s') {
-        (rest, 1_000_i64)
-    } else if let Some(rest) = trimmed.strip_suffix('m') {
-        (rest, 60_000_i64)
-    } else if let Some(rest) = trimmed.strip_suffix('h') {
-        (rest, 3_600_000_i64)
-    } else {
-        (trimmed, 1_i64)
-    };
-    let n = digits
-        .parse::<i64>()
-        .map_err(|_| CliError::Usage(format!("invalid duration `{raw}`")))?;
-    let total = n
-        .checked_mul(scale)
-        .filter(|v| *v > 0)
-        .ok_or_else(|| CliError::Usage(format!("duration `{raw}` must be positive")))?;
-    Ok(total)
+    crate::time::parse_duration_ms(raw).map_err(CliError::Usage)
 }
 
 #[derive(Default)]
@@ -1435,6 +1559,9 @@ fn help_text() -> &'static str {
         "  attribution [ALIAS | --rex-block ID | --agent-id ID | --incarnation-id ID] [--refresh]\n",
         "  report [--live] [--active]\n",
         "  tell <TARGET> (--body TEXT | --file PATH | --stdin)\n",
+        "       [--due-in DUR | --due-at RFC3339 | --due-at-ms MS] [--every DUR]\n",
+        "  schedules [--agent NAME | --agent-id ID] [--all]\n",
+        "  schedule-cancel (<SCHEDULE_ID> | --delivery-id ID) --reason TEXT\n",
         "  ask <TARGET> (--body TEXT | --file PATH | --stdin) [--remind-after-ms MS | --no-remind]\n",
         "  reply <ASK_ID> (--progress | --final) (--body TEXT | --file PATH | --stdin)\n",
         "  ask-info <ASK_ID>\n",

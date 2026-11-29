@@ -19,7 +19,7 @@ use crate::rex::{PromptInjectionResult, RexClient, RexError, RexSnapshot};
 use crate::rex_exec::{RexEvent, RexExec, RexJob, RexJobResult};
 use crate::service::{
     CrestService, DeliveryReceipt, PreparedAdopt, PreparedCancel, PreparedRename, PreparedRetire,
-    PreparedStart, RpcRequest, RpcResponse, ServiceError,
+    PreparedStart, PreparedTell, RpcRequest, RpcResponse, ServiceError,
 };
 use crate::store::{
     DEFAULT_ARCHIVE_GRACE_MS, DEFAULT_ASK_ORPHAN_GRACE_MS, DeclaredLaunch, QueuedDelivery,
@@ -422,14 +422,24 @@ impl DaemonState {
 
     fn dispatch_message_rpc(&mut self, client_id: u64, req: RpcRequest, now_ms: i64) {
         match req.method.as_str() {
-            "tell" => match self.service.prepare_tell(&req.caller, &req.params, now_ms) {
-                Ok((item, recipient_name)) => self.enqueue_delivery(DeliveryTask {
-                    client_id: Some(client_id),
-                    req: Some(req),
-                    item,
-                    recipient_name,
-                    reply_mode: DeliveryReplyMode::Receipt,
-                }),
+            "tell" => match self.service.prepare_tell(
+                &req.caller,
+                &req.params,
+                req.idempotency_key.as_deref(),
+                now_ms,
+            ) {
+                Ok(PreparedTell::Immediate(item, recipient_name)) => {
+                    self.enqueue_delivery(DeliveryTask {
+                        client_id: Some(client_id),
+                        req: Some(req),
+                        item,
+                        recipient_name,
+                        reply_mode: DeliveryReplyMode::Receipt,
+                    });
+                }
+                Ok(PreparedTell::Deferred(val)) => {
+                    self.send_client_result(client_id, &req, Ok(val));
+                }
                 Err(err) => self.send_client_result(client_id, &req, Err(err)),
             },
             "ask" => match self.service.prepare_ask(&req.caller, &req.params, now_ms) {
@@ -807,7 +817,7 @@ impl DaemonState {
             self.service
                 .dispatch_reminder_if_idle(&ob, snapshot, now_ms);
         }
-        self.drain_queued_deliveries();
+        self.drain_queued_deliveries(now_ms);
     }
 
     fn on_adopt_snapshot(
@@ -1256,7 +1266,8 @@ impl DaemonState {
 
     fn tick(&mut self) {
         let now_ms = Store::now_ms();
-        self.drain_queued_deliveries();
+        let _ = self.service.sweep_due_tell_schedules(now_ms);
+        self.drain_queued_deliveries(now_ms);
 
         if !self.tick_snapshot_in_flight {
             let needs_snapshot = !self.service.list_due_reminders(now_ms).is_empty()
@@ -1269,8 +1280,8 @@ impl DaemonState {
         }
     }
 
-    fn drain_queued_deliveries(&mut self) {
-        if let Ok(queued) = self.service.list_queued_deliveries() {
+    fn drain_queued_deliveries(&mut self, now_ms: i64) {
+        if let Ok(queued) = self.service.list_queued_deliveries(now_ms) {
             for item in queued {
                 let block_key = (item.rex_session_id.clone(), item.rex_block_id.clone());
                 if self.active_deliveries.contains(&item.delivery_id)
