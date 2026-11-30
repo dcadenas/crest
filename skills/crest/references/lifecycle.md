@@ -14,7 +14,12 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
   crest adopt --name task-foo --logical-id 4 --parentless
   ```
 
-  If `--name` is omitted, Crest derives an aligned name from the block's `cwd`. If `--backend` is omitted, Crest uses the block's observed `foreground_name` (or `unknown`). Crest sets the Rex block label when the live label is empty or a default Rex label (`shell`, etc.); if the block already holds a different non-default label, `adopt` fails closed with `label_conflict`. Adopting a retired name in the same `home_cwd` (and matching `--logical-id` if given) continues that logical identity; a live holder blocks the name. Use `--parentless` or `--parent-id ID` to set explicit parentage.
+  - Without `--name`, Crest derives a name from the block's working directory.
+  - Without `--backend`, Crest uses the block's foreground program (or `unknown`).
+  - Crest sets the Rex block label when it is empty or a Rex default such as `shell`.
+  - If the block already carries a different label, `adopt` fails with `label_conflict`.
+  - Adopting a retired name in the same `home_cwd` continues that identity and its asks. A live holder blocks the name.
+  - Use `--parentless` or `--parent-id ID` to set parentage.
 
 - `start`: split or open a new Rex terminal block and launch a backend inside it:
 
@@ -24,9 +29,14 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
   crest start --name worker --cwd /path/to/repo --backend codex --placement split --split-direction vertical --ask --body "review PR"
   ```
 
-  `--backend` defaults to `codex` and `--cwd` defaults to the caller's working directory. Pass extra command arguments after `--` (or repeated `--arg VALUE`). Placement supports `--placement split|window|detached`, `--split-direction horizontal|vertical`, `--split-side before|after`, `--anchor-block ID`, `--window-id ID`, `--window-label TEXT`, `--ratio FLOAT`, and `--focus`. Supports `--parentless` / `--parent-id`, `--logical-id`, `--requested-model` / `--requested-provider` / `--requested-effort`, workspace trust pre-authorization (`claude`, `codex`, `agy`, `pi`), and atomic initial messaging (`--tell` / `--ask` with optional `--settle-ms`). Add `--wait-ready` to wait for OSC 7501 `program_status` readiness (`idle`, `working`, or `blocked`) up to `--readiness-timeout-ms` (default `5000` ms).
-
-  If a retired identity already holds `--name`, `start` continues that logical agent only when `--cwd` matches its recorded `home_cwd` (and `--logical-id` matches if supplied); starting under that name from a different directory is rejected. A live (`starting`/`ready`/`retiring`) holder blocks the name.
+  - `--backend` defaults to `codex`. `--cwd` defaults to the caller's working directory.
+  - Pass extra harness arguments after `--`, or with repeated `--arg VALUE`.
+  - Placement: `--placement split|window|detached`, `--split-direction`, `--split-side`, `--anchor-block`, `--window-id`, `--window-label`, `--ratio`, `--focus`. Run `crest start --help` for values.
+  - `--tell` or `--ask` delivers a first message once the agent is ready; `--settle-ms` adds a delay before it.
+  - `--wait-ready` waits up to `--readiness-timeout-ms` (default `5000`) for the agent to report `idle`, `working`, or `blocked`.
+  - Crest pre-authorizes workspace trust for `claude`, `codex`, `agy`, and `pi` so the agent does not stop on a trust prompt.
+  - If a retired identity holds `--name`, `start` continues it only when `--cwd` matches its recorded `home_cwd`. A different directory is rejected.
+  - A live (`starting`, `ready`, or `retiring`) holder blocks the name.
 
 - `handoff`: launch a replacement incarnation for a `Ready` predecessor incarnation and atomically supersede it once the replacement becomes `ready`:
 
@@ -50,7 +60,7 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
   crest session-report --session-id <native-id> --backend claude
   ```
 
-  Install `hooks/crest-session-start.sh` as a harness `SessionStart` hook to report native session IDs automatically inside Rex panes.
+  The harness hooks call this automatically: `hooks/crest-session-start.sh` for Claude Code, Codex, and agy, and `hooks/opencode-crest-session.js` as an OpenCode TUI plugin.
 
 - `who`, `whoami`, `name-info`, `attribution`, and `report`: inspect bound identities and fleet state:
 
@@ -62,7 +72,10 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
   crest report [--live] [--active]
   ```
 
-  Bare `crest who` reconciles against a fresh Rex snapshot and lists active/ready agents; `--all` includes historical (`retired`, `lost`, `failed`, `superseded`, `unknown`) incarnations; `--history` lists claimants and unresolved obligations for an alias; `--resolve` selects continuation lineage; `--refresh` forces live attribution inspection. `crest report` summarizes agents, incarnations, open asks, queued/unknown deliveries, and recent notices (`--live` reconciles with Rex; `--active` filters to live seats/open work).
+  - Bare `crest who` checks Rex and lists ready agents.
+  - `--all` adds `retired`, `lost`, `failed`, `superseded`, and `unknown` incarnations.
+  - `--history` lists every claimant and unresolved ask for one alias. `--resolve` picks the claimant a continuation would use.
+  - `crest report` summarizes agents, open asks, held or unknown deliveries, and recent notices. `--live` checks Rex first; `--active` keeps only live seats and open work.
 
 - `retire`: soft-retire a ready incarnation by default, or add `--close-block` to close the Rex block:
 
@@ -76,26 +89,9 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
 
   `handoff` leaves the superseded predecessor's block running. To close it, run `crest retire --incarnation <superseded-id> --close-block`: only the block closes; the incarnation stays `superseded` and nothing is orphaned. Crest refuses (`seat_occupied`) if a live incarnation shares that block.
 
-- `waiter-register` and `waiter-retire`: manage `socket_inbox` logical agents with no Rex terminal block:
+- Socket waiters (`waiter-register`, `waiter-retire`): read [socket-waiters](socket-waiters.md).
 
-  ```sh
-  crest waiter-register --name bot --parentless
-  crest waiter-retire bot
-  crest waiter-retire --logical-id 9
-  ```
-
-  `waiter-register` allocates a `socket_inbox` logical agent (`addressable: true`, `incarnation_id: null`). Socket clients connect to `crestd.sock`, send `{"method":"inbox.claim","params":{"agent_id":ID}}`, receive due `queued` deliveries as `inbox.delivery` NDJSON events, and acknowledge them with `{"method":"inbox.ack","params":{"delivery_id":ID}}`. Disconnecting preserves queued deliveries and starts `--waiter-grace-ms` expiry; `waiter-retire` ends targeting, marks queued socket deliveries `target_unavailable`, cancels open waiter-waiting asks, and notifies owing Rex blocks.
-
-- `clear`, `renew`, and `renew-cancel`: reset harness context or schedule prepare/clear/resume cycles:
-
-  ```sh
-  crest clear reviewer
-  crest renew --agent-id 2 --incarnation-id 5 --prepare-prompt "Save state" --prompt "Resume work" --on-timeout abort
-  crest renew --prepare-prompt "Checkpoint" --prompt "Continue" --on-timeout proceed --every 45m
-  crest renew-cancel <renew-id> --reason "superseded"
-  ```
-
-  `clear` submits `/clear` (`claude`, `codex`, `agy`, `opencode`) or `/new` (`pi`, `grok`) and waits for rotation proof (`OnClear` backends `claude`, `pi`, `grok` require `crest session-report` with a new `native_session_id`; `clear_unproven` blocks subsequent clears until rotation). `renew` requires exact `--agent-id` + `--incarnation-id` (or defaults to self), delivers a target-owed prepare ask, holds ordinary deliveries while clearing, injects `<crest-system renew=…>` once rotated, and enforces active-occupancy clocks (`--every` ticks only while OSC 7501 is `working`/`blocked`). Only `renew-cancel` by the requester or target cancels a non-clearing renew (`cancel` refuses `renew_prepare_ask`).
+- Context reset (`clear`, `renew`, `renew-cancel`): read [context-reset](context-reset.md).
 
 - `notice` and `notices`: record and inspect durable operator notices:
 
@@ -110,7 +106,9 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
   crest recover
   ```
 
-  `recover` is idempotent: it moves abandoned `declared`/`starting` launches and `submitted` deliveries to `unknown` (never blindly re-sending writes that may have hit Rex), then takes a fresh Rex snapshot. Live blocks with a cleared/default Rex label have their Crest `public_name` re-projected; missing or exited blocks end cleanly.
+  - `recover` is safe to repeat. It moves interrupted launches and `submitted` deliveries to `unknown` and never resends them.
+  - It then checks Rex: live blocks with a cleared label get their Crest name back, and missing or exited blocks become `lost`.
+  - `crestd` runs the same recovery at startup.
 
 ## Addressing recovery
 

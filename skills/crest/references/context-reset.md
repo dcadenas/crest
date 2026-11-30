@@ -1,0 +1,42 @@
+# Clear and renew an agent's context
+
+Read before you run `clear`, `renew`, or `renew-cancel`.
+
+## Clear
+
+```sh
+crest clear reviewer
+crest clear --agent-id 2
+```
+
+Crest types the backend's clear command into the agent's block, then waits for proof that a new harness session started:
+
+| Backend | Command | Proof |
+| --- | --- | --- |
+| `claude` | `/clear` | the harness hook reports a new session before `clear` returns |
+| `pi`, `grok` | `/new` | same as `claude` |
+| `codex`, `opencode`, `agy` | `/clear` | none; the next prompt starts the new session |
+
+- Ordinary deliveries to the agent are held while a clear waits for proof.
+- If proof never arrives, the clear ends `unknown`. Later clears then fail with `clear_unproven` until a `session-report` shows a new session.
+- Proof depends on the harness hook (`hooks/crest-session-start.sh`) calling `crest session-report`. Without the hook, `claude`, `pi`, and `grok` clears cannot succeed.
+- Other backends fail with `incompatible_runtime`.
+
+## Renew
+
+`renew` runs three steps: a prepare ask, a clear, then a resume prompt.
+
+```sh
+crest renew --prepare-prompt "Save state to NOTES.md" --prompt "Resume from NOTES.md" --on-timeout abort
+crest renew --agent-id 2 --incarnation-id 5 --prepare-prompt "Checkpoint" --prompt "Continue" --on-timeout proceed --every 45m
+crest renew-cancel <renew-id> --reason "superseded"
+```
+
+1. Crest sends the target an ask with `--prepare-prompt`. The target replies `--final` when its state is saved.
+2. Crest clears the context, holding ordinary deliveries until the clear completes.
+3. Crest injects `<crest-system renew=…>` carrying `--prompt`, once.
+
+- Without `--agent-id` and `--incarnation-id`, renew acts on the calling agent. A target needs both ids; aliases are refused.
+- `--on-timeout abort` stops the cycle if the prepare ask gets no final reply within `--prepare-timeout`. `--on-timeout proceed` clears anyway.
+- `--every DUR` repeats the cycle. Its clock advances only while the agent is `working` or `blocked`, never while idle.
+- Cancel with `crest renew-cancel`; plain `crest cancel` refuses the prepare ask. Only the requester or the target can cancel, and not while the cycle is clearing.

@@ -4,24 +4,20 @@ Read when handling ambiguous deliveries, queued holds, reminders, or cancellatio
 
 Contents: [Method details](#method-details); [Delivery outcomes and holds](#delivery-outcomes-and-holds); [Reminders and cancellation](#reminders-and-cancellation).
 
+Read [scheduling](scheduling.md) for delayed and repeating tells, and [pull-replies](pull-replies.md) for `--reply-delivery pull`.
+
 ## Method details
 
-- `tell`: deliver one-way information to `<TARGET>` (alias or `--recipient-id ID`) with no reply obligation (optionally delayed or repeating):
+- `tell`: deliver one-way information to `<TARGET>` (alias or `--recipient-id ID`) with no reply obligation:
 
   ```sh
   crest tell coordinator --file ./update.md
   crest tell --recipient-id 1 --stdin <<'EOF'
   Finished verifying the patch.
   EOF
-  crest tell worker --due-in 15m --body "follow-up"
-  crest tell worker --due-at 2026-12-01T12:00:00Z --body "release window"
-  crest tell worker --every 30m --body "check queue"
-  crest schedules [--agent worker] [--all]
-  crest schedule-cancel <schedule-id> --reason "obsolete"
-  crest schedule-cancel --delivery-id <del-id> --reason "not needed"
   ```
 
-  One-shot delayed tells remain `queued` (`hold_reason = "scheduled"`) until their due timestamp (`now_ms >= scheduled_at_ms`), can be cancelled before first Rex write (`--delivery-id`), and transition to `unknown` (`missed_scheduled_delivery`) if `crestd` was down past their due time. Repeating `tell --every` schedules coalesce missed wall intervals on recovery, skip when a prior materialized delivery is still `queued`/`submitted` (never suppressing after `unknown`), emit at most one `schedule_target_unavailable` notice per unavailable streak, and are cancellable by the requester, target agent, or operator.
+  For delayed or repeating tells, read [scheduling](scheduling.md).
 
   Envelope written into the target Rex block:
 
@@ -37,12 +33,8 @@ Contents: [Method details](#method-details); [Delivery outcomes and holds](#deli
 
   ```sh
   crest ask reviewer --file ./task.md
-  crest ask reviewer --reply-delivery pull --file ./task.md
   crest ask reviewer --remind-after-ms 900000 --file ./urgent.md
   crest ask reviewer --no-remind --file ./whenever.md
-  crest replies-claim <ask-id>
-  crest replies <ask-id> --after 0 [--lease ID] [--timeout 30s]
-  crest replies-ack <ask-id> <message-id> --lease ID
   ```
 
   Envelope written into the target Rex block:
@@ -53,7 +45,7 @@ Contents: [Method details](#method-details); [Delivery outcomes and holds](#deli
   </crest>
   ```
 
-  Default reminder interval is `2700000` ms (45 minutes). Save the returned `message_id` (`5` above) for tracking, cancellation, or `crest ask-info 5`. Use `--reply-delivery pull` (`rex_prompt` callers only) to route replies and owing-side cancellations into an ask-scoped pull sink instead of injecting the waiting Rex block: claim/rotate an exclusive lease via `replies-claim`, non-destructively read/long-poll via `replies --after CURSOR` (up to `60s`), and resolve `final_reply` exact-once via `replies-ack --lease ID` (`stale_lease` on old leases).
+  Default reminder interval is `2700000` ms (45 minutes). Save the returned `message_id` (`5` above) for tracking, cancellation, or `crest ask-info 5`. To read replies programmatically instead of having them injected, read [pull-replies](pull-replies.md).
 
   For one-way operator messages without a Rex block, pass `--from-operator` to `crest tell` or `crest start --tell` (`ask` requires an identified agent sender).
 

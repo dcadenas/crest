@@ -15,7 +15,15 @@ fn skill_flag_matches_canonical_skill_markdown_byte_for_byte() {
     let printed = String::from_utf8(output.stdout).expect("utf8");
     assert_eq!(printed, on_disk);
 
-    for rel in ["references/lifecycle.md", "references/messaging.md"] {
+    let mut docs = on_disk.clone();
+    for rel in [
+        "references/lifecycle.md",
+        "references/messaging.md",
+        "references/scheduling.md",
+        "references/pull-replies.md",
+        "references/socket-waiters.md",
+        "references/context-reset.md",
+    ] {
         assert!(on_disk.contains(rel), "SKILL.md should link to `{rel}`");
         let ref_contents =
             fs::read_to_string(skill_dir.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
@@ -23,7 +31,14 @@ fn skill_flag_matches_canonical_skill_markdown_byte_for_byte() {
             !ref_contents.trim().is_empty(),
             "reference `{rel}` must not be empty"
         );
+        docs.push_str(&ref_contents);
     }
+
+    let help = Command::new(env!("CARGO_BIN_EXE_crest"))
+        .arg("--help")
+        .output()
+        .expect("run crest --help");
+    let help = String::from_utf8(help.stdout).expect("utf8");
 
     for cmd in [
         "crest adopt",
@@ -60,6 +75,19 @@ fn skill_flag_matches_canonical_skill_markdown_byte_for_byte() {
         "crest recover",
         "crest session-report",
     ] {
-        assert!(on_disk.contains(cmd), "SKILL.md should document `{cmd}`");
+        let name = cmd.trim_start_matches("crest ");
+        assert!(
+            docs.contains(cmd) || docs.contains(&format!("`{name} ")),
+            "SKILL.md or a reference should document `{cmd}`"
+        );
+        assert!(
+            help.contains(&format!("  {name} ")),
+            "`crest --help` should list `{name}`"
+        );
+        let cmd_help = Command::new(env!("CARGO_BIN_EXE_crest"))
+            .args([name, "--help"])
+            .output()
+            .expect("run crest <command> --help");
+        assert!(cmd_help.status.success(), "`crest {name} --help` failed");
     }
 }

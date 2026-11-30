@@ -70,7 +70,7 @@ Crest enforces a strict **authority split**: **Rex** is the sole authority for l
 
 ## Skills
 
-- **`skills/crest/`** — Agent-facing coordination skill (`SKILL.md` + `references/lifecycle.md` + `references/messaging.md`). `SKILL.md` is embedded in `crest` via `include_str!` and checked byte-for-byte against `crest --skill` (along with valid relative reference links and documented commands) by `tests/skill_package.rs`. `Cargo.toml` packages both `SKILL.md` and `skills/crest/references/*.md`.
+- **`skills/crest/`** — Agent-facing coordination skill: a short `SKILL.md` with trigger lines into one reference per procedure under `references/`. `SKILL.md` is embedded in `crest` via `include_str!`. `tests/skill_package.rs` checks it byte-for-byte against `crest --skill`, checks that every command is documented in `SKILL.md` or a reference, and checks that every command appears in `crest --help` with a working `crest <command> --help` (`src/cli_help.rs`). When you add a command, add its entry to `src/cli_help.rs` and document it in the matching reference. `Cargo.toml` packages both `SKILL.md` and `skills/crest/references/*.md`.
 - **`skills/crest-deploy/` & `skills/crest-diagnose/`** — Maintainer skills for working *on* Crest itself (kept outside the crate `include` list). Symlinked locally under git-ignored `.agents/skills/` and `.claude/skills/`.
 
 ## Further Reading
