@@ -420,7 +420,7 @@ pub struct ClearProtocol {
 #[must_use]
 pub fn clear_protocol_for(backend_kind: &str) -> Option<ClearProtocol> {
     match backend_kind {
-        "claude" | "codex" => Some(ClearProtocol {
+        "claude" => Some(ClearProtocol {
             command: "/clear",
             rotation_timing: RotationTiming::OnClear,
         }),
@@ -428,7 +428,12 @@ pub fn clear_protocol_for(backend_kind: &str) -> Option<ClearProtocol> {
             command: "/new",
             rotation_timing: RotationTiming::OnClear,
         }),
-        "opencode" | "agy" => Some(ClearProtocol {
+        // Codex 0.172 fires its `SessionStart` hook only when a turn begins, both at
+        // launch and after `/clear` (measured live 2026-11-30), so the replacement
+        // session is observable only with the next prompt. Treating it as `OnClear`
+        // deadlocked: the clear held deliveries while waiting for a rotation that
+        // needed a delivered prompt.
+        "codex" | "opencode" | "agy" => Some(ClearProtocol {
             command: "/clear",
             rotation_timing: RotationTiming::OnNextPrompt,
         }),
@@ -656,5 +661,17 @@ mod tests {
             serde_json::from_str::<AgentId>("9").expect("valid").get(),
             9
         );
+    }
+
+    #[test]
+    fn clear_protocols_match_observed_rotation() {
+        let timing = |b: &str| clear_protocol_for(b).expect("supported").rotation_timing;
+        assert_eq!(timing("claude"), RotationTiming::OnClear);
+        assert_eq!(timing("pi"), RotationTiming::OnClear);
+        // Codex reports the replacement session only when the next turn begins.
+        assert_eq!(timing("codex"), RotationTiming::OnNextPrompt);
+        assert_eq!(timing("opencode"), RotationTiming::OnNextPrompt);
+        assert_eq!(timing("agy"), RotationTiming::OnNextPrompt);
+        assert!(clear_protocol_for("bash").is_none());
     }
 }

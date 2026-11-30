@@ -95,7 +95,7 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
   crest renew-cancel <renew-id> --reason "superseded"
   ```
 
-  `clear` submits `/clear` (`claude`, `codex`, `agy`, `opencode`) or `/new` (`pi`, `grok`) and waits for rotation proof (`OnClear` backends `claude`, `codex`, `pi`, `grok` require `crest session-report` with a new `native_session_id`; `clear_unproven` blocks subsequent clears until rotation). `renew` requires exact `--agent-id` + `--incarnation-id` (or defaults to self), delivers a target-owed prepare ask, holds ordinary deliveries while clearing, injects `<crest-system renew=…>` once rotated, and enforces active-occupancy clocks (`--every` ticks only while OSC 7501 is `working`/`blocked`). Only `renew-cancel` by the requester or target cancels a non-clearing renew (`cancel` refuses `renew_prepare_ask`).
+  `clear` submits `/clear` (`claude`, `codex`, `agy`, `opencode`) or `/new` (`pi`, `grok`) and waits for rotation proof (`OnClear` backends `claude`, `pi`, `grok` require `crest session-report` with a new `native_session_id`; `clear_unproven` blocks subsequent clears until rotation). `renew` requires exact `--agent-id` + `--incarnation-id` (or defaults to self), delivers a target-owed prepare ask, holds ordinary deliveries while clearing, injects `<crest-system renew=…>` once rotated, and enforces active-occupancy clocks (`--every` ticks only while OSC 7501 is `working`/`blocked`). Only `renew-cancel` by the requester or target cancels a non-clearing renew (`cancel` refuses `renew_prepare_ask`).
 
 - `notice` and `notices`: record and inspect durable operator notices:
 
