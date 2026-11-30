@@ -18,11 +18,15 @@ pub struct CrestPaths {
     pub rex_socket_path: PathBuf,
 }
 
-/// Ambient Rex seat environment variables injected into managed blocks.
+/// Ambient Rex seat environment variables.
+///
+/// Rex exports `$REX_BLOCK` into every block it spawns but not `$REX_SESSION`;
+/// block IDs are globally unique, so `crestd` resolves a missing session from
+/// the block. Each variable is therefore read independently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmbientRexSeat {
-    /// `$REX_SESSION`
-    pub session_id: String,
+    /// `$REX_SESSION`, when set.
+    pub session_id: Option<String>,
     /// `$REX_BLOCK`
     pub block_id: String,
 }
@@ -67,20 +71,18 @@ impl CrestPaths {
 }
 
 impl AmbientRexSeat {
-    /// Read `$REX_SESSION` and `$REX_BLOCK` from the current environment if both are set.
+    /// Read `$REX_BLOCK` (required) and `$REX_SESSION` (optional) from the current environment.
     #[must_use]
     pub fn from_env() -> Option<Self> {
-        let session_id = env::var("REX_SESSION")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())?;
-        let block_id = env::var("REX_BLOCK")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())?;
+        let read = |key: &str| {
+            env::var(key)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
         Some(Self {
-            session_id,
-            block_id,
+            session_id: read("REX_SESSION"),
+            block_id: read("REX_BLOCK")?,
         })
     }
 }

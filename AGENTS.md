@@ -33,7 +33,7 @@ Crest enforces a strict **authority split**: **Rex** is the sole authority for l
 
 - `src/domain.rs` — Positive `i64` newtype IDs (`AgentId`, `IncarnationId`, `OperationId`, `MessageId`, `DeliveryId`, `NoticeId`) and state enums.
 - `src/name.rs` — Crest public alias grammar (`^[a-z][a-z0-9_-]{0,31}$`), working-directory alias derivation, and default Rex block label detection (`""`, `"terminal"`, `"shell"`, `"untitled"`, etc.).
-- `src/paths.rs` — XDG/platform paths (`crest.sock`, `crest.sqlite3`, `last-response.ndjson`, Rex `server.sock`) and ambient `$REX_SESSION` / `$REX_BLOCK`.
+- `src/paths.rs` — XDG/platform paths (`crest.sock`, `crest.sqlite3`, `last-response.ndjson`, Rex `server.sock`) and ambient `$REX_BLOCK` (Rex exports no `$REX_SESSION`; `crestd` resolves it from the block binding or a fresh snapshot).
 - `src/envelope.rs` — Escaped `<crest …>`, `<crest-reminder …>`, and `<crest-system …>` terminal envelopes (`<`, `>`, `&` XML-escaped).
 - `src/rex.rs` — Typed synchronous WebSocket-over-Unix-socket client for `rex.control.v1` (API revisions `18..=24`). Calls `session.attach` per connection before session-scoped RPCs (`ensure_attached`), omits `"env"` from `com.superlogical.terminal.shell` launch options (`additionalProperties: false`), supports split/window/detached placement, and polls OSC 7501 `program_status`.
 - `src/rex_exec.rs` — Off-thread bounded Rex RPC executor with `Snapshot` (coalesced), `Session`, and `Block` lanes so `crestd` never stalls its accept/tick loop on slow Rex RPCs.

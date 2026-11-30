@@ -375,8 +375,9 @@ impl DaemonState {
         self.send_client_response(client_id, &response);
     }
 
-    fn handle_parsed_request(&mut self, client_id: u64, req: RpcRequest) {
+    fn handle_parsed_request(&mut self, client_id: u64, mut req: RpcRequest) {
         let now_ms = Store::now_ms();
+        self.service.complete_caller_seat(&mut req.caller);
         if let Some(idem_res) = self.service.begin_idempotency(&req, now_ms) {
             let response = match idem_res {
                 Ok(value) => RpcResponse::success(value),
@@ -1277,6 +1278,9 @@ impl DaemonState {
         match result {
             Ok(RexJobResult::Spawned { block_id }) => {
                 if let Some(timeout) = prepared.wait_ready {
+                    if let Err(err) = self.service.record_starting_block(&prepared, &block_id) {
+                        eprintln!("crestd: could not record starting block {block_id}: {err}");
+                    }
                     let deadline = Instant::now() + timeout;
                     let session_id = prepared.session_id.clone();
                     let job_id = self.alloc_job_id();

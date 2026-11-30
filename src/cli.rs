@@ -78,7 +78,7 @@ where
     let mut caller = CallerContext {
         sender_id: None,
         native_session_id: None,
-        rex_session_id: ambient.as_ref().map(|a| a.session_id.clone()),
+        rex_session_id: ambient.as_ref().and_then(|a| a.session_id.clone()),
         rex_block_id: ambient.map(|a| a.block_id),
     };
 
@@ -2044,7 +2044,7 @@ fn help_text() -> &'static str {
         "  --socket PATH          Override crestd Unix socket\n",
         "  --sender-id ID         Explicit Crest AgentId\n",
         "  --session ID           Resolve caller by native harness session ID\n",
-        "  --rex-session ID       Explicit Rex session ID (default: $REX_SESSION)\n",
+        "  --rex-session ID       Explicit Rex session ID (default: $REX_SESSION, else resolved from the block)\n",
         "  --rex-block ID         Explicit Rex block ID (default: $REX_BLOCK)\n",
         "  --idempotency-key KEY  Idempotency key for mutating requests\n",
         "  --json                 Pretty-print JSON output\n",

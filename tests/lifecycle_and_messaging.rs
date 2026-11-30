@@ -1970,3 +1970,149 @@ fn socket_waiter_grace_expiry_retires_disconnected_waiter() {
     let (_, _, claim_err) = claim_inbox_stream(&daemon.socket_path, bot_id);
     assert_eq!(claim_err["ok"], false);
 }
+
+/// Rex exports only `$REX_BLOCK` into blocks; every caller path must resolve the session from it.
+#[test]
+fn block_only_rex_env_resolves_caller_session() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:other", "other");
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:rev", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 400, None, None);
+    daemon.wait_socket_ready();
+
+    let coord = [("REX_BLOCK", "block:coord")];
+    let rev = [("REX_BLOCK", "block:rev")];
+    let adopted = run_json(&daemon, &rev, &["adopt", "--name", "reviewer"]);
+    assert_eq!(adopted["rex_session_id"], "session:main");
+    run_json(&daemon, &coord, &["adopt", "--name", "coord"]);
+
+    assert_eq!(
+        run_json(&daemon, &rev, &["whoami"])["public_name"],
+        "reviewer"
+    );
+    let reported = run_json(
+        &daemon,
+        &rev,
+        &[
+            "session-report",
+            "--session-id",
+            "native-1",
+            "--backend",
+            "claude",
+        ],
+    );
+    assert_eq!(reported["native_session_id"], "native-1");
+
+    run_json(
+        &daemon,
+        &coord,
+        &["tell", "reviewer", "--body", "block-only hello"],
+    );
+    for _ in 0..40 {
+        if !rex.pastes("block:rev").is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let pastes = rex.pastes("block:rev");
+    assert!(pastes[0].contains("<crest from=coord"), "{pastes:?}");
+
+    // The session-start hook needs only `$REX_BLOCK`.
+    let hook_path = concat!(env!("CARGO_MANIFEST_DIR"), "/hooks/crest-session-start.sh");
+    let mut child = Command::new(hook_path)
+        .arg("claude")
+        .env_remove("REX_SESSION")
+        .env("REX_BLOCK", "block:rev")
+        .env("CREST_BIN", env!("CARGO_BIN_EXE_crest"))
+        .env("CREST_SOCKET_PATH", &daemon.socket_path)
+        .env("CREST_RECEIPT_PATH", &daemon.receipt_path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn session-start hook");
+    child
+        .stdin
+        .take()
+        .expect("hook stdin")
+        .write_all(br#"{"session_id":"native-2","hook_event_name":"SessionStart"}"#)
+        .expect("write hook stdin");
+    assert!(child.wait().expect("wait hook").success());
+    assert_eq!(
+        run_json(&daemon, &[], &["--session", "native-2", "whoami"])["public_name"],
+        "reviewer"
+    );
+}
+
+/// A harness reports its session at launch, while `start --wait-ready` is still `starting`.
+#[test]
+fn session_report_binds_during_start_readiness_wait() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.set_spawn_osc_state("unknown");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 400, None, None);
+    daemon.wait_socket_ready();
+
+    let sock = daemon.socket_path.clone();
+    let receipt = daemon.receipt_path.clone();
+    let start = thread::spawn(move || {
+        Command::new(env!("CARGO_BIN_EXE_crest"))
+            .arg("--socket")
+            .arg(&sock)
+            .env("CREST_RECEIPT_PATH", &receipt)
+            .env_remove("REX_SESSION")
+            .env("REX_BLOCK", "block:coord")
+            .args([
+                "start",
+                "--name",
+                "worker",
+                "--cwd",
+                "/tmp/repo",
+                "--backend",
+                "claude",
+                "--wait-ready",
+            ])
+            .output()
+            .expect("crest start")
+    });
+    for _ in 0..80 {
+        if rex.spawn_count() == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(rex.spawn_count(), 1);
+    thread::sleep(Duration::from_millis(60));
+
+    let early = [("REX_BLOCK", "block:spawned-1")];
+    let reported = run_json(
+        &daemon,
+        &early,
+        &[
+            "session-report",
+            "--session-id",
+            "early-1",
+            "--backend",
+            "claude",
+        ],
+    );
+    assert_eq!(reported["native_session_id"], "early-1");
+
+    rex.set_osc_status("block:spawned-1", "idle", None, true);
+    let out = start.join().expect("join start");
+    assert!(
+        out.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let whoami = run_json(&daemon, &[], &["--session", "early-1", "whoami"]);
+    assert_eq!(whoami["public_name"], "worker");
+    assert_eq!(whoami["incarnation_state"], "ready");
+}

@@ -1097,6 +1097,7 @@ impl CrestService {
         now_ms: i64,
     ) -> Result<PreparedStart, ServiceError> {
         validate_launch_params(&p)?;
+        let caller = &caller_with_snapshot_session(caller, snapshot);
 
         let initial_message = self.parse_initial_message(caller, &p)?;
         let session_id = resolve_target_rex_session(
@@ -1416,6 +1417,7 @@ impl CrestService {
         snapshot: &RexSnapshot,
         now_ms: i64,
     ) -> Result<PreparedAdopt, ServiceError> {
+        let caller = &caller_with_snapshot_session(caller, snapshot);
         let p: AdoptParams = parse_params(params)?;
         if p.parentless && p.parent_id.is_some() {
             return Err(ServiceError::Invalid {
@@ -3298,6 +3300,34 @@ impl CrestService {
         }
     }
 
+    /// Record the Rex block created for a `starting` launch before its readiness wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite failure.
+    pub fn record_starting_block(
+        &mut self,
+        prepared: &PreparedStart,
+        block_id: &str,
+    ) -> Result<(), ServiceError> {
+        Ok(self
+            .store
+            .record_starting_block(prepared.launch.incarnation_id, block_id)?)
+    }
+
+    /// Fill a block-only caller's Rex session from Crest's own binding for that block.
+    ///
+    /// Rex exports `$REX_BLOCK` but not `$REX_SESSION` into blocks. Unbound blocks
+    /// (first `adopt`) are filled later from a fresh snapshot.
+    pub fn complete_caller_seat(&self, caller: &mut CallerContext) {
+        if caller.rex_session_id.is_none()
+            && let Some(blk) = caller.rex_block_id.as_deref()
+            && let Ok(Some(sess)) = self.store.rex_session_for_block(blk)
+        {
+            caller.rex_session_id = Some(sess);
+        }
+    }
+
     fn resolve_required_caller(&self, caller: &CallerContext) -> Result<AgentRecord, ServiceError> {
         self.resolve_optional_caller(caller)?
             .ok_or_else(|| ServiceError::Invalid {
@@ -3453,6 +3483,18 @@ fn parse_params_or_default<T: for<'de> Deserialize<'de> + Default>(
     } else {
         parse_params(params)
     }
+}
+
+/// Fill a block-only caller's Rex session from a fresh snapshot (Rex exports only `$REX_BLOCK`).
+fn caller_with_snapshot_session(caller: &CallerContext, snapshot: &RexSnapshot) -> CallerContext {
+    let mut caller = caller.clone();
+    if caller.rex_session_id.is_none()
+        && let Some(blk) = caller.rex_block_id.as_deref()
+        && let Some(obs) = snapshot.blocks.iter().find(|b| b.block_id == blk)
+    {
+        caller.rex_session_id = Some(obs.session_id.clone());
+    }
+    caller
 }
 
 fn resolve_target_rex_session(

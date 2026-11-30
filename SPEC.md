@@ -69,6 +69,8 @@ Public aliases **MUST** satisfy `^[a-z][a-z0-9_-]{0,31}$` (lowercase ASCII start
 ### Seat Model, Lifecycle, and Identity Continuity
 
 1. A live incarnation seat is `(rex_session_id, rex_block_id)`.
+   - Rex exports only `$REX_BLOCK` (no `$REX_SESSION`) into blocks it spawns. Rex block IDs are globally unique, so when a caller supplies a block without a session, `crestd` **MUST** resolve the session from Crest's own binding for that block, or, for an unbound block (`adopt`, the `start` caller), from the fresh Rex snapshot. `$REX_SESSION` or `--rex-session` is honoured when supplied.
+   - When Rex answers a `start`/`handoff` spawn that will wait for readiness, Crest **MUST** record the created block on the `Starting` incarnation before the wait, so a harness `session-report` sent at launch binds and a crash during the wait leaves a real seat for recovery and `adopt`.
 2. Only one `Ready` incarnation **MAY** hold a given public alias or a given `(rex_session_id, rex_block_id)` seat at a time. At most one `Starting` incarnation **MAY** hold a given `(rex_session_id, rex_block_id)` seat at a time; during `handoff`, a `Starting` replacement **MAY** coexist with its targeted `Ready` predecessor until `commit_launch_ready` atomically promotes the replacement and marks the predecessor `superseded`.
 3. A `Ready` seat's Rex block label **MUST** project Crest's public alias:
    - If the live Rex block label is empty or Rex's default label (`shell`, `sh`, `bash`, `zsh`, `fish`, `Terminal`, or `Block <hex>`), Crest **MUST** repair it via `session.set_block_label`.
@@ -80,7 +82,7 @@ Public aliases **MUST** satisfy `^[a-z][a-z0-9_-]{0,31}$` (lowercase ASCII start
 6. `handoff` starts a replacement incarnation for a `Ready` target agent (optionally via `--replace`), superseding the predecessor cleanly upon readiness.
 7. `rename` validates the new public alias grammar, fails closed if the new alias is held live, persists `pending_rename_name` before invoking Rex `session.set_block_label`, and reconciles cleanly across crashes (`recover` commits or clears `pending_rename_name` from the live Rex block label).
 8. `retire` defaults to soft-retirement (`--close-block` closes the Rex block via `block.close`); both mark the `Ready` incarnation `retired` and orphan open/in-progress obligations owed by that agent.
-9. `crest session-report` records `(backend_kind, native_session_id)` onto the `Ready` incarnation bound to `(rex_session_id, rex_block_id)` so `crest whoami --session <id>` resolves unambiguously.
+9. `crest session-report` records `(backend_kind, native_session_id)` onto the `Starting` or `Ready` incarnation bound to `(rex_session_id, rex_block_id)` so `crest whoami --session <id>` resolves unambiguously.
 10. `who`, `name-info`, `attribution`, and `report` expose live vs durable agent bindings, parent/attribution metadata, active obligation counts, notices, and historical states (`--agent-id`, `--incarnation-id`, `--history`, `--resolve`, `--refresh`, `--live`, `--active`).
 11. `crest notice` persists durable `operator_notices` (`--kind`, `--agent`, `--message-id`, etc.).
 12. `crestd` executes all blocking Rex RPCs and readiness polling off the main NDJSON accept/tick thread (`rex_exec.rs`) so slow blocks never starve concurrent client requests.

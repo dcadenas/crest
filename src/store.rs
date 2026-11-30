@@ -1161,6 +1161,49 @@ impl Store {
         Ok(())
     }
 
+    /// Record the block Rex created for a still-`starting` launch, replacing its `pending:` placeholder.
+    ///
+    /// Called as soon as Rex answers the spawn, before any readiness wait, so a
+    /// harness `session-report` from the new block can bind during startup and a
+    /// crash during the wait leaves a real seat for recovery and `adopt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite error.
+    pub fn record_starting_block(
+        &mut self,
+        incarnation_id: IncarnationId,
+        rex_block_id: &str,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE incarnations SET rex_block_id = ?1 WHERE id = ?2 AND state = 'starting'",
+            params![rex_block_id, incarnation_id],
+        )?;
+        Ok(())
+    }
+
+    /// Return the Rex session that a block was bound in, if Crest has ever bound it.
+    ///
+    /// Rex block IDs are globally unique and never reused, so any historical
+    /// incarnation on the block names the right session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite error.
+    pub fn rex_session_for_block(&self, rex_block_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT rex_session_id FROM incarnations
+                 WHERE rex_block_id = ?1
+                 ORDER BY CASE WHEN state IN ('starting', 'ready', 'retiring') THEN 0 ELSE 1 END, id DESC
+                 LIMIT 1",
+                params![rex_block_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Record a `SessionStart` hook's backend kind and native session ID onto the live seat.
     ///
     /// # Errors

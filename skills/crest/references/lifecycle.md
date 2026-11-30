@@ -10,7 +10,7 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
 
   ```sh
   crest adopt --name coordinator
-  crest adopt --rex-session "$REX_SESSION" --rex-block "$REX_BLOCK" --name task-foo --backend claude
+  crest adopt --name task-foo --backend claude   # seat from $REX_BLOCK; pass --rex-session/--rex-block only from outside the block
   crest adopt --name task-foo --logical-id 4 --parentless
   ```
 
@@ -44,7 +44,7 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
 
   Fails closed if `--name` is already held live. Persists `pending_rename_name` before mutating the Rex block label so `recover` reconciles cleanly across crashes.
 
-- `session-report`: record the harness native session ID for an already bound seat so `crest --session NATIVE_ID` and `crest whoami --session NATIVE_ID` resolve even when `$REX_SESSION` / `$REX_BLOCK` are absent:
+- `session-report`: record the harness native session ID for an already bound seat so `crest --session NATIVE_ID` and `crest whoami --session NATIVE_ID` resolve even when `$REX_BLOCK` is absent:
 
   ```sh
   crest session-report --session-id <native-id> --backend claude
@@ -93,7 +93,7 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
   crest renew-cancel <renew-id> --reason "superseded"
   ```
 
-  `clear` submits `/clear` (`claude`, `agy`, `opencode`) or `/new` (`codex`, `pi`) and waits for rotation proof (`OnClear` backends require `crest session-report` with a new `native_session_id`; `clear_unproven` blocks subsequent clears until rotation). `renew` requires exact `--agent-id` + `--incarnation-id` (or defaults to self), delivers a target-owed prepare ask, holds ordinary deliveries while clearing, injects `<crest-system renew=…>` once rotated, and enforces active-occupancy clocks (`--every` ticks only while OSC 7501 is `working`/`blocked`). Only `renew-cancel` by the requester or target cancels a non-clearing renew (`cancel` refuses `renew_prepare_ask`).
+  `clear` submits `/clear` (`claude`, `codex`, `agy`, `opencode`) or `/new` (`pi`, `grok`) and waits for rotation proof (`OnClear` backends `claude`, `codex`, `pi`, `grok` require `crest session-report` with a new `native_session_id`; `clear_unproven` blocks subsequent clears until rotation). `renew` requires exact `--agent-id` + `--incarnation-id` (or defaults to self), delivers a target-owed prepare ask, holds ordinary deliveries while clearing, injects `<crest-system renew=…>` once rotated, and enforces active-occupancy clocks (`--every` ticks only while OSC 7501 is `working`/`blocked`). Only `renew-cancel` by the requester or target cancels a non-clearing renew (`cancel` refuses `renew_prepare_ask`).
 
 - `notice` and `notices`: record and inspect durable operator notices:
 
@@ -114,7 +114,7 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
 
 When `crest` reports `caller_unknown` inside a Rex block that has not been named yet:
 
-1. Check `crest who --all` to verify whether a binding already exists on your `$REX_SESSION` and `$REX_BLOCK`.
+1. Check `crest who --all` to verify whether a binding already exists on your `$REX_BLOCK`.
 2. If you know an existing `agent_id` or `native_session_id` already bound to your seat, pass `--sender-id ID` or `--session NATIVE_ID` instead of creating a new identity.
 3. Only if the current Rex block has no active Crest identity, run `crest adopt --name <alias>` from inside that block (or pass `--rex-session SID --rex-block BID`).
 

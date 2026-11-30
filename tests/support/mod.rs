@@ -38,6 +38,8 @@ pub struct FakeRexInner {
     pub block_order: Vec<String>,
     pub next_block_seq: u64,
     pub spawn_count: usize,
+    /// Initial OSC 7501 state for spawned blocks (`None` means `idle`).
+    pub spawn_osc_state: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +125,10 @@ impl FakeRexServer {
         if let Some(blk) = g.blocks.get_mut(block_id) {
             blk.delay_ms = delay_ms;
         }
+    }
+
+    pub fn set_spawn_osc_state(&self, state: &str) {
+        self.inner.lock().expect("lock").spawn_osc_state = Some(state.to_string());
     }
 
     pub fn set_osc_status(
@@ -455,6 +461,7 @@ fn handle_spawn_block(
     g.next_block_seq += 1;
     g.spawn_count += 1;
     let block_id = format!("block:spawned-{}", g.next_block_seq);
+    let spawn_osc_state = g.spawn_osc_state.clone().unwrap_or_else(|| "idle".into());
     g.block_order.push(block_id.clone());
     g.blocks.insert(
         block_id.clone(),
@@ -465,7 +472,7 @@ fn handle_spawn_block(
             cwd,
             command,
             placement: placement.into(),
-            osc_state: "idle".into(),
+            osc_state: spawn_osc_state,
             osc_kind: None,
             auto_work_on_enter: true,
             exited: false,

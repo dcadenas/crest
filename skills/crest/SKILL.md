@@ -64,9 +64,9 @@ crest --version
 
 ## Caller identity and addressing
 
-Caller identity defaults to the `ready` binding for `$REX_SESSION` + `$REX_BLOCK`. Address a recipient by its live alias or `--recipient-id ID`, never both together.
+Caller identity defaults to the `ready` binding for `$REX_BLOCK` (Rex exports only `$REX_BLOCK`; `crestd` resolves the session from it, and `$REX_SESSION` is honoured when set). Address a recipient by its live alias or `--recipient-id ID`, never both together.
 
-When `$REX_SESSION` or `$REX_BLOCK` is empty (for tools running outside the Rex block), resolve your identity from evidence before asking anyone:
+When `$REX_BLOCK` is empty (for tools running outside the Rex block), resolve your identity from evidence before asking anyone:
 
 1. If you know your Crest `agent_id` from a receipt or launch note, pass `--sender-id ID`.
 2. If you know your harness native session ID (recorded via `crest session-report`), run `crest whoami --session ID` to confirm your identity, then pass `--session ID` or `--sender-id ID`.
