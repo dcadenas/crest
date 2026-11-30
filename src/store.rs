@@ -716,6 +716,7 @@ impl Store {
             still_live.push(rec);
         }
         settle_unknown_launches_tx(&tx, snapshot, now_ms)?;
+        settle_unknown_bound_tx(&tx, snapshot, now_ms)?;
         tx.commit()?;
         Ok(still_live)
     }
@@ -3376,6 +3377,69 @@ fn settle_unknown_launches_tx(
     Ok(())
 }
 
+/// Settle `unknown` incarnations that were already bound (accepted launch) once their exact seat is gone.
+///
+/// A `ready` incarnation becomes `unknown` when an effect on its block (for example
+/// `retire --close-block`) loses its Rex transport mid-call. Its seat is exact, so it
+/// follows the `Ready` rule: absent or exited in a fresh snapshot means `lost`; a live
+/// seat is left alone. In-flight operations keep it untouched, and no operation outcome
+/// is rewritten.
+fn settle_unknown_bound_tx(
+    tx: &Transaction<'_>,
+    snapshot: &RexSnapshot,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let candidates: Vec<(IncarnationId, AgentId, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT i.id, i.agent_id, a.public_name, i.rex_session_id, i.rex_block_id
+             FROM incarnations i
+             JOIN agents a ON a.id = i.agent_id
+             JOIN operations so ON so.id = i.start_operation_id
+             WHERE i.state = 'unknown'
+               AND so.outcome IN ('accepted', 'succeeded')
+               AND i.rex_block_id NOT LIKE 'pending:%'
+               AND NOT EXISTS (
+                   SELECT 1 FROM operations op
+                   WHERE op.incarnation_id = i.id AND op.outcome IN ('declared', 'submitted')
+               )",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    for (inc_id, agent_id, public_name, sess, blk) in candidates {
+        if snapshot.find_block(&sess, &blk).is_some_and(|b| !b.exited) {
+            continue;
+        }
+        let changed = tx.execute(
+            "UPDATE incarnations
+             SET state = 'lost', ended_at_ms = COALESCE(ended_at_ms, ?1), pending_rename_name = NULL
+             WHERE id = ?2 AND state = 'unknown'",
+            params![now_ms, inc_id],
+        )?;
+        if changed == 0 {
+            continue;
+        }
+        let summary = format!(
+            "agent `{public_name}` (incarnation {inc_id}) was `unknown` after an interrupted effect and its seat ({sess}, {blk}) is gone; marked `lost`"
+        );
+        tx.execute(
+            "INSERT INTO operator_notices (kind, agent_id, incarnation_id, summary, created_at_ms)
+             VALUES ('incarnation_lost', ?1, ?2, ?3, ?4)",
+            params![agent_id, inc_id, summary, now_ms],
+        )?;
+    }
+    Ok(())
+}
+
 fn recover_missed_scheduled_deliveries_tx(
     tx: &Transaction<'_>,
     now_ms: i64,
@@ -4396,5 +4460,95 @@ mod tests {
             .count();
         assert_eq!(unavail_notices, 1, "only one notice per unavailable run");
         assert_ne!(delayed.delivery_id.get(), 0);
+    }
+
+    #[test]
+    fn unknown_retire_settles_to_lost_only_when_seat_is_gone() {
+        use crate::rex::BlockObservation;
+
+        let dir = tempdir().expect("tempdir");
+        let mut store = Store::open(dir.path().join("crest.sqlite3")).expect("open store");
+        let launch = store
+            .declare_launch(basic_launch(
+                "adopt",
+                "worker",
+                "/tmp/proj",
+                "s1",
+                "b1",
+                "codex",
+                100,
+            ))
+            .expect("adopt");
+        store.commit_launch_ready(launch, "b1", 101).expect("ready");
+        let rec = store.resolve_ready_by_name("worker").expect("worker");
+        let op = store.declare_retire(&rec, 200).expect("declare retire");
+        store.mark_operation_submitted(op, 200).expect("submitted");
+        store
+            .commit_retire_non_accepted(
+                op,
+                rec.agent_id,
+                launch.incarnation_id,
+                OperationOutcome::Unknown,
+                "transport dropped",
+                201,
+            )
+            .expect("unknown retire");
+
+        let state = |store: &Store| -> String {
+            store
+                .conn
+                .query_row(
+                    "SELECT state FROM incarnations WHERE id = ?1",
+                    params![launch.incarnation_id],
+                    |r| r.get(0),
+                )
+                .expect("state")
+        };
+        let live = RexSnapshot {
+            sessions: Vec::new(),
+            blocks: vec![BlockObservation {
+                session_id: "s1".into(),
+                block_id: "b1".into(),
+                label: "worker".into(),
+                creator_name: "com.superlogical.terminal".into(),
+                placement: "placed".into(),
+                window_id: None,
+                cwd: None,
+                foreground_pid: None,
+                foreground_name: None,
+                exited: false,
+                osc_status: None,
+            }],
+        };
+        store
+            .reconcile_with_snapshot(&live, 300)
+            .expect("reconcile live");
+        assert_eq!(state(&store), "unknown", "live seat is left alone");
+
+        store
+            .reconcile_with_snapshot(&RexSnapshot::default(), 400)
+            .expect("reconcile gone");
+        assert_eq!(state(&store), "lost");
+        let lost_notices = store
+            .list_notices(10)
+            .expect("notices")
+            .iter()
+            .filter(|n| n.kind == "incarnation_lost")
+            .count();
+        assert_eq!(lost_notices, 1);
+        let outcome: String = store
+            .conn
+            .query_row(
+                "SELECT outcome FROM operations WHERE id = ?1",
+                params![op],
+                |r| r.get(0),
+            )
+            .expect("outcome");
+        assert_eq!(outcome, "unknown", "retire outcome is never rewritten");
+
+        store
+            .reconcile_with_snapshot(&RexSnapshot::default(), 500)
+            .expect("reconcile again");
+        assert_eq!(store.list_notices(10).expect("notices").len(), 2);
     }
 }
