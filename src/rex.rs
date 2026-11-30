@@ -16,6 +16,13 @@ use tungstenite::{Error as WsError, WebSocket};
 use crate::domain::{OscBlockedKind, OscState, SplitDirection, SplitSide, SubmissionEvidence};
 use crate::test_fault;
 
+/// Pause between pasting a slash command (`/clear`, `/new`) and pressing Enter.
+///
+/// TUIs such as `OpenCode` open a command autocomplete when a `/` command arrives;
+/// an Enter that lands before it settles was observed live leaving `/clear` in
+/// the input unexecuted, so the next prompt was appended to it.
+const CLEAR_ENTER_DELAY: Duration = Duration::from_millis(300);
+
 /// Rex placement configuration when spawning a new terminal block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -627,6 +634,7 @@ impl RexConnection {
             session_id,
             block_id,
             text,
+            Duration::ZERO,
             Some("deliver_after_paste_before_enter"),
             None,
         )?;
@@ -661,6 +669,7 @@ impl RexConnection {
             session_id,
             block_id,
             command,
+            CLEAR_ENTER_DELAY,
             None,
             Some("clear_after_write_before_response"),
         )?;
@@ -691,6 +700,7 @@ impl RexConnection {
         session_id: &str,
         block_id: &str,
         text: &str,
+        enter_delay: Duration,
         after_paste_fault: Option<&str>,
         after_enter_write_fault: Option<&str>,
     ) -> Result<(), RexError> {
@@ -708,6 +718,9 @@ impl RexConnection {
 
         if let Some(point) = after_paste_fault {
             test_fault::pause(point);
+        }
+        if !enter_delay.is_zero() {
+            std::thread::sleep(enter_delay);
         }
 
         let _ = self.request_with_fault(
