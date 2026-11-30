@@ -1183,6 +1183,42 @@ impl Store {
         Ok(())
     }
 
+    /// Return whether a `starting`, `ready`, or `retiring` incarnation holds the exact seat.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite error.
+    pub fn seat_has_live_incarnation(
+        &self,
+        rex_session_id: &str,
+        rex_block_id: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM incarnations
+             WHERE rex_session_id = ?1 AND rex_block_id = ?2
+               AND state IN ('starting', 'ready', 'retiring'))",
+            params![rex_session_id, rex_block_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Mark an operation `accepted` without touching any incarnation or obligation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite error.
+    pub fn commit_operation_accepted(
+        &mut self,
+        operation_id: OperationId,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE operations SET outcome = 'accepted', updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, operation_id],
+        )?;
+        Ok(())
+    }
+
     /// Return the Rex session that a block was bound in, if Crest has ever bound it.
     ///
     /// Rex block IDs are globally unique and never reused, so any historical
@@ -4550,5 +4586,41 @@ mod tests {
             .reconcile_with_snapshot(&RexSnapshot::default(), 500)
             .expect("reconcile again");
         assert_eq!(store.list_notices(10).expect("notices").len(), 2);
+    }
+
+    #[test]
+    fn seat_has_live_incarnation_tracks_only_live_states() {
+        let dir = tempdir().expect("tempdir");
+        let mut store = Store::open(dir.path().join("crest.sqlite3")).expect("open store");
+        assert!(!store.seat_has_live_incarnation("s1", "b1").expect("empty"));
+        let launch = store
+            .declare_launch(basic_launch(
+                "adopt",
+                "worker",
+                "/tmp/proj",
+                "s1",
+                "b1",
+                "codex",
+                100,
+            ))
+            .expect("adopt");
+        store.commit_launch_ready(launch, "b1", 101).expect("ready");
+        assert!(
+            store
+                .seat_has_live_incarnation("s1", "b1")
+                .expect("ready seat")
+        );
+        assert!(
+            !store
+                .seat_has_live_incarnation("s1", "b2")
+                .expect("other seat")
+        );
+        let rec = store.resolve_ready_by_name("worker").expect("worker");
+        store.retire_soft(&rec, 200).expect("retire");
+        assert!(
+            !store
+                .seat_has_live_incarnation("s1", "b1")
+                .expect("retired seat")
+        );
     }
 }

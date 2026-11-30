@@ -74,6 +74,8 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
 
   Soft `retire` marks the incarnation `retired`, leaves the Rex block open (allowing later `adopt` or continuation), and transitions active obligations owed by that agent to `orphaned`. Passing `--close-block` declares retirement intent, calls Rex `block.close` on the exact `(rex_session_id, rex_block_id)`, and handles transport ambiguity via `unknown` + `recover`.
 
+  `handoff` leaves the superseded predecessor's block running. To close it, run `crest retire --incarnation <superseded-id> --close-block`: only the block closes; the incarnation stays `superseded` and nothing is orphaned. Crest refuses (`seat_occupied`) if a live incarnation shares that block.
+
 - `waiter-register` and `waiter-retire`: manage `socket_inbox` logical agents with no Rex terminal block:
 
   ```sh

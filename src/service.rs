@@ -2139,10 +2139,27 @@ impl CrestService {
         }
         let agent = if let Some(inc_id) = p.incarnation_id {
             let rec = self.store.resolve_by_incarnation_id(inc_id)?;
-            if rec.incarnation_state != Some(IncarnationState::Ready) {
-                return Err(ServiceError::Store(StoreError::NotFound(format!(
-                    "incarnation {inc_id} is not ready"
-                ))));
+            match rec.incarnation_state {
+                Some(IncarnationState::Ready) => {}
+                // Explicit cleanup of a handoff predecessor's leftover block.
+                Some(IncarnationState::Superseded) if p.close_block => {
+                    if let (Some(sess), Some(blk)) =
+                        (rec.rex_session_id.as_deref(), rec.rex_block_id.as_deref())
+                        && self.store.seat_has_live_incarnation(sess, blk)?
+                    {
+                        return Err(ServiceError::Invalid {
+                            code: "seat_occupied",
+                            message: format!(
+                                "superseded incarnation {inc_id} shares Rex block ({sess}, {blk}) with a live incarnation; refusing to close it"
+                            ),
+                        });
+                    }
+                }
+                _ => {
+                    return Err(ServiceError::Store(StoreError::NotFound(format!(
+                        "incarnation {inc_id} is not ready (a superseded incarnation accepts only --close-block)"
+                    ))));
+                }
             }
             rec
         } else {
@@ -2216,6 +2233,23 @@ impl CrestService {
                 now_ms,
             )?;
             return Err(err.into());
+        }
+
+        let superseded = self
+            .store
+            .resolve_by_incarnation_id(incarnation_id)
+            .is_ok_and(|rec| rec.incarnation_state == Some(IncarnationState::Superseded));
+        if superseded {
+            self.store.commit_operation_accepted(operation_id, now_ms)?;
+            return Ok(json!({
+                "agent_id": agent_id,
+                "incarnation_id": incarnation_id,
+                "operation_id": operation_id,
+                "public_name": public_name,
+                "state": IncarnationState::Superseded,
+                "closed_block": true,
+                "orphaned_obligations": 0,
+            }));
         }
 
         let orphaned =

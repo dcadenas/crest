@@ -2116,3 +2116,65 @@ fn session_report_binds_during_start_readiness_wait() {
     assert_eq!(whoami["public_name"], "worker");
     assert_eq!(whoami["incarnation_state"], "ready");
 }
+
+/// Explicit cleanup: `retire --incarnation <superseded> --close-block` closes only the leftover block.
+#[test]
+fn retire_close_block_cleans_up_superseded_handoff_block() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:old", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 400, None, None);
+    daemon.wait_socket_ready();
+    let coord = [("REX_BLOCK", "block:coord")];
+    run_json(&daemon, &coord, &["adopt", "--name", "coord"]);
+    let old = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:old")],
+        &["adopt", "--name", "worker", "--backend", "claude"],
+    );
+    let old_inc = old["incarnation_id"].as_i64().expect("inc").to_string();
+
+    let handed = run_json(
+        &daemon,
+        &coord,
+        &[
+            "handoff",
+            "--replace",
+            "worker",
+            "--cwd",
+            "/tmp/repo",
+            "--backend",
+            "claude",
+        ],
+    );
+    let new_blk = handed["rex_block_id"].as_str().expect("block").to_string();
+    assert!(
+        rex.block_exists("block:old"),
+        "handoff leaves the predecessor block"
+    );
+
+    let (ok, _, err) = run_crest(&daemon, &[], &["retire", "--incarnation", &old_inc]);
+    assert!(
+        !ok && err.contains("not ready"),
+        "soft retire of superseded: {err}"
+    );
+
+    let closed = run_json(
+        &daemon,
+        &[],
+        &["retire", "--incarnation", &old_inc, "--close-block"],
+    );
+    assert_eq!(closed["closed_block"], true);
+    assert_eq!(closed["state"], "superseded");
+    assert!(!rex.block_exists("block:old"));
+    assert!(rex.block_exists(&new_blk));
+
+    let who = run_json(&daemon, &[], &["who", "worker"]);
+    let worker = &who["agents"][0];
+    assert_eq!(worker["incarnation_id"], handed["incarnation_id"]);
+    assert_eq!(worker["incarnation_state"], "ready");
+}
