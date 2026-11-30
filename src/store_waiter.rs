@@ -115,7 +115,9 @@ impl Store {
         if !valid_crest_name(public_name) {
             return Err(StoreError::Conflict {
                 code: "invalid_name",
-                message: format!("invalid Crest alias `{public_name}`"),
+                message: format!(
+                    "invalid Crest alias `{public_name}`; aliases match ^[a-z][a-z0-9_-]{{0,31}}$"
+                ),
             });
         }
         if parentless == parent_agent_id.is_some() {
@@ -536,7 +538,9 @@ impl Store {
         if reply_delivery != ReplyDelivery::Pull {
             return Err(StoreError::Conflict {
                 code: "not_pull_ask",
-                message: format!("ask {ask_id} uses `{reply_delivery}` rather than `pull`"),
+                message: format!(
+                    "ask {ask_id} uses `{reply_delivery}` rather than `pull`; its replies are injected into the waiting block instead"
+                ),
             });
         }
         if wait_id != caller_id {
@@ -621,7 +625,7 @@ impl Store {
             return Err(StoreError::Conflict {
                 code: "already_acked",
                 message: format!(
-                    "pull event message {message_id} on ask {ask_id} already settled (`{outcome}`)"
+                    "pull event message {message_id} on ask {ask_id} already settled (`{outcome}`); no action needed"
                 ),
             });
         }
@@ -635,7 +639,9 @@ impl Store {
         if changed == 0 {
             return Err(StoreError::Conflict {
                 code: "already_acked",
-                message: format!("pull event message {message_id} already acknowledged"),
+                message: format!(
+                    "pull event message {message_id} already acknowledged; no action needed"
+                ),
             });
         }
         if event_kind == "reply_final" {
@@ -815,7 +821,9 @@ fn verify_pull_waiter_tx(
     if reply_delivery != ReplyDelivery::Pull {
         return Err(StoreError::Conflict {
             code: "not_pull_ask",
-            message: format!("ask {ask_id} uses `{reply_delivery}` rather than `pull`"),
+            message: format!(
+                "ask {ask_id} uses `{reply_delivery}` rather than `pull`; its replies are injected into the waiting block instead"
+            ),
         });
     }
     if wait_id != caller_id {
@@ -844,7 +852,9 @@ fn ensure_active_lease(
     if !valid {
         return Err(StoreError::Conflict {
             code: "stale_lease",
-            message: format!("lease {lease_id} is not the active lease for ask {ask_id}"),
+            message: format!(
+                "lease {lease_id} is not the active lease for ask {ask_id}; run `crest replies-claim {ask_id}` for the current lease"
+            ),
         });
     }
     Ok(())
@@ -867,7 +877,9 @@ fn ensure_active_lease_tx(
     if !valid {
         return Err(StoreError::Conflict {
             code: "stale_lease",
-            message: format!("lease {lease_id} is not the active lease for ask {ask_id}"),
+            message: format!(
+                "lease {lease_id} is not the active lease for ask {ask_id}; run `crest replies-claim {ask_id}` for the current lease"
+            ),
         });
     }
     Ok(())

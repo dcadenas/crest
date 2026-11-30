@@ -739,12 +739,14 @@ impl CrestService {
             Ok(IdempotencyCheck::Mismatch { prior_outcome }) => Some(Err(ServiceError::Invalid {
                 code: "idempotency_conflict",
                 message: format!(
-                    "idempotency key `{key}` already settled ({prior_outcome}) for a different request"
+                    "idempotency key `{key}` already settled ({prior_outcome}) for a different request; use a new key for a different request"
                 ),
             })),
             Ok(IdempotencyCheck::InFlight) => Some(Err(ServiceError::Invalid {
                 code: "idempotency_in_flight",
-                message: format!("idempotency key `{key}` has an operation in_flight"),
+                message: format!(
+                    "idempotency key `{key}` has an operation in_flight; wait, then repeat the identical request with the same key"
+                ),
             })),
             Ok(IdempotencyCheck::Unknown) => Some(Err(ServiceError::Invalid {
                 code: "idempotency_unknown",
@@ -922,7 +924,7 @@ impl CrestService {
             if selector_count > 1 {
                 return Err(ServiceError::Invalid {
                     code: "conflicting_selectors",
-                    message: "specify at most one identity selector".into(),
+                    message: "specify at most one identity selector; pass exactly one".into(),
                 });
             }
             let rec = self.store.resolve_by_incarnation_id(inc_id)?;
@@ -932,7 +934,7 @@ impl CrestService {
             if selector_count > 1 {
                 return Err(ServiceError::Invalid {
                     code: "conflicting_selectors",
-                    message: "specify at most one identity selector".into(),
+                    message: "specify at most one identity selector; pass exactly one".into(),
                 });
             }
             let rec = self.store.resolve_by_id(agent_id, false)?;
@@ -942,7 +944,7 @@ impl CrestService {
             if selector_count > 1 {
                 return Err(ServiceError::Invalid {
                     code: "conflicting_selectors",
-                    message: "specify at most one identity selector".into(),
+                    message: "specify at most one identity selector; pass exactly one".into(),
                 });
             }
             let rec = self.store.resolve_ready_by_block(None, blk)?;
@@ -974,7 +976,7 @@ impl CrestService {
         if selector_count > 1 {
             return Err(ServiceError::Invalid {
                 code: "conflicting_selectors",
-                message: "attribution accepts at most one target selector".into(),
+                message: "attribution accepts at most one target selector; pass exactly one".into(),
             });
         }
         let inc_id = if let Some(id) = p.incarnation_id {
@@ -1069,7 +1071,7 @@ impl CrestService {
             return Err(ServiceError::Invalid {
                 code: "handoff_not_ready",
                 message: format!(
-                    "predecessor incarnation {} is `{:?}`, expected `ready`",
+                    "predecessor incarnation {} is `{:?}`, expected `ready`; continue the identity with `crest start --name` or `crest adopt` instead",
                     p.replace_incarnation_id, pred.incarnation_state
                 ),
             });
@@ -1450,7 +1452,9 @@ impl CrestService {
         if block.exited {
             return Err(ServiceError::Invalid {
                 code: "block_exited",
-                message: format!("Rex block ({session_id}, {block_id}) has already exited"),
+                message: format!(
+                    "Rex block ({session_id}, {block_id}) has already exited; run `crest who --refresh`, then start or adopt a live block"
+                ),
             });
         }
 
@@ -1467,7 +1471,7 @@ impl CrestService {
             return Err(ServiceError::Invalid {
                 code: "label_conflict",
                 message: format!(
-                    "Rex block ({session_id}, {block_id}) already carries label `{}`; expected empty/default or `{public_name}`",
+                    "Rex block ({session_id}, {block_id}) already carries label `{}`; expected empty/default or `{public_name}`; adopt under that label's name, or clear the label in Rex first",
                     block.label
                 ),
             });
@@ -1579,7 +1583,9 @@ impl CrestService {
                     if !valid_crest_name(n) {
                         return Err(ServiceError::Invalid {
                             code: "invalid_name",
-                            message: format!("invalid Crest alias `{n}`"),
+                            message: format!(
+                                "invalid Crest alias `{n}`; aliases match ^[a-z][a-z0-9_-]{{0,31}}$"
+                            ),
                         });
                     }
                     n.clone()
@@ -1621,7 +1627,10 @@ impl CrestService {
         if !valid_crest_name(&p.new_name) {
             return Err(ServiceError::Invalid {
                 code: "invalid_name",
-                message: format!("invalid Crest alias `{}`", p.new_name),
+                message: format!(
+                    "invalid Crest alias `{}`; aliases match ^[a-z][a-z0-9_-]{{0,31}}$",
+                    p.new_name
+                ),
             });
         }
         let agent = if let Some(target) = p.target.as_deref() {
@@ -1904,7 +1913,10 @@ impl CrestService {
         if !ob.state.is_active() {
             return Err(ServiceError::Invalid {
                 code: "obligation_terminal",
-                message: format!("ask {} is already `{}`", ob.ask_message_id, ob.state),
+                message: format!(
+                    "ask {} is already `{}`; nothing left to do",
+                    ob.ask_message_id, ob.state
+                ),
             });
         }
 
@@ -2182,7 +2194,7 @@ impl CrestService {
 
         let incarnation_id = agent.incarnation_id.ok_or_else(|| {
             ServiceError::Store(StoreError::NotFound(format!(
-                "agent `{}` has no ready incarnation",
+                "agent `{}` has no ready incarnation; run `crest who --all`",
                 agent.public_name
             )))
         })?;
@@ -2640,7 +2652,8 @@ impl CrestService {
         if p.body.trim().is_empty() {
             return Err(ServiceError::Invalid {
                 code: "invalid_notice",
-                message: "notice body must not be empty".into(),
+                message: "notice body must not be empty; pass text with --body, --file, or --stdin"
+                    .into(),
             });
         }
         let agent_id = self.resolve_optional_caller_id(caller)?;
@@ -2730,7 +2743,9 @@ impl CrestService {
             if rec.incarnation_state != Some(IncarnationState::Ready) {
                 return Err(ServiceError::Invalid {
                     code: "not_ready",
-                    message: format!("incarnation {inc_id} is not `ready`"),
+                    message: format!(
+                        "incarnation {inc_id} is not `ready`; check `crest who --all`"
+                    ),
                 });
             }
             rec
@@ -2854,7 +2869,7 @@ impl CrestService {
                     .incarnation_id
                     .ok_or_else(|| ServiceError::Invalid {
                         code: "caller_not_ready",
-                        message: "calling agent has no ready incarnation".into(),
+                        message: "calling agent has no ready incarnation; run `crest whoami`, or `crest adopt` from your Rex block".into(),
                     })?;
                 (caller_rec.agent_id, inc_id)
             }
@@ -3297,7 +3312,9 @@ impl CrestService {
             if !valid_crest_name(&name) {
                 return Err(ServiceError::Invalid {
                     code: "invalid_name",
-                    message: format!("invalid Crest alias `{name}`"),
+                    message: format!(
+                        "invalid Crest alias `{name}`; aliases match ^[a-z][a-z0-9_-]{{0,31}}$"
+                    ),
                 });
             }
             return Ok(name);
@@ -3329,7 +3346,8 @@ impl CrestService {
             (None, Some(id)) => Ok(self.store.resolve_by_id(id, true)?),
             (None, None) => Err(ServiceError::Invalid {
                 code: "missing_target",
-                message: "target agent alias or id is required".into(),
+                message: "target agent alias or id is required; pass an alias or --agent-id ID"
+                    .into(),
             }),
         }
     }
@@ -3542,14 +3560,14 @@ fn resolve_target_rex_session(
         }
         return Err(ServiceError::Invalid {
             code: "rex_session_not_found",
-            message: format!("Rex session `{sess}` does not exist"),
+            message: format!("Rex session `{sess}` does not exist; list sessions with `rex ls`"),
         });
     }
     match snapshot.sessions.as_slice() {
         [only] => Ok(only.session_id.clone()),
         [] => Err(ServiceError::Invalid {
             code: "no_rex_sessions",
-            message: "Rex server has no active sessions".into(),
+            message: "Rex server has no active sessions; create a Rex session first (`rex ls` lists them)".into(),
         }),
         _ => Err(ServiceError::Invalid {
             code: "ambiguous_rex_session",

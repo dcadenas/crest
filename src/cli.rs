@@ -32,8 +32,16 @@ pub enum CliError {
     },
     #[error("crestd returned malformed JSON: {0}")]
     Malformed(#[from] serde_json::Error),
-    #[error("crestd rejected request ({code}): {message}")]
+    #[error("crestd rejected request ({code}): {}", without_code_prefix(.code, .message))]
     Rejected { code: String, message: String },
+}
+
+/// Drop a leading `<code>: ` that the daemon's message repeats from its code field.
+fn without_code_prefix<'a>(code: &str, message: &'a str) -> &'a str {
+    message
+        .strip_prefix(code)
+        .and_then(|rest| rest.strip_prefix(": "))
+        .unwrap_or(message)
 }
 
 /// Top-level action selected by CLI flags/subcommands.
@@ -42,6 +50,8 @@ pub enum CliAction {
     PrintSkill,
     PrintVersion,
     PrintHelp,
+    /// Help for one subcommand (`crest <command> --help` or `crest help <command>`).
+    PrintCommandHelp(String),
     Rpc {
         socket_path: PathBuf,
         receipt_path: PathBuf,
@@ -125,7 +135,16 @@ where
     let sub = rest[0].as_str();
     let tail = &rest[1..];
     if sub == "help" {
-        return Ok(CliAction::PrintHelp);
+        return Ok(tail.first().map_or(CliAction::PrintHelp, |cmd| {
+            CliAction::PrintCommandHelp(cmd.clone())
+        }));
+    }
+    if tail
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--help" || a == "-h")
+    {
+        return Ok(CliAction::PrintCommandHelp(sub.to_string()));
     }
     if sub == "handoff" {
         let (replace_target, start_params) = parse_handoff(tail)?;
@@ -207,7 +226,10 @@ pub fn execute(action: CliAction) -> Result<String, CliError> {
     match action {
         CliAction::PrintSkill => Ok(SKILL_MARKDOWN.to_string()),
         CliAction::PrintVersion => Ok(format!("crest {}\n", env!("CARGO_PKG_VERSION"))),
-        CliAction::PrintHelp => Ok(help_text().to_string()),
+        CliAction::PrintHelp => Ok(crate::cli_help::overview()),
+        CliAction::PrintCommandHelp(cmd) => crate::cli_help::command(&cmd).ok_or_else(|| {
+            CliError::Usage(format!("unknown subcommand `{cmd}`; run `crest --help`"))
+        }),
         CliAction::Rpc {
             socket_path,
             receipt_path,
@@ -2035,60 +2057,4 @@ impl BodySource {
             }
         }
     }
-}
-
-fn help_text() -> &'static str {
-    concat!(
-        "crest — durable inter-agent coordination over Rex\n\n",
-        "Global flags:\n",
-        "  --socket PATH          Override crestd Unix socket\n",
-        "  --sender-id ID         Explicit Crest AgentId\n",
-        "  --session ID           Resolve caller by native harness session ID\n",
-        "  --rex-session ID       Explicit Rex session ID (default: $REX_SESSION, else resolved from the block)\n",
-        "  --rex-block ID         Explicit Rex block ID (default: $REX_BLOCK)\n",
-        "  --idempotency-key KEY  Idempotency key for mutating requests\n",
-        "  --json                 Pretty-print JSON output\n",
-        "  --skill                Print embedded agent skill\n",
-        "  --version              Print version\n\n",
-        "Subcommands:\n",
-        "  start [--name N] [--cwd DIR] [--backend B] [--wait-ready] [--parentless|--parent-id ID]\n",
-        "        [--logical-id ID] [--requested-model M] [--requested-provider P] [--requested-effort E]\n",
-        "        [--placement split|window|detached] [--split-direction horizontal|vertical]\n",
-        "        [--split-side before|after] [--anchor-block ID|--window-id ID] [--ratio F] [--focus]\n",
-        "        [(--tell|--ask) (--body TEXT|--file PATH|--stdin)] [--reply-delivery inject|pull] [--from-operator] [-- arg...]\n",
-        "  handoff --replace INCARNATION-ID|ALIAS <start flags...>\n",
-        "  adopt [--name N] [--backend B] [--logical-id ID] [--parentless|--parent-id ID]\n",
-        "  rename [ALIAS] --name NEW-NAME\n",
-        "  session-report --session-id ID [--backend B]\n",
-        "  who [NAME | --rex-block ID | --agent-id ID | --incarnation-id ID] [--all] [--history|--resolve|--refresh]\n",
-        "  whoami\n",
-        "  name-info <ALIAS>\n",
-        "  attribution [ALIAS | --rex-block ID | --agent-id ID | --incarnation-id ID] [--refresh]\n",
-        "  report [--live] [--active]\n",
-        "  tell <TARGET> (--body TEXT | --file PATH | --stdin) [--from-operator]\n",
-        "       [--due-in DUR | --due-at RFC3339 | --due-at-ms MS] [--every DUR]\n",
-        "  schedules [--agent NAME | --agent-id ID] [--all]\n",
-        "  schedule-cancel (<SCHEDULE_ID> | --delivery-id ID) --reason TEXT\n",
-        "  ask <TARGET> (--body TEXT | --file PATH | --stdin) [--reply-delivery inject|pull] [--remind-after-ms MS | --no-remind]\n",
-        "  reply <ASK_ID> (--progress | --final) (--body TEXT | --file PATH | --stdin)\n",
-        "  ask-info <ASK_ID>\n",
-        "  pending [--agent NAME | --mine]\n",
-        "  reminder-snooze <ASK_ID> (--for <DUR> | --until-ms MS)\n",
-        "  reminder-interval <ASK_ID> --every <DUR>\n",
-        "  reminder-disable <ASK_ID>\n",
-        "  cancel <ASK_ID> --reason TEXT\n",
-        "  retire (<TARGET> | --agent-id ID | --incarnation ID) [--close-block]\n",
-        "  clear [<TARGET> | --agent-id ID | --incarnation ID]\n",
-        "  renew [--agent-id ID --incarnation-id ID] --prepare-prompt TEXT --prompt TEXT\n",
-        "        --on-timeout abort|proceed [--prepare-timeout DUR] [--due-in DUR|--due-at RFC3339|--due-at-ms MS] [--every DUR]\n",
-        "  renew-cancel <RENEW_ID> --reason TEXT\n",
-        "  waiter-register --name NAME (--parentless | --parent-id ID)\n",
-        "  waiter-retire (<ALIAS> | --logical-id ID)\n",
-        "  replies-claim <ASK_ID>\n",
-        "  replies <ASK_ID> --after CURSOR [--lease ID] [--timeout DUR]\n",
-        "  replies-ack <ASK_ID> <MESSAGE_ID> --lease ID\n",
-        "  notice (--body TEXT | --file PATH | --stdin)\n",
-        "  notices [--limit N]\n",
-        "  recover\n"
-    )
 }

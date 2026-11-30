@@ -747,7 +747,7 @@ impl Store {
             return Err(StoreError::Conflict {
                 code: "seat_occupied",
                 message: format!(
-                    "Rex block ({}, {}) already belongs to agent `{holder_name}` (id={holder_id})",
+                    "Rex block ({}, {}) already belongs to agent `{holder_name}` (id={holder_id}); inspect it with `crest who {holder_name}`",
                     spec.rex_session_id, spec.rex_block_id
                 ),
             });
@@ -996,7 +996,7 @@ impl Store {
                     return Err(StoreError::Conflict {
                         code: "seat_occupied",
                         message: format!(
-                            "agent `{}` (id={agent_id}) already holds a live incarnation",
+                            "agent `{}` (id={agent_id}) already holds a live incarnation; retire or hand off that incarnation first",
                             rec.public_name
                         ),
                     });
@@ -1043,7 +1043,7 @@ impl Store {
     ) -> Result<(IncarnationId, OperationId), StoreError> {
         let inc_id = agent.incarnation_id.ok_or_else(|| {
             StoreError::NotFound(format!(
-                "agent `{}` has no ready incarnation",
+                "agent `{}` has no ready incarnation; run `crest who --all`",
                 agent.public_name
             ))
         })?;
@@ -1058,7 +1058,7 @@ impl Store {
         if changed != 1 {
             return Err(StoreError::Conflict {
                 code: "rename_conflict",
-                message: "only a ready incarnation with no pending rename can be renamed".into(),
+                message: "only a ready incarnation with no pending rename can be renamed; check `crest who` for its state".into(),
             });
         }
 
@@ -1104,7 +1104,7 @@ impl Store {
         if changed != 1 {
             return Err(StoreError::Conflict {
                 code: "rename_conflict",
-                message: "no matching pending rename on ready incarnation".into(),
+                message: "no matching pending rename on ready incarnation; check `crest who` and retry the rename".into(),
             });
         }
         tx.execute(
@@ -1266,7 +1266,7 @@ impl Store {
             .optional()?;
         let Some((agent_id, inc_id)) = row else {
             return Err(StoreError::NotFound(format!(
-                "no live Crest agent bound to Rex block ({rex_session_id}, {rex_block_id})"
+                "no live Crest agent bound to Rex block ({rex_session_id}, {rex_block_id}); run `crest adopt` from that block first"
             )));
         };
 
@@ -1282,7 +1282,7 @@ impl Store {
             return Err(StoreError::Conflict {
                 code: "native_session_conflict",
                 message: format!(
-                    "native session `{native_session_id}` already bound to live agent {other_agent}"
+                    "native session `{native_session_id}` already bound to live agent {other_agent}; check `crest who --all` for the agent that owns it"
                 ),
             });
         }
@@ -1346,12 +1346,14 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         match matches.as_slice() {
             [] => Err(StoreError::NotFound(format!(
-                "no ready agent named `{name}`"
+                "no ready agent named `{name}`; run `crest who --all` to see live and past agents"
             ))),
             [one] => Ok(one.clone()),
             _ => Err(StoreError::Conflict {
                 code: "ambiguous_alias",
-                message: format!("multiple addressable agents claim `{name}`"),
+                message: format!(
+                    "multiple addressable agents claim `{name}`; inspect `crest name-info {name}` and target one by id"
+                ),
             }),
         }
     }
@@ -1431,7 +1433,7 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         match matches.as_slice() {
             [] => Err(StoreError::NotFound(format!(
-                "no ready agent bound to Rex block `{rex_block_id}`"
+                "no ready agent bound to Rex block `{rex_block_id}`; run `crest adopt` from that block, or `crest who --all`"
             ))),
             [one] => Ok(one.clone()),
             _ => Err(StoreError::Conflict {
@@ -1470,7 +1472,7 @@ impl Store {
             .optional()?;
         rec.ok_or_else(|| {
             StoreError::NotFound(format!(
-                "no ready agent bound to Rex seat ({rex_session_id}, {rex_block_id})"
+                "no ready agent bound to Rex seat ({rex_session_id}, {rex_block_id}); run `crest adopt` from that block, or `crest who --all`"
             ))
         })
     }
@@ -1501,7 +1503,7 @@ impl Store {
             .optional()?;
         rec.ok_or_else(|| {
             StoreError::NotFound(format!(
-                "no ready agent recorded native session `{native_session_id}`"
+                "no ready agent recorded native session `{native_session_id}`; run `crest session-report` from the agent's block, or pass --sender-id"
             ))
         })
     }
@@ -1630,7 +1632,9 @@ impl Store {
             _ => {
                 return Err(StoreError::Conflict {
                     code: "ambiguous_alias",
-                    message: format!("alias `{public_name}` has multiple addressable claimants"),
+                    message: format!(
+                        "alias `{public_name}` has multiple addressable claimants; inspect `crest name-info {public_name}` and target one by id"
+                    ),
                 });
             }
         };
@@ -2050,7 +2054,10 @@ impl Store {
         if current.state != ScheduleState::Active {
             return Err(StoreError::Conflict {
                 code: "schedule_terminal",
-                message: format!("schedule {schedule_id} is already `{}`", current.state),
+                message: format!(
+                    "schedule {schedule_id} is already `{}`; nothing left to do",
+                    current.state
+                ),
             });
         }
         if let Some(caller_id) = caller
@@ -2059,7 +2066,7 @@ impl Store {
         {
             return Err(StoreError::Conflict {
                 code: "forbidden",
-                message: "only the schedule requester, target agent, or operator may cancel it"
+                message: "only the schedule requester, target agent, or operator may cancel it; ask one of them to run `crest schedule-cancel`"
                     .into(),
             });
         }
@@ -2113,7 +2120,7 @@ impl Store {
             return Err(StoreError::Conflict {
                 code: "delivery_not_cancellable",
                 message: format!(
-                    "delivery {delivery_id} is `{outcome}` and cannot be cancelled after submission"
+                    "delivery {delivery_id} is `{outcome}` and cannot be cancelled after submission; do not resend; inspect `crest notices` and the receipt"
                 ),
             });
         }
@@ -2124,7 +2131,7 @@ impl Store {
             return Err(StoreError::Conflict {
                 code: "forbidden",
                 message:
-                    "only the sender, target agent, or operator may cancel a scheduled delivery"
+                    "only the sender, target agent, or operator may cancel a scheduled delivery; ask one of them to run `crest schedule-cancel`"
                         .into(),
             });
         }
@@ -2430,7 +2437,10 @@ impl Store {
         if !current.state.is_active() {
             return Err(StoreError::Conflict {
                 code: "obligation_terminal",
-                message: format!("ask {ask_message_id} is already `{}`", current.state),
+                message: format!(
+                    "ask {ask_message_id} is already `{}`; nothing left to do (see `crest ask-info {ask_message_id}`)",
+                    current.state
+                ),
             });
         }
         let snooze_until = current
@@ -2465,7 +2475,7 @@ impl Store {
         if every_ms <= 0 {
             return Err(StoreError::Conflict {
                 code: "invalid_duration",
-                message: "reminder interval must be positive".into(),
+                message: "reminder interval must be positive; pass a duration such as 30m".into(),
             });
         }
         let current = self.get_obligation(ask_message_id)?;
@@ -2481,7 +2491,10 @@ impl Store {
         if !current.state.is_active() {
             return Err(StoreError::Conflict {
                 code: "obligation_terminal",
-                message: format!("ask {ask_message_id} is already `{}`", current.state),
+                message: format!(
+                    "ask {ask_message_id} is already `{}`; nothing left to do (see `crest ask-info {ask_message_id}`)",
+                    current.state
+                ),
             });
         }
         if let Some(prev) = current.remind_interval_ms
@@ -2529,7 +2542,10 @@ impl Store {
         if !current.state.is_active() {
             return Err(StoreError::Conflict {
                 code: "obligation_terminal",
-                message: format!("ask {ask_message_id} is already `{}`", current.state),
+                message: format!(
+                    "ask {ask_message_id} is already `{}`; nothing left to do (see `crest ask-info {ask_message_id}`)",
+                    current.state
+                ),
             });
         }
         self.conn.execute(
@@ -2566,7 +2582,10 @@ impl Store {
         if !current.state.is_active() {
             return Err(StoreError::Conflict {
                 code: "obligation_terminal",
-                message: format!("ask {ask_message_id} is already `{}`", current.state),
+                message: format!(
+                    "ask {ask_message_id} is already `{}`; nothing left to do (see `crest ask-info {ask_message_id}`)",
+                    current.state
+                ),
             });
         }
         let renew_id: Option<RenewId> = self
@@ -2843,7 +2862,7 @@ impl Store {
     ) -> Result<(OperationId, IncarnationId, usize), StoreError> {
         let inc_id = agent.incarnation_id.ok_or_else(|| {
             StoreError::NotFound(format!(
-                "agent `{}` has no ready incarnation",
+                "agent `{}` has no ready incarnation; run `crest who --all`",
                 agent.public_name
             ))
         })?;
@@ -2889,7 +2908,7 @@ impl Store {
     ) -> Result<OperationId, StoreError> {
         let inc_id = agent.incarnation_id.ok_or_else(|| {
             StoreError::NotFound(format!(
-                "agent `{}` has no ready incarnation",
+                "agent `{}` has no ready incarnation; run `crest who --all`",
                 agent.public_name
             ))
         })?;
@@ -3042,7 +3061,7 @@ pub(crate) fn ensure_name_not_held_live_tx(
         return Err(StoreError::Conflict {
             code: "alias_in_use",
             message: format!(
-                "agent `{public_name}` (id={holder_agent}) already has live incarnation {holder_inc}"
+                "agent `{public_name}` (id={holder_agent}) already has live incarnation {holder_inc}; choose another --name, or retire or hand off that agent first"
             ),
         });
     }
@@ -3235,7 +3254,7 @@ fn resolve_or_create_agent_tx(
             return Err(StoreError::Conflict {
                 code: "transport_mismatch",
                 message: format!(
-                    "agent `{}` (id={existing_id}) uses `socket_inbox` and cannot bind a Rex block",
+                    "agent `{}` (id={existing_id}) uses `socket_inbox` and cannot bind a Rex block; choose another --name",
                     spec.public_name
                 ),
             });
@@ -3294,7 +3313,7 @@ fn continue_explicit_logical_id_tx(
         return Err(StoreError::Conflict {
             code: "transport_mismatch",
             message: format!(
-                "logical agent {target_id} uses `socket_inbox` and cannot bind a Rex block"
+                "logical agent {target_id} uses `socket_inbox` and cannot bind a Rex block; choose another logical id"
             ),
         });
     }
@@ -3312,7 +3331,7 @@ fn continue_explicit_logical_id_tx(
         return Err(StoreError::Conflict {
             code: "alias_in_use",
             message: format!(
-                "logical agent `{recorded_name}` (id={target_id}) already has live incarnation {inc_id}"
+                "logical agent `{recorded_name}` (id={target_id}) already has live incarnation {inc_id}; retire or hand off that agent first"
             ),
         });
     }
@@ -3642,7 +3661,7 @@ where
         DeliveryTransport::RexPrompt => {
             let inc_id = spec.recipient.incarnation_id.ok_or_else(|| {
                 StoreError::NotFound(format!(
-                    "recipient `{}` has no ready incarnation",
+                    "recipient `{}` has no ready incarnation; run `crest who --all`; queued messages deliver once it is adopted or restarted",
                     spec.recipient.public_name
                 ))
             })?;
@@ -3679,7 +3698,7 @@ where
     if spec.kind == MessageKind::Ask {
         let waiting_id = spec.sender_agent_id.ok_or_else(|| StoreError::Conflict {
             code: "sender_required",
-            message: "ask requires an identified sender agent".into(),
+            message: "ask requires an identified sender agent; run from an adopted Rex block, or use `crest tell --from-operator`".into(),
         })?;
         let reminders_disabled = i64::from(spec.remind_interval_ms.is_none());
         tx.execute(

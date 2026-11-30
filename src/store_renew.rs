@@ -143,14 +143,14 @@ impl Store {
     ) -> Result<ClearRecord, StoreError> {
         let inc_id = target.incarnation_id.ok_or_else(|| {
             StoreError::NotFound(format!(
-                "agent `{}` has no ready incarnation",
+                "agent `{}` has no ready incarnation; run `crest who --all`",
                 target.public_name
             ))
         })?;
         let backend_kind = target.backend_kind.as_deref().unwrap_or("unknown");
         let proto = clear_protocol_for(backend_kind).ok_or_else(|| StoreError::Conflict {
             code: "incompatible_runtime",
-            message: format!("backend `{backend_kind}` does not define a Crest clear command"),
+            message: format!("backend `{backend_kind}` does not define a Crest clear command; clear supports claude, codex, opencode, agy, pi, and grok"),
         })?;
 
         let tx = self.conn.transaction()?;
@@ -442,7 +442,7 @@ impl Store {
             return Err(StoreError::Conflict {
                 code: "renew_target_not_ready",
                 message: format!(
-                    "incarnation {} on agent {} is not `ready`",
+                    "incarnation {} on agent {} is not `ready`; check `crest who --all`",
                     spec.incarnation_id, spec.agent_id
                 ),
             });
@@ -450,7 +450,7 @@ impl Store {
         let backend_kind = target.backend_kind.as_deref().unwrap_or("unknown");
         clear_protocol_for(backend_kind).ok_or_else(|| StoreError::Conflict {
             code: "incompatible_runtime",
-            message: format!("backend `{backend_kind}` does not define a Crest clear command"),
+            message: format!("backend `{backend_kind}` does not define a Crest clear command; clear supports claude, codex, opencode, agy, pi, and grok"),
         })?;
 
         let tx = self.conn.transaction()?;
@@ -814,7 +814,10 @@ impl Store {
         if current.phase.is_terminal() {
             return Err(StoreError::Conflict {
                 code: "renew_terminal",
-                message: format!("renew {renew_id} is already `{}`", current.phase),
+                message: format!(
+                    "renew {renew_id} is already `{}`; nothing left to do",
+                    current.phase
+                ),
             });
         }
         if current.phase == RenewPhase::Clearing {
@@ -831,7 +834,7 @@ impl Store {
         {
             return Err(StoreError::Conflict {
                 code: "forbidden",
-                message: "only the renew requester, target agent, or operator may cancel it".into(),
+                message: "only the renew requester, target agent, or operator may cancel it; ask one of them to run `crest renew-cancel`".into(),
             });
         }
 
@@ -1025,7 +1028,7 @@ fn ensure_no_clear_conflicts_tx(
         return Err(StoreError::Conflict {
             code: "renew_in_flight",
             message: format!(
-                "incarnation {inc_id} already has an in-flight renew cycle ({renew_id})"
+                "incarnation {inc_id} already has an in-flight renew cycle ({renew_id}); wait for it, or run `crest renew-cancel {renew_id}`"
             ),
         });
     }
@@ -1042,7 +1045,9 @@ fn ensure_no_clear_conflicts_tx(
     if let Some(clear_id) = active_clear {
         return Err(StoreError::Conflict {
             code: "clear_in_progress",
-            message: format!("incarnation {inc_id} already has active clear {clear_id}"),
+            message: format!(
+                "incarnation {inc_id} already has active clear {clear_id}; wait for it to finish (see `crest report --active`)"
+            ),
         });
     }
 
@@ -1098,7 +1103,7 @@ fn insert_renew_tx(tx: &Transaction<'_>, spec: &RenewSpec<'_>) -> Result<RenewId
         return Err(StoreError::Conflict {
             code: "renew_already_active",
             message: format!(
-                "incarnation {} already has non-terminal renew {prev}",
+                "incarnation {} already has non-terminal renew {prev}; cancel it with `crest renew-cancel {prev}` first",
                 spec.incarnation_id
             ),
         });
