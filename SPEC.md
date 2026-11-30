@@ -138,8 +138,9 @@ Machine-to-daemon RPC stays strict NDJSON. Terminal-injected envelopes escape `&
    - Transition every `deliveries` row in `submitted` to `unknown` and record an `operator_notices` row (never re-queuing it).
    - Transition every missed one-shot scheduled delivery (`outcome = 'queued'`, `hold_reason = 'scheduled'`, `scheduled_at_ms < now_ms`) to `unknown` and emit a `missed_scheduled_delivery` notice (never re-firing missed wakes after downtime).
    - Transition every `incarnations` row in `starting` whose operation is no longer active to match (`unknown` or `failed`).
-2. `recover()` **MUST** be idempotent: repeating `recover()` against unchanged durable state produces zero new mutations or notices.
-3. Explicit `--idempotency-key` values on mutating requests **MUST** return the stored prior receipt without re-executing external effects.
+2. Every live Rex snapshot reconciliation **MUST** mark a `Ready` incarnation whose exact seat is absent or exited `lost` with an `incarnation_lost` notice, and **MUST** settle an `unknown` incarnation with no `declared`, `submitted`, or `accepted` operation to `lost` (with an `incarnation_lost` notice) when no live block carries its agent's public name and, if the launch recorded a real seat (not a `pending:` placeholder), that seat is not live either. A live block carrying that name or occupying that seat **MUST** be left alone because it may be what the launch produced; the operator continues it with `crest adopt`. Settling **MUST NOT** rewrite the launch operation's `unknown` outcome and **MUST NOT** respawn.
+3. `recover()` **MUST** be idempotent: repeating `recover()` against unchanged durable state produces zero new mutations or notices.
+4. Explicit `--idempotency-key` values on mutating requests **MUST** return the stored prior receipt without re-executing external effects.
 
 ## Scheduled & Repeating Tells
 

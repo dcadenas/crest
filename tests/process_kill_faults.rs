@@ -606,3 +606,366 @@ fn kill_after_standalone_clear_refuses_until_rotation() {
         "clear after rotation should succeed"
     );
 }
+
+fn spawn_crest_bg(
+    daemon: &DaemonProcess,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> thread::JoinHandle<bool> {
+    let sock = daemon.socket_path.clone();
+    let rec = daemon.receipt_path.clone();
+    let env: Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+    thread::spawn(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_crest"))
+            .arg("--socket")
+            .arg(&sock)
+            .env("CREST_RECEIPT_PATH", &rec)
+            .envs(env)
+            .args(&args)
+            .output()
+            .expect("run crest")
+            .status
+            .success()
+    })
+}
+
+fn json_of(daemon: &DaemonProcess, args: &[&str]) -> Value {
+    let (ok, out, err) = run_crest(daemon, &[], args);
+    assert!(ok, "crest {args:?} failed: {err}");
+    serde_json::from_str(&out).expect("json output")
+}
+
+fn kill_during_close_block_retire(
+    point: &str,
+) -> (tempfile::TempDir, FakeRexServer, DaemonProcess) {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+    seed_two_agents(dir.path(), &rex_sock);
+
+    let fault_sock = dir.path().join("fault.sock");
+    let fault_listener = UnixListener::bind(&fault_sock).expect("bind fault sock");
+    let mut daemon = DaemonProcess::spawn(
+        dir.path(),
+        &rex_sock,
+        40,
+        200,
+        Some(&format!("daemon_bound,{point}")),
+        Some(&fault_sock),
+    );
+    release_fault(accept_fault(&fault_listener, "daemon_bound"));
+
+    let cli = spawn_crest_bg(&daemon, &[], &["retire", "worker", "--close-block"]);
+    let _paused = accept_fault(&fault_listener, point);
+    daemon.child.kill().expect("sigkill crestd");
+    let _ = daemon.child.wait();
+    assert!(!cli.join().expect("join cli"));
+
+    let daemon2 = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon2.wait_socket_ready();
+    (dir, rex, daemon2)
+}
+
+fn agent_named<'a>(who: &'a Value, name: &str) -> &'a Value {
+    who["agents"]
+        .as_array()
+        .expect("agents")
+        .iter()
+        .find(|a| a["public_name"] == name)
+        .unwrap_or_else(|| panic!("agent `{name}` missing from {who}"))
+}
+
+fn assert_single_notice(daemon: &DaemonProcess, kind: &str) {
+    let notices = json_of(daemon, &["notices"]);
+    let list = notices["notices"].as_array().expect("notices array");
+    assert_eq!(list.len(), 1, "notices: {notices}");
+    assert_eq!(list[0]["kind"], kind);
+}
+
+#[test]
+fn kill_after_retire_close_write_marks_unknown_and_never_recloses() {
+    let (_dir, rex, daemon2) = kill_during_close_block_retire("retire_after_write_before_response");
+    assert!(!rex.block_exists("block:worker"), "block.close reached rex");
+    assert_single_notice(&daemon2, "operation_unknown");
+
+    // Rex is the liveness authority: the closed block reconciles to `lost`, never `ready`.
+    let who = json_of(&daemon2, &["who", "--all"]);
+    let worker = agent_named(&who, "worker");
+    assert_eq!(worker["incarnation_state"], "lost");
+    assert_eq!(worker["addressable"], false);
+
+    let (ok, _, err) = run_crest(
+        &daemon2,
+        &[
+            ("REX_SESSION", "session:main"),
+            ("REX_BLOCK", "block:coord"),
+        ],
+        &["tell", "worker", "--body", "after retire"],
+    );
+    assert!(!ok && err.contains("not_found"), "tell must refuse: {err}");
+}
+
+#[test]
+fn kill_before_retire_close_write_marks_unknown_without_closing() {
+    let (_dir, rex, daemon2) = kill_during_close_block_retire("retire_before_write");
+    assert!(
+        rex.block_exists("block:worker"),
+        "no block.close was written"
+    );
+    assert_single_notice(&daemon2, "operation_unknown");
+
+    // The block is still live in Rex, so the incarnation stays `ready`; nothing is retried.
+    let who = json_of(&daemon2, &["who", "--all"]);
+    assert_eq!(agent_named(&who, "worker")["incarnation_state"], "ready");
+    assert!(rex.block_exists("block:worker"));
+
+    // The operator can retire explicitly after reading the notice.
+    let out = json_of(&daemon2, &["retire", "worker", "--close-block"]);
+    assert_eq!(out["closed_block"], true);
+    assert!(!rex.block_exists("block:worker"));
+}
+
+#[test]
+fn kill_after_deliver_enter_before_commit_marks_unknown_and_never_resends() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+    seed_two_agents(dir.path(), &rex_sock);
+
+    let fault_sock = dir.path().join("fault.sock");
+    let fault_listener = UnixListener::bind(&fault_sock).expect("bind fault sock");
+    let mut daemon = DaemonProcess::spawn(
+        dir.path(),
+        &rex_sock,
+        40,
+        200,
+        Some("daemon_bound,deliver_after_write_before_commit"),
+        Some(&fault_sock),
+    );
+    release_fault(accept_fault(&fault_listener, "daemon_bound"));
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let cli = spawn_crest_bg(
+        &daemon,
+        &coord_env,
+        &["tell", "worker", "--body", "fully written"],
+    );
+    let _paused = accept_fault(&fault_listener, "deliver_after_write_before_commit");
+    assert_eq!(rex.pastes("block:worker").len(), 1);
+    assert_eq!(rex.keys("block:worker"), vec!["enter".to_string()]);
+    daemon.child.kill().expect("sigkill crestd");
+    let _ = daemon.child.wait();
+    assert!(!cli.join().expect("join cli"));
+
+    let daemon2 = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon2.wait_socket_ready();
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(rex.pastes("block:worker").len(), 1, "must never resend");
+    assert_eq!(rex.keys("block:worker").len(), 1);
+    assert_single_notice(&daemon2, "delivery_unknown");
+}
+
+fn incarnation_rows(dir: &Path) -> Vec<(i64, String, String)> {
+    let db = rusqlite::Connection::open(dir.join("crest.sqlite3")).expect("open db");
+    let mut stmt = db
+        .prepare("SELECT id, state, rex_block_id FROM incarnations ORDER BY id")
+        .expect("prepare");
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .expect("query")
+        .map(|row| row.expect("row"))
+        .collect()
+}
+
+fn notice_kinds(daemon: &DaemonProcess) -> Vec<String> {
+    let notices = json_of(daemon, &["notices"]);
+    let mut kinds: Vec<String> = notices["notices"]
+        .as_array()
+        .expect("notices array")
+        .iter()
+        .map(|n| n["kind"].as_str().expect("kind").to_string())
+        .collect();
+    kinds.sort();
+    kinds
+}
+
+fn kill_during_start(point: &str) -> (tempfile::TempDir, FakeRexServer, DaemonProcess) {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    let fault_sock = dir.path().join("fault.sock");
+    let fault_listener = UnixListener::bind(&fault_sock).expect("bind fault sock");
+    let mut daemon = DaemonProcess::spawn(
+        dir.path(),
+        &rex_sock,
+        40,
+        200,
+        Some(&format!("daemon_bound,{point}")),
+        Some(&fault_sock),
+    );
+    release_fault(accept_fault(&fault_listener, "daemon_bound"));
+    let cli = spawn_crest_bg(
+        &daemon,
+        &[
+            ("REX_SESSION", "session:main"),
+            ("REX_BLOCK", "block:coord"),
+        ],
+        &[
+            "start",
+            "--name",
+            "worker",
+            "--cwd",
+            "/tmp/repo",
+            "--backend",
+            "codex",
+        ],
+    );
+    let _paused = accept_fault(&fault_listener, point);
+    daemon.child.kill().expect("sigkill crestd");
+    let _ = daemon.child.wait();
+    assert!(!cli.join().expect("join cli"));
+    let daemon2 = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon2.wait_socket_ready();
+    (dir, rex, daemon2)
+}
+
+#[test]
+fn kill_after_start_response_before_commit_keeps_orphan_adoptable() {
+    let (dir, rex, daemon2) = kill_during_start("start_after_response_before_commit");
+    assert_eq!(rex.spawn_count(), 1);
+    assert_eq!(
+        rex.block_label("block:spawned-1").as_deref(),
+        Some("worker")
+    );
+
+    // A live block carries the name, so the `unknown` start is left alone rather than `lost`.
+    let _ = json_of(&daemon2, &["who", "--all"]);
+    assert_eq!(notice_kinds(&daemon2), vec!["operation_unknown"]);
+    let rows = incarnation_rows(dir.path());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "unknown");
+
+    // The operator continues the same logical agent onto the orphan without spawning.
+    let orphan = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:spawned-1"),
+    ];
+    let (ok, out, err) = run_crest(
+        &daemon2,
+        &orphan,
+        &["adopt", "--name", "worker", "--backend", "codex"],
+    );
+    assert!(ok, "adopt failed: {err}");
+    let adopted: Value = serde_json::from_str(&out).expect("adopt json");
+    assert_eq!(adopted["agent_id"], 1);
+    assert_eq!(adopted["state"], "ready");
+    assert_eq!(rex.spawn_count(), 1, "adopt must not spawn");
+}
+
+#[test]
+fn kill_before_start_write_settles_unknown_incarnation_to_lost() {
+    let (dir, rex, daemon2) = kill_during_start("start_before_write");
+    assert_eq!(rex.spawn_count(), 0);
+
+    // Nothing in Rex carries the name, so the next snapshot settles the binding to `lost`.
+    let _ = json_of(&daemon2, &["who", "--all"]);
+    let rows = incarnation_rows(dir.path());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "lost");
+    assert_eq!(
+        notice_kinds(&daemon2),
+        vec!["incarnation_lost", "operation_unknown"]
+    );
+
+    // Settling is idempotent and never respawns.
+    let _ = json_of(&daemon2, &["who", "--all"]);
+    assert_eq!(notice_kinds(&daemon2).len(), 2);
+    assert_eq!(rex.spawn_count(), 0);
+}
+
+#[test]
+fn kill_before_clear_write_stays_unproven_without_writing() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    let init = DaemonProcess::spawn(dir.path(), &rex_sock, 35, 100, None, None);
+    init.wait_socket_ready();
+    run_crest_ok(
+        &init,
+        &worker_env,
+        &["adopt", "--name", "worker", "--backend", "claude"],
+    );
+    run_crest_ok(
+        &init,
+        &worker_env,
+        &[
+            "session-report",
+            "--session-id",
+            "s1",
+            "--backend",
+            "claude",
+        ],
+    );
+    drop(init);
+
+    let fault_sock = dir.path().join("fault.sock");
+    let fault_listener = UnixListener::bind(&fault_sock).expect("bind fault sock");
+    let mut daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        Some("daemon_bound,clear_before_write"),
+        Some(&fault_sock),
+        &["--clear-settle-ms", "20"],
+    );
+    release_fault(accept_fault(&fault_listener, "daemon_bound"));
+    let clear = spawn_clear_bg(&daemon, "worker");
+    let _paused = accept_fault(&fault_listener, "clear_before_write");
+    daemon.child.kill().expect("sigkill clear");
+    let _ = daemon.child.wait();
+    assert!(!clear.join().expect("join clear"));
+
+    let daemon2 = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        None,
+        None,
+        &["--clear-settle-ms", "20"],
+    );
+    daemon2.wait_socket_ready();
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        rex.pastes("block:worker").is_empty(),
+        "never retried /clear"
+    );
+    assert!(notice_kinds(&daemon2).contains(&"clear_unknown".to_string()));
+
+    // Crest cannot tell a pre-write kill from a post-write one, so SPEC's
+    // `clear_unproven` gate holds until rotation is reported.
+    let (ok, _, err) = run_crest(&daemon2, &[], &["clear", "worker"]);
+    assert!(!ok && err.contains("clear_unproven"), "{err}");
+    assert!(rex.pastes("block:worker").is_empty());
+}

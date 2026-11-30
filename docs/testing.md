@@ -28,6 +28,14 @@ cargo test --all-targets
 | Kill at `deliver_before_write` | `tests/process_kill_faults.rs` | `SIGKILL` at rendezvous -> restart delivers once (`1` paste) |
 | Kill at `deliver_after_paste_before_enter` | `tests/process_kill_faults.rs` | `SIGKILL` -> `unknown` + notice, **never resent**, idempotent recover |
 | Kill at `start_after_write_before_response` | `tests/process_kill_faults.rs` | `SIGKILL` -> `unknown` + notice, no duplicate block spawned |
+| Kill at `start_before_write` | `tests/process_kill_faults.rs` | `SIGKILL` -> nothing spawned; next snapshot settles the `unknown` incarnation to `lost` once, never respawns |
+| Kill at `start_after_response_before_commit` | `tests/process_kill_faults.rs` | `SIGKILL` -> `unknown` left alone while the orphan block carries the name; `adopt` continues the same agent without spawning |
+| Kill at `deliver_after_write_before_commit` | `tests/process_kill_faults.rs` | `SIGKILL` after Enter -> `delivery_unknown`, **never resent** |
+| Kill at `rename_after_write_before_response` | `tests/process_kill_faults.rs` | `SIGKILL` -> `who` commits the new name from the live Rex label |
+| Kill at `retire_before_write` | `tests/process_kill_faults.rs` | `SIGKILL` -> `operation_unknown`, block stays live and `ready`; explicit retire succeeds |
+| Kill at `retire_after_write_before_response` | `tests/process_kill_faults.rs` | `SIGKILL` -> `operation_unknown`, never re-closed; closed block reconciles to `lost` |
+| Kill at `clear_before_write` | `tests/process_kill_faults.rs` | `SIGKILL` -> `clear_unknown`, no `/clear` written or retried, `clear_unproven` until rotation |
+| Kill at `clear_after_write_before_response` (standalone and renew) | `tests/process_kill_faults.rs` | One `/clear` only; renew resume injects once after reported rotation |
 | Embedded skill parity | `tests/skill_package.rs` | `crest --skill` byte-identical to `skills/crest/SKILL.md` |
 | Live `rex 0.1.0-preview.25` adopt/start/ask/reply/retire | `tests/real_rex.rs` | Isolated `rex server run` + `rex capture` screen verification |
 | Live `rex` OSC 7501 `blocked` modal gating & drain | `tests/real_rex.rs` | Real PTY `ESC ] 7501` -> `interactive_blocked` -> `idle` -> drains |

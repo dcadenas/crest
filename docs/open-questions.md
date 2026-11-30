@@ -1,18 +1,14 @@
-# Open Questions & Phase 2 Scope
+# Open Questions
 
-Items intentionally deferred past Phase 1 so the core Rex coordination slice stays clean and verifiable:
+Phase 2 (2.1–2.5) shipped the Kelpie parity surface: off-thread Rex executor, lifecycle/inspection/reminder commands, workspace-trust pre-authorization, block placement controls, delayed and repeating tells, `clear`/`renew`, and pull delivery with socket waiters. What remains open:
 
-1. **`renew` (context clearing + re-seeding):**
-   - Requires pairing `hooks/crest-session-start.sh` (`session-report`) with backend-specific clear commands (`/clear`, `/new`) and proving `native_session_id` rotation before injecting the resume prompt.
-2. **Pull delivery (`inbox.claim` / `replies-claim`):**
-   - Streaming NDJSON inbox connections and pull-based ask replies (`--reply-delivery pull`), useful for non-terminal orchestrators.
-3. **Repeating schedules:**
-   - Durable recurring `tell` policies and active-occupancy clocks.
-4. **Live coding-agent harness soak tests:**
-   - Core live `rex` server verification (`tests/real_rex.rs`) passes against `rex 0.1.0-preview.25` (API rev 24), and live 4-harness roundtrips (Claude Code <-> Codex CLI, OpenCode <-> `agy`) have been verified via the `crest` skill with OSC 7501 `observed` submissions. Remaining verification covers long-running multi-turn soak runs and `hooks/crest-session-start.sh` across every harness.
-5. **Workspace-trust pre-authorization in `crest start`:**
-   - Pre-authorizing trusted `home_cwd` folders for `claude`, `codex`, and `agy` so fresh panes do not pause on first-time folder-trust prompts before reaching `idle`.
-6. **Layout / split controls in `crest start`:**
-   - Supporting split direction or grid placement instead of always calling `session.new_split` horizontally from the caller's block.
-7. **Optional A2A external gateway:**
+1. **Harness hooks for rotation proof:**
+   - `clear` and `renew` on `OnClear` backends require `crest session-report` with a changed `native_session_id`. `hooks/crest-session-start.sh` provides it, but it is not yet wired into the local Claude Code, Codex, OpenCode, or `agy` configs, so live clears stay `clear_unproven` until it is.
+2. **Live coding-agent harness soak tests:**
+   - `tests/real_rex.rs` covers adopt/start/ask/reply/retire, placement with soft retire, and OSC 7501 `blocked` gating against a real `rex` server. Long-running multi-turn soak runs and live `clear`/`renew` across every harness are not yet verified.
+3. **`unknown` incarnations left by a failed `retire --close-block` transport:**
+   - When Rex drops mid-`block.close` while `crestd` is running, the incarnation moves `ready -> unknown` with an accepted start operation, so the snapshot settle rule (SPEC Crash Recovery 2) does not apply to it. It stays `unknown` until the operator acts.
+4. **Optional `crestd` secondary listener:**
+   - `crestd` listens on one Unix socket. Rex's own `--extra-listen` (tailnet) is configured on `rex.service`; whether `crestd` needs an equivalent is undecided.
+5. **Optional A2A external gateway:**
    - Exposing Crest `ask` obligations as external A2A Tasks over HTTP when remote non-Rex services need to call into a local interactive Rex session.

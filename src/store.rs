@@ -715,6 +715,7 @@ impl Store {
             }
             still_live.push(rec);
         }
+        settle_unknown_launches_tx(&tx, snapshot, now_ms)?;
         tx.commit()?;
         Ok(still_live)
     }
@@ -3257,6 +3258,79 @@ struct DueTellSchedule {
     due_at_ms: i64,
     cycle: i64,
     unavailable_notified: bool,
+}
+
+/// Settle `unknown` launch incarnations once a fresh snapshot shows nothing that launch could have produced.
+///
+/// An `unknown` incarnation with no pending or accepted operation becomes `lost` (with an
+/// operator notice) when no live Rex block carries its agent's public name and, if the launch
+/// recorded a real seat, that seat is not live either. A live block with that name or on that
+/// seat is left alone because it may be what the launch produced. The launch operation's own
+/// `unknown` outcome is never rewritten.
+fn settle_unknown_launches_tx(
+    tx: &Transaction<'_>,
+    snapshot: &RexSnapshot,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let candidates: Vec<(IncarnationId, AgentId, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT i.id, i.agent_id, a.public_name, i.rex_session_id, i.rex_block_id
+             FROM incarnations i
+             JOIN agents a ON a.id = i.agent_id
+             WHERE i.state = 'unknown'
+               AND NOT EXISTS (
+                   SELECT 1 FROM operations op
+                   WHERE (op.id = i.start_operation_id OR op.incarnation_id = i.id)
+                     AND op.outcome IN ('declared', 'submitted', 'accepted')
+               )",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    for (inc_id, agent_id, public_name, sess, blk) in candidates {
+        let name_live = snapshot
+            .blocks
+            .iter()
+            .any(|b| !b.exited && b.label == public_name);
+        let seat_recorded = !blk.starts_with("pending:");
+        let seat_live =
+            seat_recorded && snapshot.find_block(&sess, &blk).is_some_and(|b| !b.exited);
+        if name_live || seat_live {
+            continue;
+        }
+        let changed = tx.execute(
+            "UPDATE incarnations
+             SET state = 'lost', ended_at_ms = COALESCE(ended_at_ms, ?1), pending_rename_name = NULL
+             WHERE id = ?2 AND state = 'unknown'",
+            params![now_ms, inc_id],
+        )?;
+        if changed == 0 {
+            continue;
+        }
+        let seat = if seat_recorded {
+            format!(" or on seat ({sess}, {blk})")
+        } else {
+            String::new()
+        };
+        let summary = format!(
+            "agent `{public_name}` (incarnation {inc_id}) had an `unknown` launch and no live Rex block carries its name{seat}; marked `lost`"
+        );
+        tx.execute(
+            "INSERT INTO operator_notices (kind, agent_id, incarnation_id, summary, created_at_ms)
+             VALUES ('incarnation_lost', ?1, ?2, ?3, ?4)",
+            params![agent_id, inc_id, summary, now_ms],
+        )?;
+    }
+    Ok(())
 }
 
 fn recover_missed_scheduled_deliveries_tx(
