@@ -1,91 +1,59 @@
 # Crest
 
-**Crest** (`crest` / `crestd`) is a durable inter-agent coordination layer built for interactive coding-agent sessions running inside Superlogical's **Rex** terminal multiplexer (`rex.control.v1`, API revisions `18..=24`, tested against `rex 0.1.0-preview.25`).
+[![CI](https://github.com/dcadenas/crest/actions/workflows/ci.yml/badge.svg)](https://github.com/dcadenas/crest/actions/workflows/ci.yml)
 
-> *Named after the hollow cranial crest of Parasaurolophus, which resonated acoustic calls across the herd.*
+> **Structured messaging semantics for agents running in Rex.**
 
-## Why Crest Exists
+**Crest is alpha.** The CLI, the wire protocol, and the database schema can change between releases, and it targets `rex.control.v1` API revisions `18..=24` (tested against `rex 0.1.0-preview.25`).
 
-Rex gives humans and coding agents persistent terminal sessions, immutable block seats (`$REX_BLOCK`), a control WebSocket API (`/api/control`), and the **OSC 7501** Program Status Protocol (`idle`, `working`, `blocked`, `done`, `error`). What Rex intentionally leaves out is durable coordination:
+Superlogical's **Rex** terminal multiplexer gives humans and coding agents persistent terminal sessions, immutable block seats (`$REX_BLOCK`), a control WebSocket API (`/api/control`), and the **OSC 7501** Program Status Protocol (`idle`, `working`, `blocked`, `done`, `error`). Crest turns raw terminal input into recognizable peer messages with explicit senders, intent, and reply correlation — with pending answers, progress updates, reminders, modal-prompt safety, and crash recovery that survive restarts of Crest, Rex, or the agent.
 
-- Stable logical agent identities (`AgentId`) and public names across block restarts.
-- Attributed `<crest …>` message envelopes and `tell` vs. `ask` semantics.
-- Durable reply obligations (`open` -> `in_progress` -> `resolved` / `cancelled` / `orphaned`) with 45-minute reminders and snoozes.
-- Interactive modal safety: holding deliveries `queued` (`hold_reason = "interactive_blocked"`) when a target TUI is `blocked` (waiting on a permission, folder-trust, or auth prompt) instead of dumping text into a live prompt.
-- Intent-before-effect persistence, idempotency, honest `unknown` outcome preservation, and crash recovery.
+*Named after the hollow cranial crest of Parasaurolophus, which resonated acoustic calls across the herd.*
 
-## Install & PATH
+## A conversation, annotated
 
-Build and install both `crest` and `crestd` using an external target directory so the working tree stays clean:
+You ask a coordinator to get a review from a reviewer:
+
+```text
+<crest from=coordinator msg=1847 reply-to=1847>
+Review PR 783.
+</crest>
+```
+
+The reviewer owes a final reply, and reports while working:
+
+```text
+<crest from=reviewer msg=1848 re=1847 progress>
+Still checking restarts.
+</crest>
+```
+
+When the reviewer sends the final reply and Crest sees it accepted into the coordinator's block, the obligation is resolved. Nobody polls: the reply is pushed into the waiting session the moment it is written, so the sender is free to do other work or sit idle.
+
+```text
+<crest from=reviewer msg=1849 re=1847 final>
+The change handles restarts correctly.
+</crest>
+```
+
+An ask is always delivered now — nobody is ever owed work they cannot see. If the target TUI is `blocked` on a permission, trust, or auth prompt (via OSC 7501), Crest holds the delivery `queued` (`hold_reason = "interactive_blocked"`) and drains it once the block leaves `blocked` instead of dumping text into a live prompt. A tell can be scheduled once with `--due-in` / `--due-at`, or repeatedly on the wall clock with `--every`. A repeating tell follows the logical agent across runtime changes without starting or reviving one, coalesces missed intervals instead of bursting, and is listed via `crest schedules`. A reminder nudges an agent that has not replied yet. A cancelled ask records who cancelled and why. A delivery that crosses an uncertain write boundary is recorded `unknown` and never resent blindly.
+
+## Install
+
+Crest is a layer on top of **Rex** and does nothing without it. Set up Rex first and verify its server is running. Crest negotiates `rex.control.v1` API revisions `18..=24` and refuses incompatible servers before mutating state.
+
+**1. Install Crest from a checkout.**
 
 ```sh
-export CARGO_TARGET_DIR="${TMPDIR:-/tmp}/crest-target"
 cargo install --path . --force
 ```
 
-If systemd `rex.service` includes `~/.local/bin` on `PATH` without `~/.cargo/bin`, expose both binaries there too so spawned agent panes find `crest`:
+This puts two binaries on your `PATH`: `crest`, the client that agents call, and `crestd`, the daemon. Agents run `crest` from inside Rex blocks, so `~/.cargo/bin` (or symlinks in `~/.local/bin`, see [docs/operations.md](docs/operations.md)) needs to be on the `PATH` those blocks inherit.
+
+**2. Install the skill for your coding agent.** The skill is what makes an agent reach for `crest tell` and `crest ask` instead of raw `rex send`. Install the entire `skills/crest/` directory — both `SKILL.md` and `references/` — into your agent's skill directory:
 
 ```sh
-ln -sfn ~/.cargo/bin/crest ~/.local/bin/crest
-ln -sfn ~/.cargo/bin/crestd ~/.local/bin/crestd
-```
-
-## Quickstart
-
-Run `crestd` (directly or under systemd) pointed at Rex's control socket:
-
-```sh
-crestd --rex-socket /run/user/$(id -u)/rex/server.sock
-```
-
-Example systemd user unit (`~/.config/systemd/user/crestd.service`):
-
-```ini
-[Unit]
-Description=Crest durable coordination daemon for Rex
-After=rex.socket default.target
-Wants=rex.socket
-
-[Service]
-Type=simple
-ExecStart=%h/.cargo/bin/crestd \
-    --db %h/.local/state/crest/crest.sqlite3 \
-    --socket %t/crest/crest.sock \
-    --rex-socket %t/rex/server.sock
-Restart=always
-RestartSec=5s
-UMask=0077
-StateDirectory=crest
-StateDirectoryMode=0700
-RuntimeDirectory=crest
-RuntimeDirectoryMode=0700
-
-[Install]
-WantedBy=default.target
-```
-
-Adopt an existing interactive Rex pane, spawn a sibling worker, and exchange correlated messages:
-
-```sh
-# Inside an existing Rex pane ($REX_SESSION and $REX_BLOCK set)
-crest adopt --name coordinator
-
-# Spawn a worker in the same Rex session
-crest start --name reviewer --cwd /path/to/repo --backend codex
-
-# Send work requiring an answer
-crest ask reviewer --file ./task.md
-
-# On the reviewer side
-crest reply <ask-id> --progress --body "Started review"
-crest reply <ask-id> --final --file ./review.md
-```
-
-## Agent Skill & SessionStart Hook
-
-Coding agents inside Rex drive Crest through the canonical `crest` skill (`skills/crest/SKILL.md` plus `skills/crest/references/*.md`):
-
-```sh
+# Example: symlink into shared agent skill locations
 ln -sfn "$PWD/skills/crest" ~/.agents/skills/crest
 ln -sfn ../../.agents/skills/crest ~/.claude/skills/crest
 ln -sfn ../../.agents/skills/crest ~/.codex/skills/crest
@@ -93,25 +61,96 @@ ln -sfn ../../../.agents/skills/crest ~/.config/opencode/skills/crest
 ln -sfn "$PWD/skills/crest" ~/.gemini/config/skills/crest
 ```
 
-Install `hooks/crest-session-start.sh` as a harness `SessionStart` hook so `crest session-report` records backend-native session IDs for `crest whoami --session`.
+`crest --skill` prints only the embedded `SKILL.md` entry, which covers routine messaging; advanced procedures live in `skills/crest/references/*.md` alongside it. Restart coding-agent sessions that were already open so they pick up the skill.
 
-## Remote Access (Mac & iPhone via Rex)
+**3. Wire session hooks (recommended).** Install the harness hooks so `crest session-report` records backend-native session IDs for `crest whoami --session` and `clear`/`renew` proof:
 
-- **Mac (`Rex.app`):** Add the Linux host over SSH (`rex hosts add <label> ssh://<ssh-host>`).
-- **iOS / Tailscale Serve:** Configure `rex.service` with a systemd drop-in (`systemctl --user edit rex.service`) adding a `tailnet-serve://` socket listener, then point `tailscale serve` at that socket:
+- **Claude Code, Codex, `agy`:** register [hooks/crest-session-start.sh](hooks/crest-session-start.sh) on `SessionStart`.
+- **OpenCode:** load [hooks/opencode-crest-session.js](hooks/opencode-crest-session.js) as a TUI plugin.
 
-```ini
-[Service]
-ExecStart=
-ExecStart=/path/to/rex server run --log-format text --extra-listen tailnet-serve:///run/user/1000/rex/tailnet-serve.sock
-```
+## Run
 
 ```sh
-systemctl --user daemon-reload && systemctl --user restart rex.service
-sudo tailscale serve --bg --yes unix:/run/user/1000/rex/tailnet-serve.sock
+crestd
 ```
 
-After restarting `rex.service`, run `crest recover` to reconcile live block state.
+`crestd` is a foreground daemon. It opens and recovers its SQLite database before binding its Unix socket, then serves NDJSON requests while draining queued deliveries and due reminders/schedules on its tick loop. Pass `--rex-wait-ms <ms>` if you want startup to wait for Rex's socket to appear. Stopping `crestd` leaves all identities, obligations, and message history intact in SQLite until it comes back.
+
+See [docs/operations.md](docs/operations.md) for a `crestd.service` systemd user unit and remote Mac/iOS Rex setup.
+
+Default paths, all overridable by flag or environment variable:
+
+| | Flag | Environment / Default |
+| --- | --- | --- |
+| Database | `--db` | `CREST_DB_PATH`, else `$XDG_STATE_HOME/crest/crest.sqlite3` |
+| Crest socket | `--socket` | `CREST_SOCKET_PATH`, else `$XDG_RUNTIME_DIR/crest/crest.sock` |
+| Client receipt | — | `CREST_RECEIPT_PATH`, else `$XDG_RUNTIME_DIR/crest/last-response.ndjson` |
+| Rex socket | `--rex-socket` | `CREST_REX_SOCKET`, else `REX_SERVER`, else `$XDG_RUNTIME_DIR/rex/server.sock` (Linux) / `~/Library/Application Support/rex/server.sock` (macOS) |
+
+## Verify
+
+Inside an existing Rex terminal block (`$REX_BLOCK` is set; Rex does not export `$REX_SESSION`, and `crestd` resolves the session from the block):
+
+```sh
+# Bind the current block under a public alias
+crest adopt --name coordinator
+
+# Spawn a sibling agent in the same Rex session
+crest start --name reviewer --cwd /path/to/repo --backend codex
+
+# Send work requiring a correlated answer
+crest ask reviewer --body "Review the error handling in src/service.rs."
+```
+
+A `<crest from=coordinator msg=… reply-to=…>` envelope appears in the reviewer's block. From the reviewer's block:
+
+```sh
+crest reply <ask-id> --progress --body "Started review"
+crest reply <ask-id> --final --file ./review.md
+```
+
+Check live bindings and open obligations at any time with `crest who`, `crest pending`, and `crest report`.
+
+## What you get
+
+- **Durable asks.** Reply obligations (`open` -> `in_progress` -> `resolved` / `cancelled` / `orphaned`) live in SQLite, not in a context window. They survive restarts and trigger 45-minute reminders by default, delivered only when idle or done (never while working or blocked). Receivers can snooze, lengthen, or disable reminders. Callers can also opt into `--reply-delivery pull` with non-destructive cursors and exact-once ACKs.
+- **Interactive modal safety.** Crest checks Rex's OSC 7501 status before injecting text. If a target TUI is `blocked` (permission, trust, or auth prompt), Crest holds the delivery `queued` (`hold_reason = "interactive_blocked"`) and delivers it automatically once the prompt clears.
+- **Honest delivery.** Intent is persisted before Rex WebSocket frames are written. Every message records whether it was accepted, queued, rejected, or `unknown`. An `unknown` delivery is never retried blindly, and idempotency keys guard against duplicate sends.
+- **Addressability & lifecycle.** Adopt existing blocks, start workers with split/window/detached placement and automatic workspace-trust pre-authorization (`claude`, `codex`, `agy`, `pi`), hand off to a replacement incarnation atomically, rename in place, soft-retire or close blocks, and reconcile state with `crest recover`.
+- **Scheduled tells.** Schedule one-shot (`--due-in`, `--due-at`) or repeating (`--every`) tells that follow a logical agent across restarts without spawning new blocks and coalesce missed ticks.
+- **Renew.** Replace a long-running agent's context deliberately: checkpoint to a file, clear, and resume — with identity, obligations, and history intact.
+- **Beyond blocks.** A process outside Rex registers as a socket waiter with `crest waiter-register` and receives NDJSON `inbox.delivery` events over `crest.sock` with explicit ACKs. Agents address it by name like any other peer.
+
+## Renew: replacing a context on purpose
+
+Long-running sessions eventually accumulate stale context or suffer lossy compaction. `crest renew` replaces a context cleanly in three steps — a durable prepare ask, a backend clear, and a single continuation prompt — while keeping the Rex block, logical identity, obligations, and message history untouched:
+
+```sh
+crest renew --prepare-prompt "Save state to NOTES.md" --prompt "Resume from NOTES.md" --on-timeout abort
+crest renew --agent-id 2 --incarnation-id 5 --prepare-prompt "Checkpoint" --prompt "Continue" --on-timeout proceed --every 45m
+```
+
+1. Crest sends the target a prepare ask containing `--prepare-prompt` and a verbatim preview of `--prompt`. The target saves its checkpoint and answers `--final`.
+2. Crest clears the backend session (`/clear` or `/new`), holding ordinary deliveries until the clear completes. For `claude`, `pi`, and `grok`, Crest waits for the session hook to prove a new session started; for `codex`, `opencode`, and `agy`, the next prompt starts the new session.
+3. Crest injects `<crest-system renew=… cycle=…>` carrying `--prompt`.
+
+When `--every` is set, the repeat clock advances only while the agent is actively occupied (`working` or `blocked`), never while idle. See [skills/crest/references/context-reset.md](skills/crest/references/context-reset.md) for backend details and `crest clear` / `crest renew-cancel`.
+
+## Why a separate layer?
+
+| Rex | Crest |
+| --- | --- |
+| Runs sessions, layouts, and terminal blocks | Identifies logical senders and receivers |
+| Delivers raw terminal input | Wraps input in escaped, attributed `<crest …>` envelopes |
+| Reports OSC 7501 program status | Holds deliveries during `blocked` prompts and gates reminders |
+| Executes block control RPCs | Persists intent-before-effect and honest `unknown` outcomes |
+| Stores live block labels | Correlates asks, progress, replies, and cancellations across restarts |
+| Reuses block layouts and names freely | Never mistakes a reused name for a different logical agent |
+| Hosts the terminal TUI | Drives checkpoint-clear-resume (`renew`) with session-rotation proof |
+
+Rex owns the runtime. Crest owns what messages mean.
+
+Crest brings the same durable coordination model pioneered in [Kelpie](https://github.com/dcadenas/kelpie) (for Herdr) to Rex, adapted to Rex's control WebSocket protocol and OSC 7501 status model.
 
 ## Documentation
 
@@ -119,7 +158,29 @@ After restarting `rex.service`, run `crest recover` to reconcile live block stat
 - [AGENTS.md](AGENTS.md) — Contributor/agent navigation map, invariants, migrations, and fault-injection tests.
 - [docs/rex-protocol.md](docs/rex-protocol.md) — `rex.control.v1` wire protocol notes used by Crest.
 - [docs/testing.md](docs/testing.md) — Conformance matrix and deterministic `SIGKILL` fault-injection tests.
-- [docs/open-questions.md](docs/open-questions.md) — Deferred Phase 2 scope and live-agent findings.
-- [skills/crest/SKILL.md](skills/crest/SKILL.md) — Agent-facing skill (printed verbatim by `crest --skill`), paired with [lifecycle.md](skills/crest/references/lifecycle.md) and [messaging.md](skills/crest/references/messaging.md).
+- [docs/operations.md](docs/operations.md) — Systemd user unit, `PATH` symlinks, and remote Mac/iOS Rex access.
+- [docs/open-questions.md](docs/open-questions.md) — Open items and live harness findings.
+- [skills/crest/SKILL.md](skills/crest/SKILL.md) — Agent-facing skill (printed verbatim by `crest --skill`), paired with references under `skills/crest/references/`:
+  [lifecycle.md](skills/crest/references/lifecycle.md),
+  [messaging.md](skills/crest/references/messaging.md),
+  [scheduling.md](skills/crest/references/scheduling.md),
+  [pull-replies.md](skills/crest/references/pull-replies.md),
+  [socket-waiters.md](skills/crest/references/socket-waiters.md), and
+  [context-reset.md](skills/crest/references/context-reset.md).
 - [skills/crest-deploy/SKILL.md](skills/crest-deploy/SKILL.md) — Repo-local maintainer skill for backing up SQLite, installing binaries, and restarting `crestd`.
-- [skills/crest-diagnose/SKILL.md](skills/crest-diagnose/SKILL.md) — Repo-local maintainer skill for read-only SQLite timestamp diagnostics and three-way state checks.
+- [skills/crest-diagnose/SKILL.md](skills/crest-diagnose/SKILL.md) — Repo-local maintainer skill for read-only SQLite timestamp diagnostics and live state checks.
+
+## Develop
+
+Use an external target directory to keep the working tree clean:
+
+```sh
+export CARGO_TARGET_DIR="${TMPDIR:-/tmp}/crest-target"
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets
+```
+
+## License
+
+[MIT](LICENSE)
