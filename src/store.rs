@@ -4387,7 +4387,7 @@ mod tests {
         assert_eq!(hist.claimants.len(), 1);
         assert!(hist.claimants[0].archived);
         let live_only = store.name_info("worker", false).expect("non-archived");
-        assert!(live_only.claimants.is_empty());
+        assert_eq!(live_only.claimants, Vec::new());
 
         let cont = store
             .declare_launch(basic_launch(
@@ -4457,14 +4457,14 @@ mod tests {
                 },
             )
             .expect("delayed tell");
-        assert!(store.list_queued_deliveries(499).expect("q").is_empty());
+        assert_eq!(store.list_queued_deliveries(499).expect("q"), Vec::new());
         assert_eq!(store.list_queued_deliveries(500).expect("q2").len(), 1);
 
         // Missed one-shot wake across daemon downtime becomes unknown + notice.
         let recov = store.recover(600).expect("recover missed wake");
         assert_eq!(recov.deliveries_marked_unknown, 1);
         assert_eq!(recov.notices_created, 1);
-        assert!(store.list_queued_deliveries(700).expect("q3").is_empty());
+        assert_eq!(store.list_queued_deliveries(700).expect("q3"), Vec::new());
 
         // Repeating tell schedule: coalesces, skips while queued/submitted, warns once while unavailable.
         let sched = store

@@ -36,5 +36,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # rusqlite uses the bundled feature, so a C compiler is the only
-      # non-Rust requirement and ubuntu-latest has one.
+      # non-Rust requirement and ubuntu-latest has one. Skip real_rex since
+      # the Rex binary is not installed on hosted runners.
       - run: cargo test --all-targets
+        env:
+          CREST_SKIP_REAL_REX: "1"

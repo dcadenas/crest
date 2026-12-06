@@ -967,5 +967,5 @@ fn kill_before_clear_write_stays_unproven_without_writing() {
     // `clear_unproven` gate holds until rotation is reported.
     let (ok, _, err) = run_crest(&daemon2, &[], &["clear", "worker"]);
     assert!(!ok && err.contains("clear_unproven"), "{err}");
-    assert!(rex.pastes("block:worker").is_empty());
+    assert_eq!(rex.pastes("block:worker"), Vec::<String>::new());
 }

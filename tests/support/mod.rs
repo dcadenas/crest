@@ -148,18 +148,12 @@ impl FakeRexServer {
 
     pub fn pastes(&self, block_id: &str) -> Vec<String> {
         let g = self.inner.lock().expect("lock");
-        g.blocks
-            .get(block_id)
-            .map(|b| b.pastes.clone())
-            .unwrap_or_default()
+        g.blocks.get(block_id).map_or_default(|b| b.pastes.clone())
     }
 
     pub fn keys(&self, block_id: &str) -> Vec<String> {
         let g = self.inner.lock().expect("lock");
-        g.blocks
-            .get(block_id)
-            .map(|b| b.keys.clone())
-            .unwrap_or_default()
+        g.blocks.get(block_id).map_or_default(|b| b.keys.clone())
     }
 
     pub fn block_label(&self, block_id: &str) -> Option<String> {
@@ -445,14 +439,11 @@ fn handle_spawn_block(
     );
     let label = block_node["label"].as_str().unwrap_or("").to_string();
     let cwd = options["cwd"].as_str().unwrap_or("/tmp").to_string();
-    let command: Vec<String> = options["command"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(ToString::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let command: Vec<String> = options["command"].as_array().map_or_default(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(ToString::to_string))
+            .collect()
+    });
 
     let mut g = inner.lock().expect("lock");
     if !g.sessions.iter().any(|(id, _)| id == &sess) {

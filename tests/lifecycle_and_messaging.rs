@@ -792,7 +792,7 @@ fn delayed_tell_delivery_and_prewrite_cancel() {
     );
     assert_eq!(delayed["outcome"], "queued");
     assert_eq!(delayed["hold_reason"], "scheduled");
-    assert!(rex.pastes("block:worker").is_empty());
+    assert_eq!(rex.pastes("block:worker"), Vec::<String>::new());
 
     let to_cancel = run_json(
         &daemon,
@@ -1466,7 +1466,10 @@ fn renew_every_active_occupancy_only_advances_when_working() {
     // Idle for 200ms: active-occupancy clock MUST NOT fire prepare ask!
     thread::sleep(Duration::from_millis(200));
     let pending = run_json(&daemon, &worker_env, &["pending", "--mine"]);
-    assert!(pending["obligations"].as_array().expect("obs").is_empty());
+    assert_eq!(
+        pending["obligations"].as_array().expect("obs"),
+        &Vec::<Value>::new()
+    );
 
     // Mark block working: active-occupancy drains 140ms and fires Preparing!
     rex.set_osc_status("block:worker", "working", None, true);
