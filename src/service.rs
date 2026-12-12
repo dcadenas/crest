@@ -31,6 +31,9 @@ use crate::workspace_trust;
 /// Caller identity hints passed on NDJSON RPC requests.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CallerContext {
+    /// Optional routing precondition. This is separate from sender identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_database: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_id: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +201,7 @@ pub enum PreparedRetire {
         public_name: String,
         rex_session_id: String,
         rex_block_id: String,
+        guard: Option<crate::rex::RetireGuard>,
     },
 }
 
@@ -255,6 +259,8 @@ struct StartParams {
     backend: String,
     #[serde(default)]
     args: Vec<String>,
+    #[serde(default)]
+    environment: Vec<String>,
     #[serde(default)]
     rex_session_id: Option<String>,
     #[serde(default)]
@@ -510,6 +516,8 @@ struct AskParams {
 
 #[derive(Debug, Deserialize)]
 struct WaiterRegisterParams {
+    #[serde(default)]
+    persistent: bool,
     name: String,
     #[serde(default)]
     parentless: bool,
@@ -623,6 +631,8 @@ struct RetireParams {
     incarnation_id: Option<IncarnationId>,
     #[serde(default)]
     close_block: bool,
+    #[serde(default)]
+    if_idle: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1014,7 +1024,24 @@ impl CrestService {
         now_ms: i64,
     ) -> Result<Value, ServiceError> {
         let report = self.store.fleet_report(active, snapshot, now_ms)?;
-        Ok(serde_json::to_value(report).unwrap_or(Value::Null))
+        let mut value = serde_json::to_value(report).unwrap_or(Value::Null);
+        value["rex_observed"] = json!(snapshot.is_some());
+        // Unclaimed seats matter after a crash. Report identifiers and labels only.
+        if let Some(snapshot) = snapshot {
+            value["rex_sessions"] = json!(snapshot.sessions);
+            value["rex_seats"] = json!(
+                snapshot
+                    .blocks
+                    .iter()
+                    .map(|b| json!({
+                        "session_id": b.session_id,
+                        "block_id": b.block_id,
+                        "label": b.label,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(value)
     }
 
     /// Execute the durable part of `recover` before taking a Rex snapshot.
@@ -1160,6 +1187,12 @@ impl CrestService {
             .mark_operation_submitted(launch.operation_id, now_ms)?;
 
         let mut command = Vec::with_capacity(1 + effective_args.len());
+        // Rex rejects an env property on shell options. Use argv, never shell interpolation.
+        // Keep launch environment out of the durable backend arguments and attribution.
+        if !p.environment.is_empty() {
+            command.push("/usr/bin/env".into());
+            command.extend(p.environment);
+        }
         command.push(p.backend.clone());
         command.extend(effective_args);
 
@@ -1284,7 +1317,7 @@ impl CrestService {
         }
     }
 
-    /// Fast-fail `start` when pre-ready OSC 7501 reports `blocked`.
+    /// Fail `start` if OSC 7501 is still `blocked` at the readiness deadline.
     #[must_use]
     pub fn fail_start_blocked(
         &mut self,
@@ -1293,7 +1326,7 @@ impl CrestService {
         now_ms: i64,
     ) -> ServiceError {
         let message = format!(
-            "Rex block ({}, {block_id}) entered OSC 7501 `blocked` before readiness; clear the modal and run `crest adopt --logical-id {} --rex-session {} --rex-block {block_id}`",
+            "Rex block ({}, {block_id}) remained `blocked` at the readiness deadline. Resolve it in Rex, then run `crest adopt --logical-id {} --rex-session {} --rex-block {block_id}`",
             prepared.session_id, prepared.launch.agent_id, prepared.session_id
         );
         let _ = self.store.commit_launch_outcome(
@@ -1922,7 +1955,7 @@ impl CrestService {
 
         let ask_str = ob.ask_message_id.to_string();
         if ob.reply_delivery == ReplyDelivery::Pull {
-            return self.prepare_ask_pull_reply(&ob, &sender, p.r#final, &p.body, now_ms);
+            return self.prepare_ask_pull_reply(&ob, &sender, caller, p.r#final, &p.body, now_ms);
         }
 
         let recipient = self.store.resolve_by_id(ob.waiting_agent_id, true)?;
@@ -1932,7 +1965,7 @@ impl CrestService {
             MessageKind::ProgressReply
         };
 
-        let queued = self.store.create_message_and_delivery(
+        let queued = self.store.create_reply_and_delivery(
             NewMessageSpec {
                 kind,
                 sender_agent_id: Some(sender.agent_id),
@@ -1943,6 +1976,8 @@ impl CrestService {
                 reply_delivery: ReplyDelivery::Inject,
                 now_ms,
             },
+            &sender,
+            reply_source(caller),
             |msg_id| {
                 let msg_str = msg_id.to_string();
                 if p.r#final {
@@ -1963,6 +1998,7 @@ impl CrestService {
                         "delivery_id": queued.delivery_id,
                         "message_id": queued.message_id,
                         "recipient": recipient.public_name,
+                        "recipient_agent_id": recipient.agent_id,
                         "delivery_transport": "socket_inbox",
                         "outcome": "queued",
                     },
@@ -1982,6 +2018,7 @@ impl CrestService {
         &mut self,
         ob: &ObligationRecord,
         sender: &AgentRecord,
+        caller: &CallerContext,
         is_final: bool,
         body: &str,
         now_ms: i64,
@@ -2000,7 +2037,8 @@ impl CrestService {
         let (message_id, delivery_id, seq, state) =
             self.store.create_ask_pull_reply(NewAskPullReply {
                 ask_id: ob.ask_message_id,
-                sender_agent_id: sender.agent_id,
+                sender,
+                sender_source: reply_source(caller),
                 waiting_agent: &recipient,
                 is_final,
                 body,
@@ -2014,6 +2052,7 @@ impl CrestService {
                     "delivery_id": delivery_id,
                     "message_id": message_id,
                     "recipient": recipient.public_name,
+                    "recipient_agent_id": recipient.agent_id,
                     "delivery_transport": "ask_pull",
                     "outcome": "queued",
                     "seq": seq,
@@ -2139,6 +2178,12 @@ impl CrestService {
         now_ms: i64,
     ) -> Result<PreparedRetire, ServiceError> {
         let p: RetireParams = parse_params(params)?;
+        if p.if_idle && (!p.close_block || p.incarnation_id.is_none()) {
+            return Err(ServiceError::Invalid {
+                code: "invalid_target",
+                message: "--if-idle requires --incarnation ID and --close-block".into(),
+            });
+        }
         let selector_count = usize::from(p.target.is_some())
             + usize::from(p.agent_id.is_some())
             + usize::from(p.incarnation_id.is_some());
@@ -2178,6 +2223,19 @@ impl CrestService {
             self.resolve_target(p.target.as_deref(), p.agent_id)?
         };
 
+        if p.if_idle
+            && (agent.incarnation_state != Some(IncarnationState::Ready)
+                || !self
+                    .store
+                    .list_pending_obligations(Some(agent.agent_id))?
+                    .is_empty())
+        {
+            return Err(ServiceError::Invalid {
+                code: "retire_guard_failed",
+                message: "guarded close requires a ready incarnation with no outstanding asks"
+                    .into(),
+            });
+        }
         if !p.close_block {
             let (operation_id, incarnation_id, orphaned) =
                 self.store.retire_soft(&agent, now_ms)?;
@@ -2211,6 +2269,10 @@ impl CrestService {
             operation_id,
             agent_id: agent.agent_id,
             incarnation_id,
+            guard: p.if_idle.then(|| crate::rex::RetireGuard {
+                name: agent.public_name.clone(),
+                cwd: agent.home_cwd,
+            }),
             public_name: agent.public_name,
             rex_session_id,
             rex_block_id,
@@ -2244,6 +2306,14 @@ impl CrestService {
                 &err.to_string(),
                 now_ms,
             )?;
+            if let RexError::Rejected { code, message, .. } = &err
+                && code == "retire_guard_failed"
+            {
+                return Err(ServiceError::Invalid {
+                    code: "retire_guard_failed",
+                    message: message.clone(),
+                });
+            }
             return Err(err.into());
         }
 
@@ -2639,7 +2709,12 @@ impl CrestService {
     fn handle_name_info(&self, params: &Value) -> Result<Value, ServiceError> {
         let p: NameInfoParams = parse_params(params)?;
         let info = self.store.name_info(&p.name, false)?;
-        Ok(serde_json::to_value(info).unwrap_or(Value::Null))
+        let mut value = serde_json::to_value(&info).unwrap_or(Value::Null);
+        for (index, row) in info.unresolved.iter().enumerate() {
+            let owing = self.store.resolve_by_id(row.owing_agent_id, false)?;
+            value["unresolved"][index]["owing_ready"] = json!(owing.addressable);
+        }
+        Ok(value)
     }
 
     fn handle_notice(
@@ -2666,7 +2741,10 @@ impl CrestService {
     fn handle_ask_info(&self, params: &Value) -> Result<Value, ServiceError> {
         let p: AskIdParams = parse_params(params)?;
         let ob = self.store.get_obligation(p.ask_id)?;
-        Ok(serde_json::to_value(ob).unwrap_or(Value::Null))
+        let mut value = serde_json::to_value(ob).unwrap_or(Value::Null);
+        value["delivery"] = self.store.ask_delivery(p.ask_id)?;
+        value["replies"] = json!(self.store.reply_history(p.ask_id)?);
+        Ok(value)
     }
 
     fn handle_schedule_list(&self, params: &Value) -> Result<Value, ServiceError> {
@@ -3130,9 +3208,9 @@ impl CrestService {
         now_ms: i64,
     ) -> Result<Value, ServiceError> {
         let p: WaiterRegisterParams = parse_params(params)?;
-        let rec = self
-            .store
-            .register_waiter(&p.name, p.parent_id, p.parentless, now_ms)?;
+        let rec =
+            self.store
+                .register_waiter(&p.name, p.parent_id, p.parentless, p.persistent, now_ms)?;
         Ok(serde_json::to_value(rec).unwrap_or(Value::Null))
     }
 
@@ -3419,7 +3497,35 @@ impl CrestService {
     }
 }
 
+// Same precedence as resolve_optional_caller. Preserve the basis for the
+// attribution even after the caller has handed off or changed names.
+fn reply_source(caller: &CallerContext) -> &'static str {
+    if caller.sender_id.is_some() {
+        "sender_id"
+    } else if caller.native_session_id.is_some() {
+        "native_session"
+    } else {
+        "rex_block"
+    }
+}
+
 fn validate_launch_params(p: &StartParams) -> Result<(), ServiceError> {
+    for assignment in &p.environment {
+        let valid = assignment.split_once('=').is_some_and(|(key, value)| {
+            !key.is_empty()
+                && !key.starts_with("REX_")
+                && !value.contains('\0')
+                && key.bytes().enumerate().all(|(i, b)| {
+                    b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                })
+        });
+        if !valid || p.backend.starts_with('-') || p.backend.contains('=') {
+            return Err(ServiceError::Invalid {
+                code: "invalid_environment",
+                message: "expected --env KEY=VALUE with a portable name outside REX_ and an executable backend".into(),
+            });
+        }
+    }
     if p.cwd.trim().is_empty() {
         return Err(ServiceError::Invalid {
             code: "invalid_cwd",

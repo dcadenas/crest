@@ -242,7 +242,6 @@ fn real_rex_adopt_start_ask_reply_and_retire() {
         .expect("worker block")
         .to_string();
     assert_eq!(rex.list_blocks(&sess).len(), 2);
-
     let who = run_json(&daemon, &[], &["who"]);
     assert_eq!(who["agents"].as_array().expect("arr").len(), 2);
 
@@ -481,5 +480,51 @@ fn real_rex_osc_7501_blocked_modal_holds_and_drains() {
         drained,
         "queued prompt did not drain into real rex after returning to idle: {:?}",
         rex.capture(&sess, &worker_blk)
+    );
+}
+
+#[test]
+fn real_rex_passes_launch_variables_literally() {
+    let Some(rex_bin) = find_rex_binary() else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let rex = RealRexServer::start(dir.path(), rex_bin);
+    let (sess, _) = rex.new_shell_session("main");
+    let daemon = DaemonProcess::spawn(dir.path(), &rex.socket_path, 40, 150, None, None);
+    daemon.wait_socket_ready();
+    let started = run_json(
+        &daemon,
+        &[],
+        &[
+            "start",
+            "--name",
+            "worker",
+            "--backend",
+            "sh",
+            "--env",
+            "CREST_TEST_MARKER=quoted value=$HOME",
+            "--arg",
+            "-i",
+        ],
+    );
+    let worker_blk = started["rex_block_id"].as_str().unwrap();
+    rex.send_line(
+        &sess,
+        worker_blk,
+        r#"printf 'probe:<%s>\n' "$CREST_TEST_MARKER""#,
+    );
+    for _ in 0..40 {
+        if rex
+            .capture(&sess, worker_blk)
+            .contains("probe:<quoted value=$HOME>")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        rex.capture(&sess, worker_blk)
+            .contains("probe:<quoted value=$HOME>")
     );
 }

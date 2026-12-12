@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -47,7 +48,7 @@ pub enum DaemonError {
     Store(#[from] StoreError),
     #[error("daemon socket error: {0}")]
     Io(#[from] io::Error),
-    #[error("daemon socket `{0}` already served by another crestd process")]
+    #[error("daemon resource `{0}` already served by another crestd process")]
     AlreadyRunning(String),
 }
 
@@ -303,6 +304,9 @@ struct DaemonState {
     clients: Vec<ClientConn>,
     next_client_id: u64,
     next_job_id: u64,
+    // Snapshot I/O runs in a different lane from spawning and closing blocks.
+    snapshot_floor: u64,
+    retried_snapshots: HashSet<u64>,
     pending_jobs: HashMap<u64, PendingJob>,
     timers: Vec<DaemonTimer>,
     active_deliveries: HashSet<DeliveryId>,
@@ -317,6 +321,8 @@ struct DaemonState {
     clear_settle_ms: i64,
     renew_silence_ms: i64,
     renew_abandon_ms: i64,
+    rex_socket_path: std::path::PathBuf,
+    database_path: std::path::PathBuf,
     waiter_grace_ms: i64,
     tick_ms: i64,
 }
@@ -329,6 +335,8 @@ impl DaemonState {
             clients: Vec::new(),
             next_client_id: 1,
             next_job_id: 1,
+            snapshot_floor: 1,
+            retried_snapshots: HashSet::new(),
             pending_jobs: HashMap::new(),
             timers: Vec::new(),
             active_deliveries: HashSet::new(),
@@ -344,6 +352,9 @@ impl DaemonState {
             clear_settle_ms: i64::try_from(config.clear_settle.as_millis()).unwrap_or(1_500),
             renew_silence_ms: i64::try_from(config.renew_silence.as_millis()).unwrap_or(60_000),
             renew_abandon_ms: i64::try_from(config.renew_abandon.as_millis()).unwrap_or(300_000),
+            rex_socket_path: config.rex_socket_path.clone(),
+            database_path: std::path::absolute(&config.db_path)
+                .unwrap_or_else(|_| config.db_path.clone()),
             waiter_grace_ms: i64::try_from(config.waiter_grace.as_millis()).unwrap_or(300_000),
             tick_ms: i64::try_from(config.tick_interval.as_millis()).unwrap_or(100),
         }
@@ -375,7 +386,27 @@ impl DaemonState {
         self.send_client_response(client_id, &response);
     }
 
+    fn wrong_database(&self, req: &RpcRequest) -> bool {
+        req.caller
+            .expected_database
+            .as_deref()
+            .is_some_and(|expected| Path::new(expected) != self.database_path)
+    }
+
+    fn database_mismatch() -> RpcResponse {
+        RpcResponse::failure(
+            "database_mismatch",
+            "Crest socket belongs to a different database. Check CREST_SOCKET_PATH and CREST_EXPECT_DATABASE.",
+        )
+    }
+
     fn handle_parsed_request(&mut self, client_id: u64, mut req: RpcRequest) {
+        // Check before looking up identities, serving old receipts or reserving
+        // a key. Two independent databases can have the same numeric agent IDs.
+        if self.wrong_database(&req) {
+            self.send_client_response(client_id, &Self::database_mismatch());
+            return;
+        }
         let now_ms = Store::now_ms();
         self.service.complete_caller_seat(&mut req.caller);
         if let Some(idem_res) = self.service.begin_idempotency(&req, now_ms) {
@@ -391,6 +422,10 @@ impl DaemonState {
             return;
         }
 
+        self.dispatch_request(client_id, req, now_ms);
+    }
+
+    fn dispatch_request(&mut self, client_id: u64, req: RpcRequest, now_ms: i64) {
         match req.method.as_str() {
             "who" => {
                 if CrestService::who_needs_snapshot(&req.params) {
@@ -799,6 +834,7 @@ impl DaemonState {
                 public_name,
                 rex_session_id,
                 rex_block_id,
+                guard,
             }) => {
                 let job_id = self.alloc_job_id();
                 self.pending_jobs.insert(
@@ -814,6 +850,7 @@ impl DaemonState {
                 );
                 self.exec.submit(RexJob::CloseBlock {
                     job_id,
+                    guard,
                     session_id: rex_session_id,
                     block_id: rex_block_id,
                 });
@@ -822,21 +859,30 @@ impl DaemonState {
         }
     }
 
-    fn reconcile_and_repair(&mut self, snapshot: &RexSnapshot, now_ms: i64) {
-        if let Ok(repairs) = self.service.reconcile_snapshot(snapshot, now_ms) {
-            for (session_id, block_id, label) in repairs {
-                let job_id = self.alloc_job_id();
-                self.pending_jobs
-                    .insert(job_id, PendingJob::BackgroundLabelRepair);
-                self.exec.submit(RexJob::SetBlockLabel {
-                    job_id,
-                    session_id,
-                    block_id,
-                    label,
-                    with_faults: false,
-                });
-            }
+    fn reconcile_and_repair(
+        &mut self,
+        snapshot: &RexSnapshot,
+        now_ms: i64,
+    ) -> Result<(), RexError> {
+        let repairs = self
+            .service
+            .reconcile_snapshot(snapshot, now_ms)
+            .map_err(|error| {
+                RexError::Unavailable(format!("could not reconcile snapshot: {error}"))
+            })?;
+        for (session_id, block_id, label) in repairs {
+            let job_id = self.alloc_job_id();
+            self.pending_jobs
+                .insert(job_id, PendingJob::BackgroundLabelRepair);
+            self.exec.submit(RexJob::SetBlockLabel {
+                job_id,
+                session_id,
+                block_id,
+                label,
+                with_faults: false,
+            });
         }
+        Ok(())
     }
 
     fn enqueue_delivery(&mut self, task: DeliveryTask) {
@@ -964,21 +1010,48 @@ impl DaemonState {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn handle_rex_event(&mut self, ev: RexEvent) {
+    fn handle_rex_event(&mut self, mut ev: RexEvent) {
         let Some(pending) = self.pending_jobs.remove(&ev.job_id) else {
             return;
         };
         let now_ms = Store::now_ms();
+        let retried = self.retried_snapshots.remove(&ev.job_id);
+        if let Ok(RexJobResult::Snapshot(snapshot)) = &ev.result {
+            // Applying a list requested before a concurrent launch finished can
+            // turn its new Ready incarnation into Lost. Re-observe once, then
+            // report unavailability rather than committing a stale absence.
+            if ev.job_id < self.snapshot_floor {
+                if !retried {
+                    self.retried_snapshots.insert(self.next_job_id);
+                    self.submit_snapshot_job(pending);
+                    return;
+                }
+                ev.result = Err(RexError::Unavailable(
+                    "bindings changed during both Rex observations".into(),
+                ));
+            } else if let Err(error) = self.reconcile_and_repair(snapshot, now_ms) {
+                ev.result = Err(error);
+            }
+        }
+        if matches!(
+            pending,
+            PendingJob::AdoptLabel { .. }
+                | PendingJob::RenameLabel { .. }
+                | PendingJob::RetireClose { .. }
+                | PendingJob::StartSpawn { .. }
+        ) {
+            self.snapshot_floor = self.next_job_id;
+        }
         match pending {
             PendingJob::BackgroundLabelRepair => {}
             PendingJob::TickSnapshot => self.on_tick_snapshot(&ev.result, now_ms),
             PendingJob::Who { client_id, req } => {
-                self.on_read_snapshot(client_id, &req, ev.result, now_ms, |svc, req, _| {
+                self.on_read_snapshot(client_id, &req, ev.result, |svc, req, _| {
                     svc.finish_who(&req.params)
                 });
             }
             PendingJob::Attribution { client_id, req } => {
-                self.on_read_snapshot(client_id, &req, ev.result, now_ms, |svc, req, _| {
+                self.on_read_snapshot(client_id, &req, ev.result, |svc, req, _| {
                     svc.finish_attribution(&req.caller, &req.params)
                 });
             }
@@ -987,8 +1060,15 @@ impl DaemonState {
                 req,
                 active,
             } => {
-                self.on_read_snapshot(client_id, &req, ev.result, now_ms, |svc, _, snap| {
-                    svc.finish_report(active, snap, now_ms)
+                let path = self.rex_socket_path.clone();
+                let database = self.database_path.clone();
+                self.on_read_snapshot(client_id, &req, ev.result, |svc, _, snap| {
+                    let mut report = svc.finish_report(active, snap, now_ms)?;
+                    if snap.is_some() {
+                        report["rex_socket_path"] = serde_json::json!(path.to_str());
+                        report["database_path"] = serde_json::json!(database.to_str());
+                    }
+                    Ok(report)
                 });
             }
             PendingJob::Recover {
@@ -996,12 +1076,7 @@ impl DaemonState {
                 req,
                 report,
             } => {
-                let reconciled = if let Ok(RexJobResult::Snapshot(snapshot)) = ev.result {
-                    self.reconcile_and_repair(&snapshot, now_ms);
-                    true
-                } else {
-                    false
-                };
+                let reconciled = matches!(ev.result, Ok(RexJobResult::Snapshot(_)));
                 let val = self.service.finish_recover(report, reconciled);
                 self.send_client_result(client_id, &req, Ok(val));
             }
@@ -1102,13 +1177,11 @@ impl DaemonState {
         client_id: u64,
         req: &RpcRequest,
         result: Result<RexJobResult, RexError>,
-        now_ms: i64,
         finish: F,
     ) where
         F: FnOnce(&CrestService, &RpcRequest, Option<&RexSnapshot>) -> Result<Value, ServiceError>,
     {
         let res = if let Ok(RexJobResult::Snapshot(snapshot)) = result {
-            self.reconcile_and_repair(&snapshot, now_ms);
             finish(&self.service, req, Some(&snapshot))
         } else {
             finish(&self.service, req, None)
@@ -1121,7 +1194,6 @@ impl DaemonState {
         let Ok(RexJobResult::Snapshot(snapshot)) = result else {
             return;
         };
-        self.reconcile_and_repair(snapshot, now_ms);
         let max_allowance = (self.tick_ms.saturating_mul(2)).max(5_000);
         let _ = self
             .service
@@ -1146,7 +1218,6 @@ impl DaemonState {
     ) {
         match result {
             Ok(RexJobResult::Snapshot(snapshot)) => {
-                self.reconcile_and_repair(&snapshot, req_now_ms);
                 match self.service.prepare_adopt_with_snapshot(
                     &req.caller,
                     &req.params,
@@ -1210,7 +1281,6 @@ impl DaemonState {
     ) {
         match result {
             Ok(RexJobResult::Snapshot(snapshot)) => {
-                self.reconcile_and_repair(&snapshot, req_now_ms);
                 let prep = if is_handoff {
                     self.service.prepare_handoff_with_snapshot(
                         &req.caller,
@@ -1335,13 +1405,19 @@ impl DaemonState {
         result: &Result<RexJobResult, RexError>,
         now_ms: i64,
     ) {
+        let mut interval = READY_POLL_INTERVAL;
         if let Ok(RexJobResult::ProgramStatus(Some(obs))) = result {
-            if obs.state == OscState::Blocked {
+            // Some backends briefly publish a modal as they load. Keep the known
+            // block visible to operators and never type while it is blocked.
+            if obs.state == OscState::Blocked && Instant::now() >= deadline {
                 let err = self
                     .service
                     .fail_start_blocked(&prepared, &block_id, now_ms);
                 self.send_client_result(client_id, &req, Err(err));
                 return;
+            }
+            if obs.state == OscState::Blocked {
+                interval = Duration::from_millis(250);
             }
             if matches!(obs.state, OscState::Idle | OscState::Working) {
                 self.commit_start_and_maybe_settle(client_id, req, &prepared, &block_id, now_ms);
@@ -1354,7 +1430,7 @@ impl DaemonState {
                 .fail_start_readiness_timeout(&prepared, &block_id, timeout, now_ms);
             self.send_client_result(client_id, &req, Err(err));
         } else {
-            let next_at = (Instant::now() + READY_POLL_INTERVAL).min(deadline);
+            let next_at = (Instant::now() + interval).min(deadline);
             self.timers.push(DaemonTimer::ReadyPoll {
                 at: next_at,
                 client_id,
@@ -1375,6 +1451,7 @@ impl DaemonState {
         block_id: &str,
         now_ms: i64,
     ) {
+        self.snapshot_floor = self.next_job_id;
         match self.service.commit_start_ready(prepared, block_id, now_ms) {
             Ok((start_json, None)) => {
                 self.send_client_result(client_id, &req, Ok(start_json));
@@ -2060,6 +2137,7 @@ impl DaemonState {
             return;
         }
         let resp = match serde_json::from_str::<RpcRequest>(trimmed) {
+            Ok(req) if self.wrong_database(&req) => Self::database_mismatch(),
             Ok(req) if req.method == "inbox_ack" || req.method == "inbox.ack" => {
                 match serde_json::from_value::<InboxAckParams>(req.params) {
                     Ok(p) => {
@@ -2245,12 +2323,47 @@ fn poll_one_inbox_client(
     did_work
 }
 
+/// Hold a sibling lock for the lifetime of a daemon or a migration. Stable lock
+/// files survive crashes and never need to be removed or interpreted as PIDs.
+///
+/// # Errors
+///
+/// Returns an error if another owner exists or the directory is inaccessible.
+pub fn claim_path(path: &Path) -> Result<fs::File, DaemonError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let mut lock_path = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_owned())
+        .into_os_string();
+    lock_path.push(".crestd.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    file.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => DaemonError::AlreadyRunning(path.display().to_string()),
+        fs::TryLockError::Error(err) => DaemonError::Io(err),
+    })?;
+    Ok(file)
+}
+
 /// Run the foreground daemon loop until `shutdown` becomes true.
 ///
 /// # Errors
 ///
 /// Returns [`DaemonError`] if the store cannot open/recover or the socket cannot bind.
 pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), DaemonError> {
+    // Recovery can turn in-flight work into unknown. Establish ownership before
+    // opening the store, including when a second socket targets the same database.
+    let _database_guard = claim_path(&config.db_path)?;
+    let _socket_guard = claim_path(&config.socket_path)?;
+    prepare_socket_path(&config.socket_path)?;
     let store = Store::open(&config.db_path)?;
     let rex = RexClient::new(&config.rex_socket_path, Duration::from_secs(5));
     let mut service = CrestService::new(store, config.observe_timeout);
@@ -2261,7 +2374,6 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     }
     service.startup_recover()?;
 
-    prepare_socket_path(&config.socket_path)?;
     let listener = UnixListener::bind(&config.socket_path)?;
     listener.set_nonblocking(true)?;
     test_fault::pause("daemon_bound");
@@ -2314,13 +2426,27 @@ pub fn prepare_socket_path(socket_path: &Path) -> Result<(), DaemonError> {
     {
         fs::create_dir_all(parent)?;
     }
-    if socket_path.exists() {
-        if UnixStream::connect(socket_path).is_ok() {
-            return Err(DaemonError::AlreadyRunning(
-                socket_path.display().to_string(),
-            ));
+    match fs::symlink_metadata(socket_path) {
+        Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(socket_path) {
+            Ok(_) => {
+                return Err(DaemonError::AlreadyRunning(
+                    socket_path.display().to_string(),
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                fs::remove_file(socket_path)?;
+            }
+            Err(err) => return Err(err.into()),
+        },
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} is not a Unix socket", socket_path.display()),
+            )
+            .into());
         }
-        fs::remove_file(socket_path)?;
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+        Err(err) => return Err(err.into()),
     }
     Ok(())
 }

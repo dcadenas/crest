@@ -81,6 +81,25 @@ pub struct OscStatusObservation {
     pub msg: Option<String>,
 }
 
+/// A supervisor may narrow a close to an idle agent still in its own workspace.
+#[derive(Debug, Clone)]
+pub struct RetireGuard {
+    pub name: String,
+    pub cwd: String,
+}
+
+impl RetireGuard {
+    // All guard reads precede the write. A failed read cannot retire a ready agent.
+    pub(crate) fn refused(reason: &str) -> RexError {
+        RexError::Rejected {
+            method: "retire.guard".into(),
+            code: "retire_guard_failed".into(),
+            status: 409,
+            message: reason.to_owned(),
+        }
+    }
+}
+
 /// Live Rex block observation assembled from `session.list_blocks` and `block.method`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockObservation {
@@ -364,6 +383,7 @@ impl RexConnection {
                 let session_id = item
                     .get("session_id")
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| RexError::Malformed("session missing session_id".into()))?
                     .to_string();
                 let label = item
@@ -379,14 +399,18 @@ impl RexConnection {
                 self.ensure_attached(&session_id)?;
                 let list_blocks_val =
                     self.request("session.list_blocks", &json!({ "session_id": session_id }))?;
-                let Some(block_arr) = list_blocks_val.get("blocks").and_then(Value::as_array)
-                else {
-                    continue;
-                };
+                let block_arr = list_blocks_val
+                    .get("blocks")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        RexError::Malformed("session.list_blocks missing blocks".into())
+                    })?;
                 for block_val in block_arr {
-                    let Some(block_id) = block_val.get("block_id").and_then(Value::as_str) else {
-                        continue;
-                    };
+                    let block_id = block_val
+                        .get("block_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| RexError::Malformed("block missing block_id".into()))?;
                     let creator_name = block_val
                         .get("creator_name")
                         .and_then(Value::as_str)
@@ -427,6 +451,9 @@ impl RexConnection {
                     blocks.push(obs);
                 }
             }
+        } else {
+            // An incomplete listing must not mark every durable incarnation lost.
+            return Err(RexError::Malformed("session.list missing sessions".into()));
         }
 
         Ok(RexSnapshot { sessions, blocks })
@@ -586,6 +613,60 @@ impl RexConnection {
             }),
             after_fault,
         )?;
+        Ok(())
+    }
+
+    /// Run in the same FIFO block lane as the close, immediately before the write.
+    pub(crate) fn check_retire_guard(
+        &mut self,
+        session: &str,
+        block: &str,
+        guard: &RetireGuard,
+    ) -> Result<(), RexError> {
+        let read_failed = |e: RexError| RetireGuard::refused(&e.to_string());
+        self.ensure_attached(session).map_err(read_failed)?;
+        let listing = self
+            .request("session.list_blocks", &json!({"session_id":session}))
+            .map_err(read_failed)?;
+        let mut matches = listing["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["block_id"] == block);
+        let Some(seat) = matches.next() else {
+            return Err(RetireGuard::refused("the bound Rex block is missing"));
+        };
+        if matches.next().is_some()
+            || seat["label"] != guard.name
+            || seat["creator_name"] != REX_TERMINAL_CREATOR
+        {
+            return Err(RetireGuard::refused(
+                "the bound Rex terminal or its label changed",
+            ));
+        }
+        let process = self
+            .block_method(session, block, "process")
+            .map_err(read_failed)?;
+        let cwd = process["foreground"]["cwd"]
+            .as_str()
+            .or_else(|| process["child"]["cwd"].as_str())
+            .map(normalize_cwd);
+        if !process["last_exit"].is_null() || cwd.as_deref() != Some(&guard.cwd) {
+            return Err(RetireGuard::refused(
+                "the program exited or its working directory is unverified",
+            ));
+        }
+        let status = self
+            .block_method(session, block, "program_status")
+            .map_err(read_failed)?;
+        if !matches!(
+            parse_root_program_status(&status).map(|s| s.state),
+            Some(OscState::Idle | OscState::Done)
+        ) {
+            return Err(RetireGuard::refused(
+                "a fresh OSC 7501 idle or done status is required",
+            ));
+        }
         Ok(())
     }
 
@@ -996,7 +1077,7 @@ fn event_proves_activity(ev: &RexEvent, session_id: &str, block_id: &str) -> boo
         .get("record")
         .and_then(|r| r.get("state"))
         .and_then(Value::as_str)
-        .map(OscState::from_rex);
+        .and_then(OscState::from_rex);
     matches!(state, Some(OscState::Working | OscState::Blocked))
 }
 
@@ -1009,7 +1090,7 @@ pub fn parse_root_program_status(val: &Value) -> Option<OscStatusObservation> {
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
     })?;
-    let state = OscState::from_rex(root.get("state").and_then(Value::as_str)?);
+    let state = OscState::from_rex(root.get("state").and_then(Value::as_str)?)?;
     let kind = if state == OscState::Blocked {
         OscBlockedKind::from_rex(root.get("kind").and_then(Value::as_str))
     } else {

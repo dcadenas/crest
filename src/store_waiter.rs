@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::domain::{
-    AgentId, DeliveryId, DeliveryOutcome, DeliveryRowTransport, DeliveryTransport, LeaseId,
-    MessageId, MessageKind, ObligationState, ReplyDelivery,
+    AgentId, DeliveryId, DeliveryOutcome, DeliveryRowTransport, DeliveryTransport, IncarnationId,
+    LeaseId, MessageId, MessageKind, ObligationState, ReplyDelivery,
 };
 use crate::envelope;
 use crate::name::valid_crest_name;
@@ -50,7 +50,8 @@ pub struct SocketInboxDelivery {
 #[derive(Debug, Clone, Copy)]
 pub struct NewAskPullReply<'a> {
     pub ask_id: MessageId,
-    pub sender_agent_id: AgentId,
+    pub sender: &'a AgentRecord,
+    pub sender_source: &'static str,
     pub waiting_agent: &'a AgentRecord,
     pub is_final: bool,
     pub body: &'a str,
@@ -75,6 +76,14 @@ pub struct AskPullEvent {
     pub message_id: MessageId,
     pub delivery_id: DeliveryId,
     pub event_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_agent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_incarnation_id: Option<IncarnationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_public_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_source: Option<String>,
     pub body: String,
     pub created_at_ms: i64,
 }
@@ -110,6 +119,7 @@ impl Store {
         public_name: &str,
         parent_agent_id: Option<AgentId>,
         parentless: bool,
+        persistent: bool,
         now_ms: i64,
     ) -> Result<AgentRecord, StoreError> {
         if !valid_crest_name(public_name) {
@@ -136,9 +146,15 @@ impl Store {
         tx.execute(
             "INSERT INTO agents (
                  public_name, home_cwd, parent_agent_id, parentless,
-                 delivery_transport, created_at_ms, waiter_last_contact_ms
-             ) VALUES (?1, '', ?2, ?3, 'socket_inbox', ?4, ?4)",
-            params![public_name, parent_agent_id, i64::from(parentless), now_ms],
+                 delivery_transport, created_at_ms, waiter_last_contact_ms, waiter_persistent
+             ) VALUES (?1, '', ?2, ?3, 'socket_inbox', ?4, ?4, ?5)",
+            params![
+                public_name,
+                parent_agent_id,
+                i64::from(parentless),
+                now_ms,
+                persistent
+            ],
         )?;
         let agent_id =
             AgentId::new(tx.last_insert_rowid()).map_err(|err| StoreError::Conflict {
@@ -281,6 +297,7 @@ impl Store {
                  WHERE delivery_transport = 'socket_inbox'
                    AND archived_at_ms IS NULL
                    AND waiter_retired_at_ms IS NULL
+                   AND waiter_persistent = 0
                    AND COALESCE(waiter_last_contact_ms, created_at_ms) + ?1 <= ?2",
             )?;
             let rows = stmt.query_map(params![grace_ms, now_ms], |r| r.get(0))?;
@@ -424,12 +441,13 @@ impl Store {
             "reply_progress"
         };
         let tx = self.conn.transaction()?;
+        crate::store::check_pending_final(&tx, spec.ask_id)?;
         tx.execute(
             "INSERT INTO messages (kind, sender_agent_id, recipient_agent_id, reply_to_message_id, body, envelope_text, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 kind,
-                spec.sender_agent_id,
+                spec.sender.agent_id,
                 spec.waiting_agent.agent_id,
                 spec.ask_id,
                 spec.body,
@@ -454,6 +472,7 @@ impl Store {
                 code: "internal_id",
                 message: err.to_string(),
             })?;
+        crate::store::record_reply_sender(&tx, message_id, spec.sender, spec.sender_source)?;
         tx.execute(
             "INSERT INTO ask_pull_events (ask_message_id, message_id, delivery_id, event_kind, body, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -554,10 +573,11 @@ impl Store {
         }
 
         let mut stmt = self.conn.prepare(
-            "SELECT seq, ask_message_id, message_id, delivery_id, event_kind, body, created_at_ms
-             FROM ask_pull_events
-             WHERE ask_message_id = ?1 AND seq > ?2
-             ORDER BY seq ASC",
+            "SELECT e.seq, e.ask_message_id, e.message_id, e.delivery_id, e.event_kind, e.body, e.created_at_ms,
+                    m.sender_agent_id, m.sender_incarnation_id, m.sender_public_name, m.sender_source
+             FROM ask_pull_events e JOIN messages m ON m.id=e.message_id
+             WHERE e.ask_message_id = ?1 AND e.seq > ?2
+             ORDER BY e.seq ASC",
         )?;
         let events: Vec<AskPullEvent> = stmt
             .query_map(params![ask_id, after_seq], |r| {
@@ -569,6 +589,10 @@ impl Store {
                     event_kind: r.get(4)?,
                     body: r.get(5)?,
                     created_at_ms: r.get(6)?,
+                    sender_agent_id: r.get(7)?,
+                    sender_incarnation_id: r.get(8)?,
+                    sender_public_name: r.get(9)?,
+                    sender_source: r.get(10)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

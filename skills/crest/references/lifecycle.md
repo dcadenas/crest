@@ -6,6 +6,15 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
 
 ## Method details
 
+For a supervisor, inspect `crest --rpc-json report --live` first. Verify
+`result.rex_observed`, `database_path`, `rex_socket_path` and the exact session.
+Set `CREST_EXPECT_DATABASE` to the expected absolute database path for every
+command in a supervisor. A mismatch fails before any operation, even when two
+databases contain identical numeric IDs.
+Use `--rex-session ID` after `start` for the destination and `--window-label NAME`
+for a matching window title. Global caller flags go before the command.
+
+
 - `adopt`: bind an existing live Rex block without launching a new process:
 
   ```sh
@@ -30,11 +39,13 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
   ```
 
   - `--backend` defaults to `codex`. `--cwd` defaults to the caller's working directory.
-  - Pass extra harness arguments after `--`, or with repeated `--arg VALUE`.
+  - Pass extra harness arguments after `--`, or with repeated `--arg VALUE`. A backend's `--session` stays with that backend.
+  - Repeat `--env KEY=VALUE` for non-secret process settings. These assignments go through the terminal command's argv. Rex supplies its own `REX_*` variables.
+  - For scripting, `crest --rpc-json ...` returns the full daemon response. Check both exit status and the individual start and delivery outcomes. An absent response leaves the effect uncertain.
   - Placement: `--placement split|window|detached`, `--split-direction`, `--split-side`, `--anchor-block`, `--window-id`, `--window-label`, `--ratio`, `--focus`. Run `crest start --help` for values.
   - `--tell` or `--ask` delivers a first message once the agent is ready; `--settle-ms` adds a delay before it.
-  - `--wait-ready` waits up to `--readiness-timeout-ms` (default `5000`) for the agent to report `idle`, `working`, or `blocked`.
-  - Crest pre-authorizes workspace trust for `claude`, `codex`, `agy`, and `pi` so the agent does not stop on a trust prompt.
+  - `--wait-ready` waits up to `--readiness-timeout-ms` (default `5000`) for the agent to report `idle` or `working`. During a blocked startup, use `crest report --live` to find the starting block and inspect it in Rex. No message is sent into a modal. If it stays blocked until the deadline, inspect the reported seat before adopting it.
+  - Crest prepares workspace trust for `claude`, `codex`, `agy` and `pi`. For Codex the launch carries one inline TOML projects table so dotted paths are literal. A linked checkout includes its main repository only when Git's worktree metadata points back to the checkout. An explicit projects override is preserved. These Codex settings last for the invocation. No user config is edited. Set `CREST_DISABLE_WORKSPACE_TRUST=1` on the daemon to handle workspace prompts yourself.
   - If a retired identity holds `--name`, `start` continues it only when `--cwd` matches its recorded `home_cwd`. A different directory is rejected.
   - A live (`starting`, `ready`, or `retiring`) holder blocks the name.
 
@@ -84,6 +95,8 @@ Contents: [Method details](#method-details); [Addressing recovery](#addressing-r
   crest retire --agent-id 2 --close-block
   crest retire --incarnation 5 --close-block
   ```
+
+  For automated cleanup, use `crest retire --incarnation 5 --close-block --if-idle`. The daemon checks the exact terminal, label and working directory and requires a fresh idle or done status just before closing. A refusal leaves the block alone. Do not retry an uncertain close or bypass a refusal.
 
   Soft `retire` marks the incarnation `retired`, leaves the Rex block open (allowing later `adopt` or continuation), and transitions active obligations owed by that agent to `orphaned`. Passing `--close-block` declares retirement intent, calls Rex `block.close` on the exact `(rex_session_id, rex_block_id)`, and handles transport ambiguity via `unknown` + `recover`.
 

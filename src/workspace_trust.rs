@@ -169,33 +169,62 @@ fn codex_launch_args(variants: &[String], trimmed: &str, backend_args: &[String]
     let home_dir = env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
+    // Current Codex splits dotted -c keys even inside quoted paths. One
+    // inline TOML table preserves literal path components. Respect an
+    // operator's own projects override, including an explicit refusal.
+    if backend_args.iter().any(|arg| {
+        let key = arg.strip_prefix("--config=").unwrap_or(arg).trim_start();
+        key.starts_with("projects.") || key.starts_with("projects=") || key.starts_with("projects ")
+    }) {
+        return backend_args.to_vec();
+    }
     let mut candidates = variants.to_vec();
     if let Some(git_root) = find_git_root(Path::new(trimmed)) {
-        for root_variant in cwd_variants(&git_root) {
-            if root_variant != "/"
-                && !is_home_variant(&root_variant, home_dir.as_deref())
-                && !candidates.contains(&root_variant)
-            {
-                candidates.push(root_variant);
-            }
+        let main = linked_main_checkout(Path::new(&git_root));
+        candidates.extend(cwd_variants(&git_root));
+        if let Some(root) = main.as_deref().and_then(Path::to_str) {
+            candidates.extend(cwd_variants(root));
         }
     }
-
-    let mut result = Vec::with_capacity(candidates.len() * 2 + backend_args.len());
-    for path in candidates {
-        let quoted = quote_toml_key(&path);
-        let needle_quoted = format!("projects.{quoted}.trust_level");
-        let needle_bare = format!("projects.{path}.trust_level");
-        let already_set = backend_args
-            .iter()
-            .any(|arg| arg.contains(&needle_quoted) || arg.contains(&needle_bare));
-        if !already_set {
-            result.push("-c".into());
-            result.push(format!("{needle_quoted}=\"trusted\""));
-        }
+    candidates.sort();
+    candidates.dedup();
+    let entries: Vec<_> = candidates
+        .into_iter()
+        .filter(|path| path != "/" && !is_home_variant(path, home_dir.as_deref()))
+        .map(|path| format!("{}={{trust_level=\"trusted\"}}", quote_toml_key(&path)))
+        .collect();
+    if entries.is_empty() {
+        return backend_args.to_vec();
     }
+    let mut result = vec!["-c".into(), format!("projects={{{}}}", entries.join(","))];
     result.extend_from_slice(backend_args);
     result
+}
+
+/// Codex resolves a linked checkout to the main repository. A gitdir
+/// string in a checkout alone must never extend trust to another path.
+fn linked_main_checkout(root: &Path) -> Option<PathBuf> {
+    fn pointer(path: &Path, prefix: &str) -> Option<PathBuf> {
+        let stat = fs::symlink_metadata(path).ok()?;
+        if !stat.is_file() || stat.len() > 8192 {
+            return None;
+        }
+        let text = fs::read_to_string(path).ok()?;
+        let relative = text.trim_end().strip_prefix(prefix)?;
+        path.parent()?.join(relative).canonicalize().ok()
+    }
+    let link = root.join(".git");
+    let metadata = pointer(&link, "gitdir: ")?;
+    let worktrees = metadata.parent()?;
+    let common = worktrees.parent()?;
+    if worktrees.file_name()? != "worktrees"
+        || common.file_name()? != ".git"
+        || pointer(&metadata.join("commondir"), "")? != common
+        || pointer(&metadata.join("gitdir"), "")? != link
+    {
+        return None;
+    }
+    Some(common.parent()?.to_path_buf())
 }
 
 fn pi_launch_args(backend_args: &[String]) -> Vec<String> {
@@ -661,6 +690,51 @@ mod tests {
     }
 
     #[test]
+    fn codex_trust_handles_dot_paths_and_checks_both_ends_of_linked_worktrees() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let main = base.join("project.name");
+        let checkout = base.join("linked.worktree");
+        let nested = checkout.join("sub");
+        let meta = main.join(".git/worktrees/review");
+        fs::create_dir_all(&meta).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", meta.display()),
+        )
+        .unwrap();
+        fs::write(meta.join("commondir"), "../..\n").unwrap();
+        let args = || effective_launch_args("codex", nested.to_str().unwrap(), &[]);
+        let wrong = args();
+        assert!(wrong[1].starts_with("projects={"));
+        assert!(!wrong[1].contains("project.name"));
+        fs::write(
+            meta.join("gitdir"),
+            format!("{}/.git\n", checkout.display()),
+        )
+        .unwrap();
+        let valid = args();
+        assert!(valid[1].contains(&format!(
+            r#""{}"={{trust_level="trusted"}}"#,
+            main.display()
+        )));
+        assert!(valid[1].contains("linked.worktree"));
+        assert_eq!(valid.len(), 2);
+        assert_eq!(
+            effective_launch_args("codex", nested.to_str().unwrap(), &valid),
+            valid
+        );
+        fs::write(meta.join("gitdir"), "/somewhere/else/.git\n").unwrap();
+        assert!(!args()[1].contains("project.name"));
+        let custom = ["-c".to_owned(), "projects={}".to_owned()];
+        assert_eq!(
+            effective_launch_args("codex", nested.to_str().unwrap(), &custom),
+            custom
+        );
+    }
+
+    #[test]
     fn codex_pi_claude_and_opencode_launch_args_match_backend_contracts() {
         let root = tempfile::tempdir().expect("tempdir");
         let dir = root.path().join("repo");
@@ -671,7 +745,7 @@ mod tests {
         assert_eq!(codex[0], "-c");
         assert_eq!(
             codex[1],
-            format!("projects.\"{cwd}\".trust_level=\"trusted\"")
+            format!("projects={{\"{cwd}\"={{trust_level=\"trusted\"}}}}")
         );
         assert_eq!(&codex[2..], &["--model", "gpt-5"]);
 

@@ -39,6 +39,7 @@ pub enum RexJob {
     /// Close a Rex block via `block.close`.
     CloseBlock {
         job_id: u64,
+        guard: Option<crate::rex::RetireGuard>,
         session_id: String,
         block_id: String,
     },
@@ -305,6 +306,26 @@ fn worker_loop(client: &RexClient, job_rx: &Mutex<Receiver<RexJob>>, event_tx: &
     }
 }
 
+fn close_block(
+    client: &RexClient,
+    session_id: &str,
+    block_id: &str,
+    guard: Option<&crate::rex::RetireGuard>,
+) -> Result<RexJobResult, RexError> {
+    let mut conn = client.connect().map_err(|err| {
+        if guard.is_some() {
+            crate::rex::RetireGuard::refused(&err.to_string())
+        } else {
+            err
+        }
+    })?;
+    if let Some(guard) = guard {
+        conn.check_retire_guard(session_id, block_id, guard)?;
+    }
+    conn.close_block(session_id, block_id)?;
+    Ok(RexJobResult::Unit)
+}
+
 fn execute_job(client: &RexClient, job: RexJob) -> Result<RexJobResult, RexError> {
     match job {
         RexJob::Snapshot { .. } => client.snapshot().map(RexJobResult::Snapshot),
@@ -342,12 +363,9 @@ fn execute_job(client: &RexClient, job: RexJob) -> Result<RexJobResult, RexError
         RexJob::CloseBlock {
             session_id,
             block_id,
+            guard,
             ..
-        } => {
-            let mut conn = client.connect()?;
-            conn.close_block(&session_id, &block_id)?;
-            Ok(RexJobResult::Unit)
-        }
+        } => close_block(client, &session_id, &block_id, guard.as_ref()),
         RexJob::CheckBlockStatus {
             session_id,
             block_id,

@@ -84,6 +84,7 @@ Default paths, all overridable by flag or environment variable:
 | --- | --- | --- |
 | Database | `--db` | `CREST_DB_PATH`, else `$XDG_STATE_HOME/crest/crest.sqlite3` |
 | Crest socket | `--socket` | `CREST_SOCKET_PATH`, else `$XDG_RUNTIME_DIR/crest/crest.sock` |
+| Optional client check | — | `CREST_EXPECT_DATABASE` requires the daemon’s exact absolute database path on each RPC |
 | Client receipt | — | `CREST_RECEIPT_PATH`, else `$XDG_RUNTIME_DIR/crest/last-response.ndjson` |
 | Rex socket | `--rex-socket` | `CREST_REX_SOCKET`, else `REX_SERVER`, else `$XDG_RUNTIME_DIR/rex/server.sock` (Linux) / `~/Library/Application Support/rex/server.sock` (macOS) |
 

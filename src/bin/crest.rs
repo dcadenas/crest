@@ -20,6 +20,10 @@ fn main() -> ExitCode {
             let _ = io::stdout().write_all(out.as_bytes());
             ExitCode::SUCCESS
         }
+        Err(CliError::RpcResponse(line)) => {
+            println!("{line}");
+            ExitCode::FAILURE
+        }
         Err(err @ CliError::Usage(_)) => {
             eprintln!("crest error: {err}");
             ExitCode::from(2)

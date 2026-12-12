@@ -31,8 +31,22 @@ pub struct FakeBlock {
     pub delay_ms: u64,
 }
 
+#[derive(Debug)]
+struct Pause {
+    entered: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+impl Pause {
+    fn wait(self) {
+        let _ = self.entered.send(());
+        let _ = self.resume.recv_timeout(Duration::from_secs(5));
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FakeRexInner {
+    pauses: HashMap<&'static str, Pause>,
     pub sessions: Vec<(String, String)>,
     pub blocks: HashMap<String, FakeBlock>,
     pub block_order: Vec<String>,
@@ -92,6 +106,20 @@ impl FakeRexServer {
         }
     }
 
+    pub fn pause_once(
+        &self,
+        method: &'static str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, observe) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        self.inner
+            .lock()
+            .unwrap()
+            .pauses
+            .insert(method, Pause { entered, resume });
+        (observe, release)
+    }
+
     pub fn add_session(&self, session_id: &str, label: &str) {
         let mut g = self.inner.lock().expect("lock");
         g.sessions.push((session_id.to_string(), label.to_string()));
@@ -118,6 +146,13 @@ impl FakeRexServer {
                 delay_ms: 0,
             },
         );
+    }
+
+    pub fn set_seat(&self, block_id: &str, label: &str, cwd: &str) {
+        let mut g = self.inner.lock().expect("lock");
+        let block = g.blocks.get_mut(block_id).unwrap();
+        label.clone_into(&mut block.label);
+        cwd.clone_into(&mut block.cwd);
     }
 
     pub fn set_block_delay(&self, block_id: &str, delay_ms: u64) {
@@ -148,12 +183,16 @@ impl FakeRexServer {
 
     pub fn pastes(&self, block_id: &str) -> Vec<String> {
         let g = self.inner.lock().expect("lock");
-        g.blocks.get(block_id).map_or_default(|b| b.pastes.clone())
+        g.blocks
+            .get(block_id)
+            .map_or_else(Vec::new, |b| b.pastes.clone())
     }
 
     pub fn keys(&self, block_id: &str) -> Vec<String> {
         let g = self.inner.lock().expect("lock");
-        g.blocks.get(block_id).map_or_default(|b| b.keys.clone())
+        g.blocks
+            .get(block_id)
+            .map_or_else(Vec::new, |b| b.keys.clone())
     }
 
     pub fn block_label(&self, block_id: &str) -> Option<String> {
@@ -353,7 +392,7 @@ fn dispatch_rex_method(
         }
         "session.list_blocks" => {
             let sess = payload["session_id"].as_str().unwrap_or_default();
-            let g = inner.lock().expect("lock");
+            let mut g = inner.lock().expect("lock");
             let blocks: Vec<Value> = g
                 .block_order
                 .iter()
@@ -370,6 +409,11 @@ fn dispatch_rex_method(
                     })
                 })
                 .collect();
+            let pause = g.pauses.remove("list");
+            drop(g);
+            if let Some(pause) = pause {
+                pause.wait();
+            }
             DispatchOutcome::ok(json!({ "blocks": blocks }))
         }
         "session.attach" => {
@@ -379,6 +423,10 @@ fn dispatch_rex_method(
             DispatchOutcome::ok(json!({ "attached": true }))
         }
         "session.new_split" | "session.new_window" | "session.new_block" => {
+            let pause = inner.lock().unwrap().pauses.remove("spawn");
+            if let Some(pause) = pause {
+                pause.wait();
+            }
             handle_spawn_block(method, payload, inner)
         }
         "session.set_block_label" => {
@@ -439,7 +487,7 @@ fn handle_spawn_block(
     );
     let label = block_node["label"].as_str().unwrap_or("").to_string();
     let cwd = options["cwd"].as_str().unwrap_or("/tmp").to_string();
-    let command: Vec<String> = options["command"].as_array().map_or_default(|arr| {
+    let command: Vec<String> = options["command"].as_array().map_or_else(Vec::new, |arr| {
         arr.iter()
             .filter_map(|v| v.as_str().map(ToString::to_string))
             .collect()
@@ -684,6 +732,7 @@ pub fn run_crest(
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_crest"));
     cmd.arg("--socket").arg(&daemon.socket_path);
     cmd.env("CREST_RECEIPT_PATH", &daemon.receipt_path);
+    cmd.env_remove("CREST_EXPECT_DATABASE");
     cmd.env_remove("REX_SESSION");
     cmd.env_remove("REX_BLOCK");
     for (k, v) in envs {

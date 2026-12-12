@@ -22,6 +22,8 @@ pub const SKILL_MARKDOWN: &str = include_str!("../skills/crest/SKILL.md");
 pub enum CliError {
     #[error("{0}")]
     Usage(String),
+    #[error("{0}")]
+    RpcResponse(String),
     #[error("failed to read input: {0}")]
     Io(#[from] io::Error),
     #[error("failed to communicate with crestd at {path}: {source}")]
@@ -57,6 +59,7 @@ pub enum CliAction {
         receipt_path: PathBuf,
         request: Box<RpcRequest>,
         json_output: bool,
+        rpc_json: bool,
     },
     Handoff {
         socket_path: PathBuf,
@@ -66,7 +69,24 @@ pub enum CliAction {
         caller: CallerContext,
         start_params: Value,
         json_output: bool,
+        rpc_json: bool,
     },
+}
+
+fn ambient_caller() -> Result<CallerContext, CliError> {
+    let ambient = AmbientRexSeat::from_env();
+    Ok(CallerContext {
+        expected_database: env::var_os("CREST_EXPECT_DATABASE")
+            .map(|s| {
+                s.into_string()
+                    .map_err(|_| CliError::Usage("CREST_EXPECT_DATABASE needs a UTF-8 path".into()))
+            })
+            .transpose()?,
+        sender_id: None,
+        native_session_id: None,
+        rex_session_id: ambient.as_ref().and_then(|a| a.session_id.clone()),
+        rex_block_id: ambient.map(|a| a.block_id),
+    })
 }
 
 /// Parse CLI arguments and environment into a [`CliAction`].
@@ -79,28 +99,38 @@ where
     I: IntoIterator<Item = String>,
 {
     let paths = CrestPaths::from_env();
-    let ambient = AmbientRexSeat::from_env();
 
     let mut socket_path = paths.socket_path;
     let receipt_path = paths.receipt_path;
     let mut json_output = false;
     let mut idempotency_key: Option<String> = None;
-    let mut caller = CallerContext {
-        sender_id: None,
-        native_session_id: None,
-        rex_session_id: ambient.as_ref().and_then(|a| a.session_id.clone()),
-        rex_block_id: ambient.map(|a| a.block_id),
-    };
+    let mut caller = ambient_caller()?;
 
     let mut iter = args.into_iter();
     let _bin = iter.next();
 
-    let mut rest = Vec::new();
+    let mut rpc_json = false;
+    let mut rest: Vec<String> = Vec::new();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            // The agent CLI owns everything after the separator and every --arg value.
+            // In particular, OpenCode's --session must never change the Crest caller.
+            "--" if matches!(rest.first().map(String::as_str), Some("start" | "handoff")) => {
+                rest.push(arg);
+                rest.extend(iter);
+                break;
+            }
+            "--arg" | "--body" | "--file" | "--env" if !rest.is_empty() => {
+                let value = next_value(&mut iter, &arg)?;
+                rest.extend([arg, value]);
+            }
             "--skill" => return Ok(CliAction::PrintSkill),
             "--version" | "-V" => return Ok(CliAction::PrintVersion),
-            "--help" | "-h" if rest.is_empty() => return Ok(CliAction::PrintHelp),
+            "--help" | "-h" => {
+                return Ok(rest.first().map_or(CliAction::PrintHelp, |cmd| {
+                    CliAction::PrintCommandHelp(cmd.clone())
+                }));
+            }
             "--socket" => {
                 socket_path = PathBuf::from(next_value(&mut iter, "--socket")?);
             }
@@ -124,6 +154,7 @@ where
                 idempotency_key = Some(next_value(&mut iter, "--idempotency-key")?);
             }
             "--json" => json_output = true,
+            "--rpc-json" => rpc_json = true,
             _ => rest.push(arg),
         }
     }
@@ -139,13 +170,6 @@ where
             CliAction::PrintCommandHelp(cmd.clone())
         }));
     }
-    if tail
-        .iter()
-        .take_while(|a| a.as_str() != "--")
-        .any(|a| a == "--help" || a == "-h")
-    {
-        return Ok(CliAction::PrintCommandHelp(sub.to_string()));
-    }
     if sub == "handoff" {
         let (replace_target, start_params) = parse_handoff(tail)?;
         return Ok(CliAction::Handoff {
@@ -156,6 +180,7 @@ where
             caller,
             start_params,
             json_output,
+            rpc_json,
         });
     }
 
@@ -165,6 +190,7 @@ where
         socket_path,
         receipt_path,
         json_output,
+        rpc_json,
         request: Box::new(RpcRequest {
             method: method.into(),
             idempotency_key,
@@ -181,7 +207,10 @@ fn dispatch_subcommand(sub: &str, tail: &[String]) -> Result<(&'static str, Valu
         "rename" => Ok(("rename", parse_rename(tail)?)),
         "session-report" => Ok(("session_report", parse_session_report(tail)?)),
         "who" => Ok(("who", parse_who(tail)?)),
-        "whoami" => Ok(("whoami", json!({}))),
+        "whoami" if tail.is_empty() => Ok(("whoami", json!({}))),
+        "whoami" => Err(CliError::Usage(
+            "whoami takes no target. Use who <alias> --resolve".into(),
+        )),
         "name-info" => Ok(("name_info", parse_name_info(tail)?)),
         "attribution" => Ok(("attribution", parse_attribution(tail)?)),
         "report" => Ok(("report", parse_report(tail)?)),
@@ -235,7 +264,8 @@ pub fn execute(action: CliAction) -> Result<String, CliError> {
             receipt_path,
             request,
             json_output,
-        } => execute_rpc(&socket_path, &receipt_path, &request, json_output),
+            rpc_json,
+        } => execute_rpc(&socket_path, &receipt_path, &request, json_output, rpc_json),
         CliAction::Handoff {
             socket_path,
             receipt_path,
@@ -244,6 +274,7 @@ pub fn execute(action: CliAction) -> Result<String, CliError> {
             caller,
             mut start_params,
             json_output,
+            rpc_json,
         } => {
             let replace_inc_id =
                 resolve_handoff_predecessor(&socket_path, &caller, &replace_target)?;
@@ -256,7 +287,7 @@ pub fn execute(action: CliAction) -> Result<String, CliError> {
                 caller,
                 params: start_params,
             };
-            execute_rpc(&socket_path, &receipt_path, &req, json_output)
+            execute_rpc(&socket_path, &receipt_path, &req, json_output, rpc_json)
         }
     }
 }
@@ -266,9 +297,18 @@ fn execute_rpc(
     receipt_path: &Path,
     request: &RpcRequest,
     json_output: bool,
+    rpc_json: bool,
 ) -> Result<String, CliError> {
     let response = send_rpc(socket_path, request)?;
     persist_receipt(receipt_path, &response)?;
+    if rpc_json {
+        let line = serde_json::to_string(&response)?;
+        return if response.ok {
+            Ok(format!("{line}\n"))
+        } else {
+            Err(CliError::RpcResponse(line))
+        };
+    }
     if !response.ok {
         let err = response.error.unwrap_or(crate::service::RpcErrorBody {
             code: "unknown".into(),
@@ -357,7 +397,11 @@ fn send_rpc(socket_path: &Path, request: &RpcRequest) -> Result<RpcResponse, Cli
         .get("timeout_ms")
         .and_then(Value::as_u64)
         .map_or(0, |ms| ms.min(60_000) + 10_000);
-    let read_timeout = Duration::from_millis(extra_wait_ms.max(30_000));
+    let startup_ms = request.params["readiness_timeout_ms"]
+        .as_u64()
+        .unwrap_or(0)
+        .min(300_000);
+    let read_timeout = Duration::from_millis(extra_wait_ms.max(30_000).max(startup_ms + 15_000));
     stream
         .set_read_timeout(Some(read_timeout))
         .map_err(|source| CliError::Transport {
@@ -395,6 +439,7 @@ fn send_rpc(socket_path: &Path, request: &RpcRequest) -> Result<RpcResponse, Cli
 }
 
 fn persist_receipt(receipt_path: &Path, response: &RpcResponse) -> Result<(), CliError> {
+    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -410,8 +455,20 @@ fn persist_receipt(receipt_path: &Path, response: &RpcResponse) -> Result<(), Cl
     let tmp = PathBuf::from(tmp_os);
     let mut line = serde_json::to_vec(response)?;
     line.push(b'\n');
-    fs::write(&tmp, &line)?;
-    fs::rename(&tmp, receipt_path)?;
+    // A reply or live report may contain private messages. Keep the staging
+    // file private from its first byte, even under a permissive shell umask.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    if let Err(e) = file
+        .write_all(&line)
+        .and_then(|()| fs::rename(&tmp, receipt_path))
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -428,6 +485,12 @@ fn parse_handoff(args: &[String]) -> Result<(String, Value), CliError> {
     let mut start_args = Vec::new();
     let mut i = 0;
     while i < args.len() {
+        if matches!(args[i].as_str(), "--arg" | "--body" | "--file" | "--env") {
+            start_args.push(args[i].clone());
+            start_args.push(take_arg(args, i + 1, &args[i])?);
+            i += 2;
+            continue;
+        }
         if args[i] == "--replace" {
             i += 1;
             replace_target = Some(take_arg(args, i, "--replace")?);
@@ -477,6 +540,7 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
     let mut from_operator = false;
     let mut settle_ms: u64 = 500;
     let mut backend_args = Vec::new();
+    let mut environment = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -619,6 +683,10 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
                     .parse::<u64>()
                     .map_err(|e| CliError::Usage(format!("invalid --settle-ms: {e}")))?;
             }
+            "--env" => {
+                i += 1;
+                environment.push(take_arg(args, i, "--env")?);
+            }
             "--arg" => {
                 i += 1;
                 backend_args.push(take_arg(args, i, "--arg")?);
@@ -676,6 +744,7 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
         "cwd": cwd,
         "backend": backend,
         "args": backend_args,
+        "environment": environment,
         "rex_session_id": rex_session_id,
         "wait_ready": wait_ready,
         "readiness_timeout_ms": readiness_timeout_ms,
@@ -1493,6 +1562,7 @@ fn parse_retire(args: &[String]) -> Result<Value, CliError> {
     let mut agent_id: Option<AgentId> = None;
     let mut incarnation_id: Option<IncarnationId> = None;
     let mut close_block = false;
+    let mut if_idle = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1513,6 +1583,7 @@ fn parse_retire(args: &[String]) -> Result<Value, CliError> {
                 );
             }
             "--close-block" => close_block = true,
+            "--if-idle" => if_idle = true,
             other if other.starts_with('-') => {
                 return Err(CliError::Usage(format!(
                     "unexpected `retire` flag `{other}`"
@@ -1532,6 +1603,7 @@ fn parse_retire(args: &[String]) -> Result<Value, CliError> {
         "agent_id": agent_id,
         "incarnation_id": incarnation_id,
         "close_block": close_block,
+        "if_idle": if_idle,
     }))
 }
 
@@ -1713,6 +1785,7 @@ fn parse_renew_due_flag(
 fn parse_waiter_register(args: &[String]) -> Result<Value, CliError> {
     let mut name: Option<String> = None;
     let mut parentless = false;
+    let mut persistent = false;
     let mut parent_id: Option<AgentId> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1721,6 +1794,7 @@ fn parse_waiter_register(args: &[String]) -> Result<Value, CliError> {
                 i += 1;
                 name = Some(take_arg(args, i, "--name")?);
             }
+            "--persistent" => persistent = true,
             "--parentless" => parentless = true,
             "--parent-id" => {
                 i += 1;
@@ -1747,6 +1821,7 @@ fn parse_waiter_register(args: &[String]) -> Result<Value, CliError> {
     Ok(json!({
         "name": name,
         "parentless": parentless,
+        "persistent": persistent,
         "parent_id": parent_id,
     }))
 }

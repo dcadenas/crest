@@ -164,14 +164,17 @@ const COMMANDS: &[CommandHelp] = &[
         usage: &[
             "start [--name N] [--cwd DIR] [--backend B] [--wait-ready] [--parentless | --parent-id ID]",
             "      [--logical-id ID] [--requested-model M] [--requested-provider P] [--requested-effort E]",
-            "      [--placement split|window|detached] [--split-direction horizontal|vertical]",
+            "      [--rex-session ID] [--placement split|window|detached] [--window-label LABEL]",
+            "      [--split-direction horizontal|vertical] [--readiness-timeout-ms MS]",
             "      [--split-side before|after] [--anchor-block ID | --window-id ID] [--ratio F] [--focus]",
             "      [(--tell | --ask) (--body TEXT | --file PATH | --stdin)] [--reply-delivery inject|pull]",
-            "      [--from-operator] [-- ARG...]",
+            "      [--from-operator] [--env KEY=VALUE]... [--arg ARG]... [-- ARG...]",
         ],
         notes: &[
-            "--backend defaults to codex; --cwd defaults to the current directory.",
-            "--wait-ready waits for the agent to report idle before returning.",
+            "--backend defaults to codex and --cwd to the current directory.",
+            "Use --rex-session after start to select the destination. Before start it identifies the caller.",
+            "Repeat --env KEY=VALUE for non-secret launch variables. REX_ names are reserved.",
+            "--wait-ready waits for idle or working. A blocked startup waits without input until it clears or the deadline expires.",
             "--tell/--ask deliver a first message once the agent is ready.",
         ],
     },
@@ -196,9 +199,12 @@ const COMMANDS: &[CommandHelp] = &[
         name: "retire",
         group: "Identity and lifecycle",
         summary: "End an agent's incarnation; its open asks become orphaned.",
-        usage: &["retire (<TARGET> | --agent-id ID | --incarnation ID) [--close-block]"],
+        usage: &[
+            "retire (<TARGET> | --agent-id ID | --incarnation ID) [--close-block [--if-idle]]",
+        ],
         notes: &[
             "Without --close-block the Rex block stays open.",
+            "--if-idle requires a ready --incarnation, no active asks and a verified idle or done Rex block.",
             "--incarnation ID --close-block also closes a superseded handoff predecessor's block.",
         ],
     },
@@ -249,7 +255,10 @@ const COMMANDS: &[CommandHelp] = &[
         group: "Identity and lifecycle",
         summary: "Summarize agents, open asks, held deliveries, and recent notices.",
         usage: &["report [--live] [--active]"],
-        notes: &[],
+        notes: &[
+            "Check rex_observed before treating the report as a live observation.",
+            "With --live, verify database_path and rex_socket_path before managing a fleet.",
+        ],
     },
     CommandHelp {
         name: "clear",
@@ -286,8 +295,9 @@ const COMMANDS: &[CommandHelp] = &[
         name: "waiter-register",
         group: "Socket waiters",
         summary: "Create an identity that receives messages over the Crest socket, not a Rex block.",
-        usage: &["waiter-register --name NAME (--parentless | --parent-id ID)"],
+        usage: &["waiter-register --name NAME (--parentless | --parent-id ID) [--persistent]"],
         notes: &[
+            "Use --persistent only for a durable service. It keeps queued deliveries until ACK or explicit retirement.",
             "The client then sends `inbox.claim` on crest.sock and acknowledges each delivery with `inbox.ack`.",
         ],
     },
@@ -324,12 +334,14 @@ const COMMANDS: &[CommandHelp] = &[
 const GLOBAL_FLAGS: &str = "\
 Global flags:
   --socket PATH          Override the crestd Unix socket
+  CREST_EXPECT_DATABASE  Set this environment variable to require the exact absolute database path
   --sender-id ID         Act as an explicit Crest agent id
   --session ID           Resolve the caller by native harness session id
   --rex-session ID       Explicit Rex session (default: $REX_SESSION, else resolved from the block)
   --rex-block ID         Explicit Rex block (default: $REX_BLOCK)
-  --idempotency-key KEY  Make a mutating request safe to repeat
+  --idempotency-key KEY  Reuse one operation key for the same request
   --json                 Pretty-print JSON output
+  --rpc-json             Emit one complete daemon response, including structured errors
   --skill                Print the embedded agent skill
   --version              Print the version
 ";

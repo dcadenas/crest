@@ -28,6 +28,8 @@ const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_lifecycle_and_inspection.sql");
 const MIGRATION_003: &str = include_str!("../migrations/003_schedules.sql");
 const MIGRATION_004: &str = include_str!("../migrations/004_clear_and_renew.sql");
+const MIGRATION_007: &str = include_str!("../migrations/007_persistent_waiters.sql");
+const MIGRATION_006: &str = include_str!("../migrations/006_reply_provenance.sql");
 const MIGRATION_005: &str = include_str!("../migrations/005_waiters_and_pull.sql");
 
 /// Default ask reminder cadence (45 minutes).
@@ -153,6 +155,8 @@ pub struct NameClaimant {
     pub created_at_ms: i64,
     pub delivery_transport: DeliveryTransport,
     pub has_ready_incarnation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent: Option<bool>,
     pub addressable: bool,
     pub unresolved_count: i64,
     pub archived: bool,
@@ -175,6 +179,8 @@ pub struct NameResolveRecord {
     pub incarnation_id: Option<IncarnationId>,
     pub delivery_transport: DeliveryTransport,
     pub addressable: bool,
+    #[serde(default)]
+    pub persistent: bool,
     pub selection_reason: &'static str,
     pub claimants: Vec<NameClaimant>,
     pub unresolved: Vec<ObligationRecord>,
@@ -223,6 +229,9 @@ pub struct ReportIncarnation {
     pub latest_operation: Option<(OperationId, String, OperationOutcome)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_osc_state: Option<String>,
+    /// Live Rex observation of this exact ready seat. Absent for durable-only reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_block: Option<crate::rex::BlockObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renew: Option<Value>,
 }
@@ -455,6 +464,52 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         apply_migrations(&mut conn)?;
         Ok(Self { conn })
+    }
+
+    /// The actual dispatch for an ask, independent of later renames or handoffs.
+    pub(crate) fn ask_delivery(&self, ask: MessageId) -> Result<Value, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT id, target_agent_id, target_incarnation_id, delivery_transport, outcome
+             FROM deliveries WHERE message_id = ?1",
+            [ask],
+            |row| {
+                Ok(serde_json::json!({
+                    "delivery_id": row.get::<_, DeliveryId>(0)?,
+                    "target_agent_id": row.get::<_, AgentId>(1)?,
+                    "target_incarnation_id": row.get::<_, Option<IncarnationId>>(2)?,
+                    "transport": row.get::<_, String>(3)?,
+                    "outcome": row.get::<_, String>(4)?,
+                }))
+            },
+        )?)
+    }
+
+    /// The non-consuming reply ledger, including a final awaiting pull acknowledgement.
+    pub(crate) fn reply_history(&self, ask: MessageId) -> Result<Vec<Value>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.kind, m.created_at_ms, d.delivery_transport, d.outcome,
+                    m.sender_agent_id, m.sender_public_name, m.sender_incarnation_id, m.sender_source
+             FROM messages m JOIN deliveries d ON d.message_id = m.id
+             WHERE m.reply_to_message_id = ?1 AND m.kind IN ('progress_reply','final_reply')
+             ORDER BY m.id",
+        )?;
+        let rows = stmt.query_map([ask], |row| {
+            let kind = row.get::<_, String>(1)?;
+            Ok(serde_json::json!({
+                "message_id": row.get::<_, MessageId>(0)?,
+                "disposition": if kind == "final_reply" { "final" } else { "progress" },
+                "created_at_ms": row.get::<_, i64>(2)?,
+                "delivery": {
+                    "transport": row.get::<_, String>(3)?,
+                    "outcome": row.get::<_, String>(4)?,
+                },
+                "sender_agent_id": row.get::<_, Option<AgentId>>(5)?,
+                "sender_public_name": row.get::<_, Option<String>>(6)?,
+                "sender_incarnation_id": row.get::<_, Option<IncarnationId>>(7)?,
+                "sender_source": row.get::<_, Option<String>>(8)?,
+            }))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Return current epoch milliseconds.
@@ -1553,7 +1608,7 @@ impl Store {
                     (SELECT COUNT(*) FROM obligations o
                      WHERE o.state IN ('open', 'in_progress')
                        AND (o.owing_agent_id = a.id OR o.waiting_agent_id = a.id)),
-                    a.archived_at_ms IS NOT NULL
+                    a.archived_at_ms IS NOT NULL, a.waiter_persistent
              FROM agents a
              WHERE a.public_name = ?1
                AND (?2 OR a.archived_at_ms IS NULL)
@@ -1571,6 +1626,8 @@ impl Store {
                     created_at_ms: row.get(1)?,
                     delivery_transport: transport,
                     has_ready_incarnation: has_ready != 0,
+                    persistent: (transport == DeliveryTransport::SocketInbox)
+                        .then_some(row.get(6)?),
                     addressable,
                     unresolved_count: row.get(4)?,
                     archived,
@@ -1649,6 +1706,7 @@ impl Store {
             incarnation_id,
             delivery_transport: selected.delivery_transport,
             addressable: selected.addressable,
+            persistent: selected.persistent.unwrap_or(false),
             selection_reason,
             claimants: info.claimants,
             unresolved: info.unresolved,
@@ -1757,14 +1815,15 @@ impl Store {
             let sess: String = row.get(4)?;
             let blk: String = row.get(5)?;
             let state: IncarnationState = row.get(2)?;
-            let live_osc_state = if state == IncarnationState::Ready {
-                live_snapshot
-                    .and_then(|snap| snap.find_block(&sess, &blk))
-                    .and_then(|obs| obs.osc_status.as_ref())
-                    .map(|osc| format!("{:?}", osc.state).to_lowercase())
-            } else {
-                None
-            };
+            let live_block = live_snapshot
+                .filter(|_| matches!(state, IncarnationState::Ready | IncarnationState::Starting))
+                .and_then(|snap| snap.find_block(&sess, &blk))
+                .filter(|obs| !obs.exited)
+                .cloned();
+            let live_osc_state = live_block
+                .as_ref()
+                .and_then(|obs| obs.osc_status.as_ref())
+                .map(|osc| format!("{:?}", osc.state).to_lowercase());
             Ok((
                 row.get::<_, AgentId>(0)?,
                 ReportIncarnation {
@@ -1784,6 +1843,7 @@ impl Store {
                     ended_at_ms: row.get(12)?,
                     latest_operation: op,
                     live_osc_state,
+                    live_block,
                     renew: None,
                 },
             ))
@@ -1879,6 +1939,25 @@ impl Store {
         let tx = self.conn.transaction()?;
         let queued =
             insert_message_and_delivery_in_tx(&tx, spec, spec.now_ms, None, None, render_envelope)?;
+        tx.commit()?;
+        Ok(queued)
+    }
+
+    /// Store the attribution of an injected or inbox reply before it can be delivered.
+    pub(crate) fn create_reply_and_delivery<F>(
+        &mut self,
+        spec: NewMessageSpec<'_>,
+        sender: &AgentRecord,
+        source: &str,
+        render_envelope: F,
+    ) -> Result<QueuedMessage, StoreError>
+    where
+        F: FnOnce(MessageId) -> Result<String, String>,
+    {
+        let tx = self.conn.transaction()?;
+        let queued =
+            insert_message_and_delivery_in_tx(&tx, spec, spec.now_ms, None, None, render_envelope)?;
+        record_reply_sender(&tx, queued.message_id, sender, source)?;
         tx.commit()?;
         Ok(queued)
     }
@@ -3656,6 +3735,7 @@ pub(crate) fn insert_message_and_delivery_in_tx<F>(
 where
     F: FnOnce(MessageId) -> Result<String, String>,
 {
+    check_message_admission(tx, &spec)?;
     let (delivery_transport, target_incarnation_id) = match spec.recipient.delivery_transport {
         DeliveryTransport::SocketInbox => (DeliveryRowTransport::SocketInbox, None),
         DeliveryTransport::RexPrompt => {
@@ -3824,6 +3904,74 @@ fn load_schedule_record(conn: &Connection, id: ScheduleId) -> Result<ScheduleRec
     })
 }
 
+pub(crate) fn record_reply_sender(
+    tx: &Transaction<'_>,
+    message: MessageId,
+    sender: &AgentRecord,
+    source: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE messages SET sender_incarnation_id=?1, sender_public_name=?2, sender_source=?3
+          WHERE id=?4 AND sender_agent_id=?5",
+        params![
+            sender.incarnation_id,
+            sender.public_name,
+            source,
+            message,
+            sender.agent_id
+        ],
+    )?;
+    Ok(())
+}
+
+fn check_message_admission(
+    tx: &Transaction<'_>,
+    spec: &NewMessageSpec<'_>,
+) -> Result<(), StoreError> {
+    // The daemon serializes retirement admission, but the Rex close runs asynchronously.
+    // Once submitted, no new ask can use either side of the retiring binding.
+    if spec.kind == MessageKind::Ask
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations
+            WHERE kind = 'retire' AND outcome = 'submitted' AND agent_id IN (?1, ?2))",
+            params![spec.sender_agent_id, spec.recipient.agent_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(StoreError::Conflict {
+            code: "retirement_pending",
+            message: "an ask participant is retiring. Resolve the binding again".into(),
+        });
+    }
+    if matches!(
+        spec.kind,
+        MessageKind::FinalReply | MessageKind::ProgressReply
+    ) && let Some(ask) = spec.reply_to_message_id
+    {
+        check_pending_final(tx, ask)?;
+    }
+    Ok(())
+}
+
+/// A submitted final can remain unacknowledged or have an unknown outcome.
+/// Check in the same transaction that will append the next message.
+pub(crate) fn check_pending_final(tx: &Transaction<'_>, ask: MessageId) -> Result<(), StoreError> {
+    let pending = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages m JOIN deliveries d ON d.message_id = m.id
+         WHERE m.reply_to_message_id = ?1 AND m.kind = 'final_reply'
+           AND d.outcome NOT IN ('cancelled', 'failed'))",
+        [ask],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if pending {
+        return Err(StoreError::Conflict {
+            code: "final_pending",
+            message: format!("ask {ask} already has a final. Reconcile its delivery first"),
+        });
+    }
+    Ok(())
+}
+
 fn agent_present_in_tx(tx: &Transaction<'_>, agent_id: AgentId) -> Result<bool, StoreError> {
     let live: i64 = tx.query_row(
         "SELECT EXISTS(
@@ -3848,6 +3996,8 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         (3, MIGRATION_003, true),
         (4, MIGRATION_004, true),
         (5, MIGRATION_005, false),
+        (6, MIGRATION_006, false),
+        (7, MIGRATION_007, false),
     ];
 
     let has_table: bool = conn.query_row(
@@ -4174,7 +4324,7 @@ mod tests {
                 r.get(0)
             })
             .expect("max ver");
-        assert_eq!(max_ver, 5);
+        assert_eq!(max_ver, 7);
         let fk_violations = store
             .conn
             .prepare("PRAGMA foreign_key_check")

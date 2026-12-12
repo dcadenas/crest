@@ -193,6 +193,13 @@ fn main() -> ExitCode {
     };
 
     if migrate_only {
+        let _guard = match daemon::claim_path(&config.db_path) {
+            Ok(guard) => guard,
+            Err(err) => {
+                eprintln!("crestd migration error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
         return match Store::open(&config.db_path) {
             Ok(_) => ExitCode::SUCCESS,
             Err(err) => {

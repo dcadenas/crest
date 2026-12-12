@@ -19,6 +19,83 @@ fn run_json(daemon: &DaemonProcess, envs: &[(&str, &str)], args: &[&str]) -> Val
     serde_json::from_str(&out).expect("valid json output")
 }
 
+fn check_supervisor_output(daemon: &DaemonProcess, coord_env: &[(&str, &str)], rev_block: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    // A live report proves Rex was reached, even if a terminal has no OSC data.
+    let live = run_json(daemon, &[], &["--rpc-json", "report", "--live"]);
+    assert_eq!(live["ok"], true);
+    assert_eq!(
+        fs::metadata(&daemon.receipt_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o077,
+        0
+    );
+    assert_eq!(live["result"]["rex_observed"], true);
+    assert_eq!(
+        live["result"]["database_path"],
+        daemon.db_path.to_str().unwrap()
+    );
+    assert!(
+        live["result"]["rex_socket_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/rex.sock")
+    );
+    assert!(
+        live["result"]["rex_sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["session_id"] == "session:main")
+    );
+    let agent = live["result"]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["public_name"] == "reviewer")
+        .unwrap();
+    let seat = &agent["incarnations"][0]["live_block"];
+    assert_eq!(seat["block_id"], rev_block);
+    assert_eq!(seat["session_id"], "session:main");
+    assert_eq!(run_json(daemon, &[], &["report"])["rex_observed"], false);
+    let (ok, out, _) = run_crest(daemon, &[], &["--rpc-json", "whoami"]);
+    assert!(!ok);
+    let error: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(error["ok"], false);
+    assert!(error["error"]["code"].is_string());
+    let (ok, out, _) = run_crest(
+        daemon,
+        coord_env,
+        &[
+            "--rpc-json",
+            "start",
+            "--name",
+            "bad",
+            "--env",
+            "REX_BLOCK=other",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+        "invalid_environment"
+    );
+}
+
+fn check_reply_ledger(daemon: &DaemonProcess, ask_id_str: &str, start_json: &Value) {
+    let detail = run_json(daemon, &[], &["ask-info", ask_id_str]);
+    assert_eq!(detail["replies"][0]["disposition"], "progress");
+    assert_eq!(detail["replies"][1]["disposition"], "final");
+    assert_eq!(detail["replies"][1]["delivery"]["outcome"], "accepted");
+    assert_eq!(detail["replies"][1]["sender_public_name"], "reviewer");
+    assert_eq!(
+        detail["replies"][1]["sender_agent_id"],
+        start_json["agent_id"]
+    );
+}
+
 #[test]
 fn lifecycle_ask_and_reply_roundtrip() {
     let dir = tempdir().expect("tempdir");
@@ -74,6 +151,7 @@ fn lifecycle_ask_and_reply_roundtrip() {
         ("REX_BLOCK", rev_block.as_str()),
     ];
 
+    check_supervisor_output(&daemon, &coord_env, &rev_block);
     // 4. Ask -> pending -> progress reply -> final reply.
     let ask_json = run_json(
         &daemon,
@@ -106,6 +184,9 @@ fn lifecycle_ask_and_reply_roundtrip() {
     );
     assert_eq!(pending_json["obligations"][0]["state"], "open");
 
+    let info = run_json(&daemon, &[], &["name-info", "coordinator"]);
+    assert_eq!(info["unresolved"][0]["owing_ready"], true);
+
     let prog_json = run_json(
         &daemon,
         &rev_env,
@@ -125,6 +206,7 @@ fn lifecycle_ask_and_reply_roundtrip() {
         &["reply", &ask_id_str, "--final", "--body", "LGTM"],
     );
     assert_eq!(final_json["obligation_state"], "resolved");
+    check_reply_ledger(&daemon, &ask_id_str, &start_json);
 }
 
 #[test]
@@ -1946,6 +2028,17 @@ fn socket_waiter_grace_expiry_retires_disconnected_waiter() {
     );
     daemon.wait_socket_ready();
 
+    let durable = run_json(
+        &daemon,
+        &[],
+        &[
+            "waiter-register",
+            "--name",
+            "service",
+            "--parentless",
+            "--persistent",
+        ],
+    );
     let bot = run_json(
         &daemon,
         &[],
@@ -1970,6 +2063,13 @@ fn socket_waiter_grace_expiry_retires_disconnected_waiter() {
         },
         "disconnected waiter auto-retired after grace",
     );
+    let resolved = run_json(&daemon, &[], &["who", "service", "--resolve"]);
+    assert_eq!(resolved["agent_id"], durable["agent_id"]);
+    assert_eq!(resolved["addressable"], true);
+    assert_eq!(resolved["persistent"], true);
+    run_json(&daemon, &[], &["waiter-retire", "service"]);
+    let retired = run_json(&daemon, &[], &["who", "service", "--resolve"]);
+    assert_eq!(retired["addressable"], false);
     let (_, _, claim_err) = claim_inbox_stream(&daemon.socket_path, bot_id);
     assert_eq!(claim_err["ok"], false);
 }
@@ -2053,12 +2153,21 @@ fn block_only_rex_env_resolves_caller_session() {
 /// A harness reports its session at launch, while `start --wait-ready` is still `starting`.
 #[test]
 fn session_report_binds_during_start_readiness_wait() {
+    start_waiting_for("unknown");
+}
+
+#[test]
+fn initial_blocked_does_not_abandon_an_agent_or_paste_before_ready() {
+    start_waiting_for("blocked");
+}
+
+fn start_waiting_for(initial: &str) {
     let dir = tempdir().expect("tempdir");
     let rex_sock = dir.path().join("rex.sock");
     let rex = FakeRexServer::start(&rex_sock);
     rex.add_session("session:main", "main");
     rex.add_block("session:main", "block:coord", "", "/tmp/repo");
-    rex.set_spawn_osc_state("unknown");
+    rex.set_spawn_osc_state(initial);
 
     let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 400, None, None);
     daemon.wait_socket_ready();
@@ -2081,6 +2190,11 @@ fn session_report_binds_during_start_readiness_wait() {
                 "--backend",
                 "claude",
                 "--wait-ready",
+                "--readiness-timeout-ms",
+                "3000",
+                "--tell",
+                "--body",
+                "one initial task",
             ])
             .output()
             .expect("crest start")
@@ -2094,6 +2208,20 @@ fn session_report_binds_during_start_readiness_wait() {
     assert_eq!(rex.spawn_count(), 1);
     thread::sleep(Duration::from_millis(60));
 
+    assert!(!start.is_finished());
+    assert_eq!(rex.pastes("block:spawned-1"), Vec::<String>::new());
+    let live = run_json(&daemon, &[], &["report", "--live", "--active"]);
+    let inc = &live["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["public_name"] == "worker")
+        .unwrap()["incarnations"][0];
+    assert_eq!(inc["state"], "starting");
+    assert_eq!(inc["live_block"]["block_id"], "block:spawned-1");
+    if initial == "blocked" {
+        assert_eq!(inc["live_osc_state"], "blocked");
+    }
     let early = [("REX_BLOCK", "block:spawned-1")];
     let reported = run_json(
         &daemon,
@@ -2115,6 +2243,7 @@ fn session_report_binds_during_start_readiness_wait() {
         "start failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert_eq!(rex.pastes("block:spawned-1").len(), 1);
     let whoami = run_json(&daemon, &[], &["--session", "early-1", "whoami"]);
     assert_eq!(whoami["public_name"], "worker");
     assert_eq!(whoami["incarnation_state"], "ready");
@@ -2180,4 +2309,197 @@ fn retire_close_block_cleans_up_superseded_handoff_block() {
     let worker = &who["agents"][0];
     assert_eq!(worker["incarnation_id"], handed["incarnation_id"]);
     assert_eq!(worker["incarnation_state"], "ready");
+}
+
+#[test]
+fn guarded_close_keeps_an_unverified_or_busy_incarnation_ready() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&socket);
+    rex.add_session("s", "main");
+    rex.add_block("s", "b", "worker", "/tmp/work");
+    let daemon = DaemonProcess::spawn(dir.path(), &socket, 40, 100, None, None);
+    daemon.wait_socket_ready();
+    let worker = run_json(
+        &daemon,
+        &[("REX_BLOCK", "b")],
+        &["adopt", "--name", "worker"],
+    );
+    let id = worker["incarnation_id"].to_string();
+    let close = [
+        "--rpc-json",
+        "retire",
+        "--incarnation",
+        &id,
+        "--close-block",
+        "--if-idle",
+    ];
+    let refuse = || {
+        let (ok, out, _) = run_crest(&daemon, &[], &close);
+        assert!(!ok, "{out}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+            "retire_guard_failed"
+        );
+        assert!(rex.block_exists("b"));
+        assert_eq!(
+            run_json(&daemon, &[], &["who", "--incarnation-id", &id])["incarnation_state"],
+            "ready"
+        );
+    };
+    for state in ["working", "blocked", "error", "unknown"] {
+        rex.set_osc_status("b", state, None, false);
+        refuse();
+    }
+    rex.set_osc_status("b", "idle", None, false);
+    rex.set_seat("b", "other", "/tmp/work");
+    refuse();
+    rex.set_seat("b", "worker", "/tmp/elsewhere");
+    refuse();
+    rex.set_seat("b", "worker", "/tmp/work");
+    assert_eq!(
+        run_json(&daemon, &[], &close)["result"]["closed_block"],
+        true
+    );
+    assert!(!rex.block_exists("b"));
+}
+
+#[test]
+fn queued_final_keeps_its_original_author_across_rename_and_retry() {
+    let dir = tempdir().unwrap();
+    let (_rex, daemon, _) = setup_renew_coord_worker(&dir);
+    let coord = [("REX_BLOCK", "block:coord")];
+    let child = [("REX_BLOCK", "block:worker")];
+    let worker = run_json(&daemon, &child, &["whoami"]);
+    let ask = run_id_field(
+        &daemon,
+        &coord,
+        &[
+            "ask",
+            "worker",
+            "--reply-delivery",
+            "pull",
+            "--body",
+            "review",
+        ],
+        "message_id",
+    );
+    let send = ["reply", &ask, "--final", "--body", "answer"];
+    let id = worker["incarnation_id"].to_string();
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &[],
+        &["retire", "--incarnation", &id, "--close-block", "--if-idle"],
+    );
+    assert!(!ok && err.contains("retire_guard_failed"), "{err}");
+    let receipt = run_json(&daemon, &child, &send);
+    let (ok, _, err) = run_crest(&daemon, &child, &send);
+    assert!(!ok && err.contains("final_pending"), "{err}");
+    run_json(&daemon, &child, &["rename", "--name", "renamed"]);
+    let poll = run_json(&daemon, &coord, &["replies", &ask, "--after", "0"]);
+    let events = poll["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event["sender_agent_id"], worker["agent_id"]);
+    assert_eq!(event["sender_incarnation_id"], worker["incarnation_id"]);
+    assert_eq!(event["sender_public_name"], "worker");
+    assert_eq!(event["sender_source"], "rex_block");
+    assert_eq!(event["message_id"], receipt["receipt"]["message_id"]);
+    let info = run_json(&daemon, &[], &["ask-info", &ask]);
+    assert_eq!(
+        info["delivery"]["target_incarnation_id"],
+        worker["incarnation_id"]
+    );
+    assert_eq!(info["delivery"]["outcome"], "accepted");
+    assert_eq!(info["replies"][0]["sender_public_name"], "worker");
+    assert_eq!(
+        info["waiting_agent_id"],
+        receipt["receipt"]["recipient_agent_id"]
+    );
+    assert_eq!(info["replies"][0]["delivery"]["transport"], "ask_pull");
+    assert_eq!(info["replies"][0]["delivery"]["outcome"], "queued");
+}
+
+#[test]
+fn old_snapshot_cannot_lose_new_incarnation() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&socket);
+    rex.add_session("s", "main");
+    let daemon = DaemonProcess::spawn(dir.path(), &socket, 50, 100, None, None);
+    daemon.wait_socket_ready();
+    let timeout = Duration::from_secs(3);
+    thread::scope(|scope| {
+        let (spawning, create) = rex.pause_once("spawn");
+        let start = scope.spawn(|| {
+            run_json(
+                &daemon,
+                &[],
+                &[
+                    "start",
+                    "--name",
+                    "worker",
+                    "--parentless",
+                    "--backend",
+                    "claude",
+                    "--cwd",
+                    "/tmp/repo",
+                ],
+            )
+        });
+        spawning.recv_timeout(timeout).expect("spawn requested");
+        let (listing, publish) = rex.pause_once("list");
+        let report = scope.spawn(|| run_json(&daemon, &[], &["report", "--live", "--active"]));
+        listing
+            .recv_timeout(timeout)
+            .expect("empty snapshot collected");
+        create.send(()).unwrap();
+        let ready = start.join().unwrap();
+        assert_eq!(ready["state"], "ready");
+        publish.send(()).unwrap();
+        let result = report.join().unwrap();
+        assert_eq!(
+            result["agents"][0]["incarnations"][0]["incarnation_id"],
+            ready["incarnation_id"]
+        );
+        assert_eq!(
+            run_json(&daemon, &[], &["who", "worker", "--resolve"])["addressable"],
+            true
+        );
+    });
+}
+
+#[test]
+fn wrong_database_refuses_before_mutation_or_claiming_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("rex.sock");
+    let _rex = FakeRexServer::start(&socket);
+    let daemon = DaemonProcess::spawn(dir.path(), &socket, 40, 400, None, None);
+    daemon.wait_socket_ready();
+    let args = [
+        "--rpc-json",
+        "--idempotency-key",
+        "per-profile",
+        "waiter-register",
+        "--name",
+        "test-runner",
+        "--parentless",
+        "--persistent",
+    ];
+    let (ok, line, _) = run_crest(
+        &daemon,
+        &[("CREST_EXPECT_DATABASE", "/wrong/crest.sqlite3")],
+        &args,
+    );
+    assert!(!ok, "misdirected request reached the wrong database");
+    let error = serde_json::from_str::<Value>(&line).unwrap();
+    assert_eq!(error["error"]["code"], "database_mismatch");
+    let info = run_json(&daemon, &[], &["who", "test-runner", "--history"]);
+    assert_eq!(info["claimants"], serde_json::json!([]));
+    let good = run_json(
+        &daemon,
+        &[("CREST_EXPECT_DATABASE", daemon.db_path.to_str().unwrap())],
+        &args,
+    );
+    assert_eq!(good["ok"], true);
 }

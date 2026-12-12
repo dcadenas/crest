@@ -28,6 +28,7 @@ crest ask reviewer --file ./task.md
 crest reply <ask-id> --final --file ./answer.md
 crest pending --mine
 crest ask-info <ask-id>
+crest --rpc-json report --live --active
 crest who
 crest whoami
 crest adopt --name coordinator
@@ -73,3 +74,9 @@ Crest IDs (`agent_id`, `incarnation_id`, `message_id`, `delivery_id`, `operation
 - Before you run `clear`, `renew`, or `renew-cancel`, read [context-reset](references/context-reset.md).
 
 `crest --skill` prints this entry from the installed binary; it does not print `references/`. An installed skill must retain its complete `references/` directory alongside `SKILL.md`.
+
+### Supervising a worker
+
+Use a fresh `--rpc-json report --live --active`. If `result.rex_observed` is false, recover live state before acting. A queued final is awaiting acknowledgement. Check `ask-info` and the recorded delivery before any retry. The sender fields describe the caller at submission, including whether it supplied an explicit ID.
+
+Use `crest retire --incarnation ID --close-block --if-idle` for unattended closure. A ready worker with outstanding asks or an unverified idle Rex seat stays open. Use handoff to transfer responsibility.

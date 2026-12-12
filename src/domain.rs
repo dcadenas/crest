@@ -597,15 +597,16 @@ pub enum OscState {
 }
 
 impl OscState {
-    /// Parse a raw OSC 7501 state string, treating unknown values as `Idle` per Rex schema.
+    /// Unknown status is not evidence that the program is idle.
     #[must_use]
-    pub fn from_rex(raw: &str) -> Self {
+    pub fn from_rex(raw: &str) -> Option<Self> {
         match raw {
-            "working" => Self::Working,
-            "blocked" => Self::Blocked,
-            "done" => Self::Done,
-            "error" => Self::Error,
-            _ => Self::Idle,
+            "idle" => Some(Self::Idle),
+            "working" => Some(Self::Working),
+            "blocked" => Some(Self::Blocked),
+            "done" => Some(Self::Done),
+            "error" => Some(Self::Error),
+            _ => None,
         }
     }
 }

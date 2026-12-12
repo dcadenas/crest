@@ -222,6 +222,26 @@ fn kill_after_start_write_marks_unknown_and_never_respawns() {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(rex.spawn_count(), 1);
+    // A competing launch must not recover this live daemon's submitted start.
+    let duplicate = std::process::Command::new(env!("CARGO_BIN_EXE_crestd"))
+        .arg("--socket")
+        .arg(&daemon.socket_path)
+        .arg("--db")
+        .arg(&daemon.db_path)
+        .arg("--rex-socket")
+        .arg(&rex_sock)
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    let state: String = rusqlite::Connection::open(&daemon.db_path)
+        .unwrap()
+        .query_row(
+            "SELECT outcome FROM operations ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "submitted");
     daemon.child.kill().expect("sigkill crestd");
     let _ = daemon.child.wait();
     assert!(!cli_thread.join().expect("join cli"));
@@ -968,4 +988,27 @@ fn kill_before_clear_write_stays_unproven_without_writing() {
     let (ok, _, err) = run_crest(&daemon2, &[], &["clear", "worker"]);
     assert!(!ok && err.contains("clear_unproven"), "{err}");
     assert_eq!(rex.pastes("block:worker"), Vec::<String>::new());
+}
+
+#[test]
+fn startup_locks_cover_shared_databases_and_preserve_unrelated_files() {
+    use crest::daemon::{claim_path, prepare_socket_path};
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("crest.sqlite3");
+    let guard = claim_path(&db).unwrap();
+    assert!(claim_path(&db).is_err());
+    let migrate = std::process::Command::new(env!("CARGO_BIN_EXE_crestd"))
+        .arg("--db")
+        .arg(&db)
+        .arg("--migrate-only")
+        .output()
+        .unwrap();
+    assert!(!migrate.status.success());
+    assert!(!db.exists());
+    drop(guard);
+    assert!(claim_path(&db).is_ok());
+    let socket = temp.path().join("crest.sock");
+    std::fs::write(&socket, b"keep").unwrap();
+    assert!(prepare_socket_path(&socket).is_err());
+    assert_eq!(std::fs::read(&socket).unwrap(), b"keep");
 }

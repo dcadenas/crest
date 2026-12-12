@@ -23,3 +23,10 @@ Only `rex_prompt` agents can send pull asks. Replies and owing-side cancellation
 
 - Claiming again rotates the lease. Calls with an older lease fail with `stale_lease`; claim again to get the current one.
 - A second acknowledgement of the same message returns `already_acked`. No action is needed.
+
+A queued final closes the reply stream to new messages while the waiting agent still owes an ACK. On `final_pending`, inspect `crest ask-info ID` and reconcile the existing final. Use the event's recorded sender and incarnation for historical checks. Events predating migration 006 do not have this proof.
+
+If a client loses its launch response, inspect `crest ask-info ID` and match the original
+body, waiting agent, owing agent and `delivery.target_incarnation_id`. An observed
+answer may be from a later incarnation. Check the reply sender separately and reconcile
+an uncertain delivery before taking any further action.
