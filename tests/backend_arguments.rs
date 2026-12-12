@@ -78,3 +78,33 @@ fn handoff_preserves_flags_including_replace() {
         json!(["--replace", "--session", "ses_worker"])
     );
 }
+
+#[test]
+fn pinned_client_preserves_backend_identity_and_literal_arguments() {
+    let path = "/home/a b/model:clients/codex";
+    let args = [
+        "crest",
+        "start",
+        "--backend",
+        "codex",
+        "--executable",
+        path,
+        "--",
+        "--executable",
+        "literal",
+        "--model",
+        "example-model",
+    ];
+    let CliAction::Rpc { request, .. } = parse_args(args.into_iter().map(str::to_owned)).unwrap()
+    else {
+        panic!("expected a start RPC");
+    };
+    assert_eq!(
+        request.params["backend"],
+        json!({"kind": "codex", "executable": path})
+    );
+    assert_eq!(
+        request.params["args"],
+        json!(["--executable", "literal", "--model", "example-model"])
+    );
+}

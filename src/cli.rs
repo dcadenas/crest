@@ -120,7 +120,7 @@ where
                 rest.extend(iter);
                 break;
             }
-            "--arg" | "--body" | "--file" | "--env" if !rest.is_empty() => {
+            "--arg" | "--body" | "--file" | "--env" | "--executable" if !rest.is_empty() => {
                 let value = next_value(&mut iter, &arg)?;
                 rest.extend([arg, value]);
             }
@@ -485,7 +485,10 @@ fn parse_handoff(args: &[String]) -> Result<(String, Value), CliError> {
     let mut start_args = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if matches!(args[i].as_str(), "--arg" | "--body" | "--file" | "--env") {
+        if matches!(
+            args[i].as_str(),
+            "--arg" | "--body" | "--file" | "--env" | "--executable"
+        ) {
             start_args.push(args[i].clone());
             start_args.push(take_arg(args, i + 1, &args[i])?);
             i += 2;
@@ -515,6 +518,7 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
     let mut name: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut backend = "codex".to_string();
+    let mut executable = None;
     let mut rex_session_id: Option<String> = None;
     let mut wait_ready = false;
     let mut readiness_timeout_ms: u64 = 5_000;
@@ -683,6 +687,10 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
                     .parse::<u64>()
                     .map_err(|e| CliError::Usage(format!("invalid --settle-ms: {e}")))?;
             }
+            "--executable" => {
+                i += 1;
+                executable = Some(take_arg(args, i, "--executable")?);
+            }
             "--env" => {
                 i += 1;
                 environment.push(take_arg(args, i, "--env")?);
@@ -739,6 +747,12 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
         None => env::current_dir()?.to_string_lossy().into_owned(),
     };
 
+    // Older daemons accept only a string. They must reject a pinned launch
+    // instead of ignoring a new optional field and searching PATH.
+    let backend = match executable {
+        Some(path) => json!({"kind": backend, "executable": path}),
+        None => Value::String(backend),
+    };
     Ok(json!({
         "name": name,
         "cwd": cwd,

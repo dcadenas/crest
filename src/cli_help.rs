@@ -168,11 +168,12 @@ const COMMANDS: &[CommandHelp] = &[
             "      [--split-direction horizontal|vertical] [--readiness-timeout-ms MS]",
             "      [--split-side before|after] [--anchor-block ID | --window-id ID] [--ratio F] [--focus]",
             "      [(--tell | --ask) (--body TEXT | --file PATH | --stdin)] [--reply-delivery inject|pull]",
-            "      [--from-operator] [--env KEY=VALUE]... [--arg ARG]... [-- ARG...]",
+            "      [--from-operator] [--executable PATH] [--env KEY=VALUE]... [--arg ARG]... [-- ARG...]",
         ],
         notes: &[
             "--backend defaults to codex and --cwd to the current directory.",
             "Use --rex-session after start to select the destination. Before start it identifies the caller.",
+            "Use --executable with an absolute path to run a wrapper for --backend without searching PATH.",
             "Repeat --env KEY=VALUE for non-secret launch variables. REX_ names are reserved.",
             "--wait-ready waits for idle or working. A blocked startup waits without input until it clears or the deadline expires.",
             "--tell/--ask deliver a first message once the agent is ready.",

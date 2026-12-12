@@ -82,6 +82,18 @@ fn check_supervisor_output(daemon: &DaemonProcess, coord_env: &[(&str, &str)], r
         serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
         "invalid_environment"
     );
+    for path in ["relative/client", "/tmp/bad=assignment"] {
+        let (ok, out, _) = run_crest(
+            daemon,
+            coord_env,
+            &["--rpc-json", "start", "--name", "bad", "--executable", path],
+        );
+        assert!(!ok);
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
+            "invalid_executable"
+        );
+    }
 }
 
 fn check_reply_ledger(daemon: &DaemonProcess, ask_id_str: &str, start_json: &Value) {

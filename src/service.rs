@@ -256,7 +256,7 @@ struct StartParams {
     name: Option<String>,
     cwd: String,
     #[serde(default = "default_backend")]
-    backend: String,
+    backend: LaunchBackend,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
@@ -318,8 +318,30 @@ struct HandoffParams {
     start: StartParams,
 }
 
-fn default_backend() -> String {
-    "codex".into()
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum LaunchBackend {
+    Named(String),
+    Pinned { kind: String, executable: String },
+}
+
+impl LaunchBackend {
+    fn kind(&self) -> &str {
+        match self {
+            Self::Named(kind) | Self::Pinned { kind, .. } => kind,
+        }
+    }
+
+    fn program(&self) -> &str {
+        match self {
+            Self::Named(kind) => kind,
+            Self::Pinned { executable, .. } => executable,
+        }
+    }
+}
+
+fn default_backend() -> LaunchBackend {
+    LaunchBackend::Named("codex".into())
 }
 
 const fn default_readiness_timeout_ms() -> u64 {
@@ -1148,7 +1170,7 @@ impl CrestService {
             resolve_spawn_placement(caller, &p, &session_id, snapshot);
 
         if self.workspace_trust_enabled {
-            workspace_trust::prepare_workspace_trust(&p.backend, &p.cwd).map_err(|err| {
+            workspace_trust::prepare_workspace_trust(p.backend.kind(), &p.cwd).map_err(|err| {
                 ServiceError::Invalid {
                     code: "workspace_trust_failed",
                     message: format!("failed preparing workspace trust: {err}"),
@@ -1156,7 +1178,7 @@ impl CrestService {
             })?;
         }
         let effective_args = if self.workspace_trust_enabled {
-            workspace_trust::effective_launch_args(&p.backend, &p.cwd, &p.args)
+            workspace_trust::effective_launch_args(p.backend.kind(), &p.cwd, &p.args)
         } else {
             p.args.clone()
         };
@@ -1176,7 +1198,7 @@ impl CrestService {
             supersedes_incarnation_id: supersedes,
             rex_session_id: &session_id,
             rex_block_id: &pending_placeholder,
-            backend_kind: &p.backend,
+            backend_kind: p.backend.kind(),
             backend_args: &p.args,
             requested_model: p.requested_model.as_deref(),
             requested_provider: p.requested_provider.as_deref(),
@@ -1193,7 +1215,7 @@ impl CrestService {
             command.push("/usr/bin/env".into());
             command.extend(p.environment);
         }
-        command.push(p.backend.clone());
+        command.push(p.backend.program().to_owned());
         command.extend(effective_args);
 
         Ok(PreparedStart {
@@ -1203,7 +1225,7 @@ impl CrestService {
             has_placed_blocks,
             public_name,
             cwd: p.cwd,
-            backend: p.backend,
+            backend: p.backend.kind().to_owned(),
             command,
             wait_ready: p
                 .wait_ready
@@ -3510,6 +3532,18 @@ fn reply_source(caller: &CallerContext) -> &'static str {
 }
 
 fn validate_launch_params(p: &StartParams) -> Result<(), ServiceError> {
+    if let LaunchBackend::Pinned { kind, executable } = &p.backend
+        && (!std::path::Path::new(executable).is_absolute()
+            || executable.contains(['=', '\0'])
+            || kind.trim().is_empty())
+    {
+        return Err(ServiceError::Invalid {
+            code: "invalid_executable",
+            message:
+                "--executable requires an absolute program path without '=' and a backend name"
+                    .into(),
+        });
+    }
     for assignment in &p.environment {
         let valid = assignment.split_once('=').is_some_and(|(key, value)| {
             !key.is_empty()
@@ -3519,7 +3553,7 @@ fn validate_launch_params(p: &StartParams) -> Result<(), ServiceError> {
                     b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
                 })
         });
-        if !valid || p.backend.starts_with('-') || p.backend.contains('=') {
+        if !valid || p.backend.program().starts_with('-') || p.backend.program().contains('=') {
             return Err(ServiceError::Invalid {
                 code: "invalid_environment",
                 message: "expected --env KEY=VALUE with a portable name outside REX_ and an executable backend".into(),
