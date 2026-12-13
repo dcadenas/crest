@@ -58,6 +58,8 @@ pub struct DaemonConfig {
     pub socket_path: std::path::PathBuf,
     pub db_path: std::path::PathBuf,
     pub rex_socket_path: std::path::PathBuf,
+    /// Exact Rex session IDs whose custom-labelled agent terminals may register automatically.
+    pub auto_adopt_sessions: Vec<String>,
     pub tick_interval: Duration,
     pub observe_timeout: Duration,
     pub ask_orphan_grace: Duration,
@@ -80,6 +82,7 @@ impl DaemonConfig {
             socket_path,
             db_path,
             rex_socket_path,
+            auto_adopt_sessions: Vec::new(),
             tick_interval: Duration::from_millis(100),
             observe_timeout: Duration::from_millis(500),
             ask_orphan_grace: Duration::from_millis(
@@ -186,6 +189,10 @@ struct DeliveryTask {
 }
 
 enum PendingJob {
+    Registration {
+        client_id: u64,
+        req: RpcRequest,
+    },
     Who {
         client_id: u64,
         req: RpcRequest,
@@ -316,6 +323,8 @@ struct DaemonState {
     parked_reply_polls: HashMap<u64, ParkedReplyPoll>,
     offered_socket_deliveries: HashMap<u64, HashSet<DeliveryId>>,
     tick_snapshot_in_flight: bool,
+    auto_adopt_sessions: Vec<String>,
+    next_snapshot: Instant,
     ask_orphan_grace_ms: i64,
     archive_grace_ms: i64,
     clear_settle_ms: i64,
@@ -346,6 +355,8 @@ impl DaemonState {
             parked_reply_polls: HashMap::new(),
             offered_socket_deliveries: HashMap::new(),
             tick_snapshot_in_flight: false,
+            auto_adopt_sessions: config.auto_adopt_sessions.clone(),
+            next_snapshot: Instant::now() + Duration::from_secs(5),
             ask_orphan_grace_ms: i64::try_from(config.ask_orphan_grace.as_millis())
                 .unwrap_or(i64::MAX),
             archive_grace_ms: i64::try_from(config.archive_grace.as_millis()).unwrap_or(i64::MAX),
@@ -400,13 +411,24 @@ impl DaemonState {
         )
     }
 
-    fn handle_parsed_request(&mut self, client_id: u64, mut req: RpcRequest) {
+    fn handle_parsed_request(&mut self, client_id: u64, req: RpcRequest) {
         // Check before looking up identities, serving old receipts or reserving
         // a key. Two independent databases can have the same numeric agent IDs.
         if self.wrong_database(&req) {
             self.send_client_response(client_id, &Self::database_mismatch());
             return;
         }
+        if self
+            .service
+            .needs_registration_scan(&req, &self.auto_adopt_sessions)
+        {
+            self.submit_snapshot_job(PendingJob::Registration { client_id, req });
+            return;
+        }
+        self.handle_registered_request(client_id, req);
+    }
+
+    fn handle_registered_request(&mut self, client_id: u64, mut req: RpcRequest) {
         let now_ms = Store::now_ms();
         self.service.complete_caller_seat(&mut req.caller);
         if let Some(idem_res) = self.service.begin_idempotency(&req, now_ms) {
@@ -1031,6 +1053,19 @@ impl DaemonState {
                 ));
             } else if let Err(error) = self.reconcile_and_repair(snapshot, now_ms) {
                 ev.result = Err(error);
+            } else if matches!(
+                pending,
+                PendingJob::TickSnapshot
+                    | PendingJob::Registration { .. }
+                    | PendingJob::Who { .. }
+                    | PendingJob::Report { .. }
+            ) && let Err(error) =
+                self.service
+                    .auto_adopt(snapshot, &self.auto_adopt_sessions, now_ms)
+            {
+                ev.result = Err(RexError::Unavailable(format!(
+                    "could not register Rex agents: {error}"
+                )));
             }
         }
         if matches!(
@@ -1044,6 +1079,17 @@ impl DaemonState {
         }
         match pending {
             PendingJob::BackgroundLabelRepair => {}
+            PendingJob::Registration { client_id, req } => match ev.result {
+                Ok(RexJobResult::Snapshot(_)) => self.handle_registered_request(client_id, req),
+                Err(error) => {
+                    let error = ServiceError::Rex(error);
+                    self.send_client_response(
+                        client_id,
+                        &RpcResponse::failure(error.code(), error.to_string()),
+                    );
+                }
+                Ok(_) => unreachable!("registration expects a snapshot"),
+            },
             PendingJob::TickSnapshot => self.on_tick_snapshot(&ev.result, now_ms),
             PendingJob::Who { client_id, req } => {
                 self.on_read_snapshot(client_id, &req, ev.result, |svc, req, _| {
@@ -1062,11 +1108,13 @@ impl DaemonState {
             } => {
                 let path = self.rex_socket_path.clone();
                 let database = self.database_path.clone();
+                let sessions = self.auto_adopt_sessions.clone();
                 self.on_read_snapshot(client_id, &req, ev.result, |svc, _, snap| {
                     let mut report = svc.finish_report(active, snap, now_ms)?;
                     if snap.is_some() {
                         report["rex_socket_path"] = serde_json::json!(path.to_str());
                         report["database_path"] = serde_json::json!(database.to_str());
+                        report["auto_adopt_sessions"] = serde_json::json!(sessions);
                     }
                     Ok(report)
                 });
@@ -1751,12 +1799,17 @@ impl DaemonState {
             let needs_snapshot = !self.service.list_due_reminders(now_ms).is_empty()
                 || self.service.has_active_occupancy_renews()
                 || self.ask_orphan_grace_ms <= 5_000
-                || now_ms % 5_000 < 200;
+                || Instant::now() >= self.next_snapshot;
             if needs_snapshot {
-                self.tick_snapshot_in_flight = true;
-                self.submit_snapshot_job(PendingJob::TickSnapshot);
+                self.request_tick_snapshot();
             }
         }
+    }
+
+    fn request_tick_snapshot(&mut self) {
+        self.tick_snapshot_in_flight = true;
+        self.next_snapshot = Instant::now() + Duration::from_secs(5);
+        self.submit_snapshot_job(PendingJob::TickSnapshot);
     }
 
     fn dispatch_clear(&mut self, client_id: u64, req: RpcRequest, now_ms: i64) {
@@ -2380,6 +2433,9 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
 
     let exec = RexExec::spawn(rex);
     let mut state = DaemonState::new(service, exec, config);
+    if !config.auto_adopt_sessions.is_empty() {
+        state.request_tick_snapshot();
+    }
     let mut last_tick = Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {

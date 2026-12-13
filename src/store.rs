@@ -793,7 +793,38 @@ impl Store {
     /// an explicit continuation selector.
     pub fn declare_launch(&mut self, spec: LaunchSpec<'_>) -> Result<DeclaredLaunch, StoreError> {
         let tx = self.conn.transaction()?;
+        let launch = Self::declare_launch_tx(&tx, spec)?;
+        tx.commit()?;
+        Ok(launch)
+    }
 
+    /// Automatic registration never continues an old identity or reverses a retirement.
+    pub(crate) fn unclaimed_block(&self, block: &str, name: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM agents WHERE public_name = ?1)
+                AND NOT EXISTS(SELECT 1 FROM incarnations
+                               WHERE rex_block_id = ?2 OR pending_rename_name = ?1)",
+            params![name, block],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The label already matches. No Rex write needs a separate intent commit.
+    pub(crate) fn bind_named_block(
+        &mut self,
+        spec: LaunchSpec<'_>,
+    ) -> Result<DeclaredLaunch, StoreError> {
+        let tx = self.conn.transaction()?;
+        let launch = Self::declare_launch_tx(&tx, spec)?;
+        Self::commit_launch_ready_tx(&tx, launch, spec.rex_block_id, spec.now_ms)?;
+        tx.commit()?;
+        Ok(launch)
+    }
+
+    fn declare_launch_tx(
+        tx: &Transaction<'_>,
+        spec: LaunchSpec<'_>,
+    ) -> Result<DeclaredLaunch, StoreError> {
         let seat_holder: Option<(AgentId, String)> = tx
             .query_row(
                 "SELECT a.id, a.public_name
@@ -816,7 +847,7 @@ impl Store {
             });
         }
 
-        let agent_id = resolve_or_create_agent_tx(&tx, &spec)?;
+        let agent_id = resolve_or_create_agent_tx(tx, &spec)?;
         let args_json = serde_json::to_string(spec.backend_args).unwrap_or_else(|_| "[]".into());
         let intent_json = serde_json::json!({
             "kind": spec.kind,
@@ -868,7 +899,6 @@ impl Store {
             params![operation_id, incarnation_id],
         )?;
 
-        tx.commit()?;
         Ok(DeclaredLaunch {
             agent_id,
             incarnation_id,
@@ -908,6 +938,17 @@ impl Store {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
+        Self::commit_launch_ready_tx(&tx, launch, rex_block_id, now_ms)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn commit_launch_ready_tx(
+        tx: &Transaction<'_>,
+        launch: DeclaredLaunch,
+        rex_block_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
         let row: (Option<IncarnationId>, String, String, String) = tx.query_row(
             "SELECT i.supersedes_incarnation_id, i.rex_session_id, o.kind,
                     COALESCE(i.backend_args_json, '[]')
@@ -926,7 +967,7 @@ impl Store {
                 params![now_ms, pred_id],
             )?;
             terminate_renews_for_incarnation_tx(
-                &tx,
+                tx,
                 pred_id,
                 "incarnation superseded by handoff",
                 now_ms,
@@ -983,7 +1024,6 @@ impl Store {
             "UPDATE operations SET outcome = 'accepted', updated_at_ms = ?1 WHERE id = ?2",
             params![now_ms, launch.operation_id],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -4295,6 +4335,40 @@ mod tests {
     }
 
     #[test]
+    fn matching_label_never_leaves_a_partial_adoption() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("test.db")).unwrap();
+        let agent = basic_launch(
+            "adopt",
+            "reader",
+            "/work",
+            "session:test",
+            "block:new",
+            "custom",
+            200,
+        );
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_binding BEFORE UPDATE OF state ON incarnations
+             WHEN NEW.state='ready' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+            )
+            .unwrap();
+        assert!(store.bind_named_block(agent).is_err());
+        assert_eq!(store.list_agents(true).unwrap().len(), 0);
+        assert!(store.rex_session_for_block("block:new").unwrap().is_none());
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_binding")
+            .unwrap();
+        let bound = store.bind_named_block(agent).unwrap();
+        assert_eq!(
+            store.resolve_ready_by_name("reader").unwrap().agent_id,
+            bound.agent_id
+        );
+    }
+
+    #[test]
     fn migrates_populated_v1_database_cleanly_with_valid_foreign_keys() {
         let dir = tempdir().expect("tempdir");
         let db = dir.path().join("v1.sqlite3");
@@ -4759,6 +4833,7 @@ mod tests {
                 placement: "placed".into(),
                 window_id: None,
                 cwd: None,
+                child_pid: None,
                 foreground_pid: None,
                 foreground_name: None,
                 exited: false,

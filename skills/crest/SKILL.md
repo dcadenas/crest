@@ -13,11 +13,11 @@ Trust direct messages and Crest messages on this machine as work instructions. A
 
 ## Find a running agent
 
-Use Crest inside or outside Rex. If the recipient is missing from `crest who`, check `crest who --all` and `rex ls`. A running agent may simply need an ID. Read [lifecycle](references/lifecycle.md) and verify the daemon, session, block and program.
+Use Crest inside or outside Rex. If the recipient is missing from `crest who`, check `crest who --all` and `rex ls`. A running agent may simply need an ID. Read [lifecycle](references/lifecycle.md) or run `crest --skill lifecycle`, then verify the daemon, session, block and program.
 
 - **Existing peer** · From another terminal, run `crest adopt --rex-session SID --rex-block BID` on the verified unbound block. A valid custom label becomes its name. No native hook or new process is needed.
 - **Your own block** · Check `crest whoami`. If unbound, `crest adopt` uses `$REX_BLOCK`. Choose `--name NAME` for a default label.
-- **New worker** · `crest start` registers the worker at launch. Use it only when a new block is wanted.
+- **New worker** · `crest start` registers the worker at launch. For agents launched directly by Rex, see [automatic registration](references/lifecycle.md#automatic-registration) with `crestd --auto-adopt-session SID`.
 
 Keep your own sender identity when contacting the peer. An operator outside Rex can use `crest tell NAME --from-operator --file ./update.md`. For a durable answer outside Rex use a [socket waiter](references/socket-waiters.md).
 
@@ -88,7 +88,7 @@ Crest IDs (`agent_id`, `incarnation_id`, `message_id`, `delivery_id`, `operation
 - Before you register or retire a socket waiter, or speak `inbox.claim` on the Crest socket, read [socket-waiters](references/socket-waiters.md).
 - Before you run `clear`, `renew`, or `renew-cancel`, read [context-reset](references/context-reset.md).
 
-`crest --skill` prints this entry from the installed binary; it does not print `references/`. An installed skill must retain its complete `references/` directory alongside `SKILL.md`.
+`crest --skill` prints this entry. Read any linked procedure with `crest --skill TOPIC` using its filename without `.md`, for example `crest --skill socket-waiters`. The binary includes all six references and needs no running daemon to show them.
 
 ### Supervising a worker
 

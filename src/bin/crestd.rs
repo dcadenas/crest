@@ -72,6 +72,20 @@ fn parse_cli(
                         .ok_or_else(|| "--rex-socket requires a path".to_string())?,
                 );
             }
+            "--auto-adopt-session" => {
+                let sid = iter
+                    .next()
+                    .filter(|s| {
+                        s.strip_prefix("session:")
+                            .is_some_and(|id| !id.is_empty() && !id.contains(char::is_whitespace))
+                    })
+                    .ok_or_else(|| {
+                        "--auto-adopt-session needs an exact session:ID from rex ls".to_string()
+                    })?;
+                if !config.auto_adopt_sessions.contains(&sid) {
+                    config.auto_adopt_sessions.push(sid);
+                }
+            }
             "--tick-ms" => {
                 config.tick_interval = parse_ms_flag(&mut iter, "--tick-ms", false)?;
             }
@@ -181,7 +195,9 @@ fn main() -> ExitCode {
         }
         ParsedAction::Help => {
             println!(
-                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--ask-orphan-grace-ms MS] [--archive-grace-ms MS] [--clear-settle-ms MS] [--renew-silence-ms MS] [--renew-abandon-ms MS] [--waiter-grace-ms MS] [--migrate-only]"
+                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--auto-adopt-session SID] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--ask-orphan-grace-ms MS] [--archive-grace-ms MS] [--clear-settle-ms MS] [--renew-silence-ms MS] [--renew-abandon-ms MS] [--waiter-grace-ms MS] [--migrate-only]\n\n\
+                 --auto-adopt-session SID  Register new, named agents launched directly in a dedicated Rex session.\n\
+                 Pass an exact session:ID from rex ls. Repeat for more sessions. Off by default."
             );
             return ExitCode::SUCCESS;
         }
@@ -244,6 +260,31 @@ mod tests {
             receipt_path: PathBuf::from("/tmp/last-response.ndjson"),
             rex_socket_path: PathBuf::from("/tmp/rex.sock"),
         }
+    }
+
+    #[test]
+    fn auto_adoption_is_opt_in_by_exact_session_id() {
+        let flag = "--auto-adopt-session";
+        let parse = |args: &[&str]| parse_cli(args.iter().map(|s| (*s).to_string()), test_paths());
+        for input in [
+            &[flag][..],
+            &[flag, "work"],
+            &[flag, "*"],
+            &[flag, "session:"],
+            &[flag, "session:x y"],
+        ] {
+            assert!(parse(input).is_err());
+        }
+        let ParsedAction::Run { config, .. } = parse(&[]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(config.auto_adopt_sessions.len(), 0);
+        let ParsedAction::Run { config, .. } =
+            parse(&[flag, "session:a", flag, "session:b", flag, "session:a"]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(config.auto_adopt_sessions, ["session:a", "session:b"]);
     }
 
     #[test]

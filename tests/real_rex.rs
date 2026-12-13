@@ -596,3 +596,86 @@ fn real_rex_passes_launch_variables_literally() {
             .contains("probe:<quoted value=$HOME>")
     );
 }
+
+#[test]
+fn real_rex_auto_registers_a_direct_program_or_shell_exec_without_native_hooks() {
+    let Some(rex_bin) = find_rex_binary() else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let rex = RealRexServer::start(dir.path(), rex_bin);
+    let (sid, shell) = rex.new_shell_session("team");
+    rex.rex(&[
+        "api",
+        "call",
+        "session.set_block_label",
+        &json!({
+            "session_id": sid, "block_id": shell, "label": "reader"
+        })
+        .to_string(),
+    ]);
+    let daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex.socket_path,
+        50,
+        150,
+        None,
+        None,
+        &["--auto-adopt-session", &sid],
+    );
+    daemon.wait_socket_ready();
+    assert_eq!(run_json(&daemon, &[], &["who"])["agents"], json!([]));
+    let out = rex.rex(&[
+        "run",
+        "--session",
+        &sid,
+        "--label",
+        "peer",
+        "--shell=none",
+        "--focus=false",
+        "--json",
+        "--",
+        "/bin/cat",
+    ]);
+    let peer = serde_json::from_str::<Value>(&out).unwrap()["block_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Replace the shell. A temporary child of an interactive shell must
+    // never turn that shell into a permanent delivery target.
+    rex.send_line(&sid, &shell, "exec /bin/cat");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let agents = run_json(&daemon, &[], &["who"]);
+        if agents["agents"].as_array().unwrap().len() == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "did not recognize both direct clients: {agents}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    for (id, name) in [(&shell, "reader"), (&peer, "peer")] {
+        let mine = run_json(&daemon, &[("REX_BLOCK", id)], &["whoami"]);
+        assert_eq!(mine["public_name"], name);
+        assert_eq!(mine["backend_kind"], "cat");
+        assert_eq!(mine["native_session_id"], Value::Null);
+    }
+    let delivered = run_json(
+        &daemon,
+        &[("REX_BLOCK", &shell)],
+        &["tell", "peer", "--body", "one update"],
+    );
+    assert_eq!(delivered["outcome"], "accepted");
+    assert_eq!(rex.list_blocks(&sid).len(), 2);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if rex.capture(&sid, &peer).contains("<crest from=reader ") {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("expected message from the automatically registered reader");
+}

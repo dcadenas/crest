@@ -17,6 +17,33 @@ use crate::service::{CallerContext, RpcRequest, RpcResponse};
 /// Embedded agent skill printed verbatim by `crest --skill`.
 pub const SKILL_MARKDOWN: &str = include_str!("../skills/crest/SKILL.md");
 
+const SKILL_REFERENCES: &[(&str, &str)] = &[
+    (
+        "lifecycle",
+        include_str!("../skills/crest/references/lifecycle.md"),
+    ),
+    (
+        "messaging",
+        include_str!("../skills/crest/references/messaging.md"),
+    ),
+    (
+        "scheduling",
+        include_str!("../skills/crest/references/scheduling.md"),
+    ),
+    (
+        "pull-replies",
+        include_str!("../skills/crest/references/pull-replies.md"),
+    ),
+    (
+        "socket-waiters",
+        include_str!("../skills/crest/references/socket-waiters.md"),
+    ),
+    (
+        "context-reset",
+        include_str!("../skills/crest/references/context-reset.md"),
+    ),
+];
+
 /// Errors parsing CLI arguments or talking to `crestd`.
 #[derive(Debug, Error)]
 pub enum CliError {
@@ -50,6 +77,7 @@ fn without_code_prefix<'a>(code: &str, message: &'a str) -> &'a str {
 #[derive(Debug)]
 pub enum CliAction {
     PrintSkill,
+    PrintSkillReference(String),
     PrintVersion,
     PrintHelp,
     /// Help for one subcommand (`crest <command> --help` or `crest help <command>`).
@@ -96,6 +124,33 @@ fn ambient_caller() -> Result<CallerContext, CliError> {
     })
 }
 
+fn skill_action(mut args: impl Iterator<Item = String>) -> Result<CliAction, CliError> {
+    let Some(topic) = args.next() else {
+        return Ok(CliAction::PrintSkill);
+    };
+    if args.next().is_some() {
+        return Err(CliError::Usage("usage: crest --skill [TOPIC]".into()));
+    }
+    Ok(CliAction::PrintSkillReference(topic))
+}
+
+fn skill_reference(topic: &str) -> Result<String, CliError> {
+    SKILL_REFERENCES
+        .iter()
+        .find(|(name, _)| *name == topic)
+        .map(|(_, text)| (*text).to_owned())
+        .ok_or_else(|| {
+            let topics = SKILL_REFERENCES
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            CliError::Usage(format!(
+                "Unknown skill topic `{topic}`. Choose from {topics}."
+            ))
+        })
+}
+
 /// Parse CLI arguments and environment into a [`CliAction`].
 ///
 /// # Errors
@@ -130,7 +185,7 @@ where
                 let value = next_value(&mut iter, &arg)?;
                 rest.extend([arg, value]);
             }
-            "--skill" => return Ok(CliAction::PrintSkill),
+            "--skill" => return skill_action(iter),
             "--version" | "-V" => return Ok(CliAction::PrintVersion),
             "--help" | "-h" => return Ok(help_for(&rest)),
             "--socket" => {
@@ -292,6 +347,7 @@ fn dispatch_subcommand(sub: &str, tail: &[String]) -> Result<(&'static str, Valu
 pub fn execute(action: CliAction) -> Result<String, CliError> {
     match action {
         CliAction::PrintSkill => Ok(SKILL_MARKDOWN.to_string()),
+        CliAction::PrintSkillReference(topic) => skill_reference(&topic),
         CliAction::PrintVersion => Ok(format!("crest {}\n", env!("CARGO_PKG_VERSION"))),
         CliAction::PrintHelp => Ok(crate::cli_help::overview()),
         CliAction::PrintCommandHelp(cmd) => crate::cli_help::command(&cmd).ok_or_else(|| {

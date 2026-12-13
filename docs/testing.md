@@ -19,6 +19,7 @@ cargo test --all-targets
 | Path precedence & Rex `unix://` stripping | `src/paths.rs` unit tests | Env resolution unit checks |
 | Idempotent `recover()` on stranded `submitted` rows | `src/store.rs` unit tests | Repeated `recover()` yields `0` changes on second call |
 | `rex.control.v1` rev-18 handshake & RPCs | `tests/lifecycle_and_messaging.rs` | `FakeRexServer` enforcing WebSocket subprotocol & schemas |
+| External adoption and opt-in session registration | `tests/auto_adopt.rs`, `tests/real_rex.rs` | Direct launch, shell `exec`, native hook before the next tick, no hook, retired and duplicate labels, startup without an RPC |
 | Seat adopt, start, `session-report`, `whoami --session` | `tests/lifecycle_and_messaging.rs` | Real `crestd` + `crest` subprocesses |
 | `ask` → `pending` → `progress` → `final` | `tests/lifecycle_and_messaging.rs` | Obligation state transitions & envelope receipts |
 | Interactive `blocked` modal holds delivery `queued` | `tests/lifecycle_and_messaging.rs` | `BlockedModal` -> `0` pastes -> flip `idle` -> drains on tick |
@@ -36,6 +37,6 @@ cargo test --all-targets
 | Kill at `retire_after_write_before_response` | `tests/process_kill_faults.rs` | `SIGKILL` -> `operation_unknown`, never re-closed; closed block reconciles to `lost` |
 | Kill at `clear_before_write` | `tests/process_kill_faults.rs` | `SIGKILL` -> `clear_unknown`, no `/clear` written or retried, `clear_unproven` until rotation |
 | Kill at `clear_after_write_before_response` (standalone and renew) | `tests/process_kill_faults.rs` | One `/clear` only; renew resume injects once after reported rotation |
-| Embedded skill parity | `tests/skill_package.rs` | `crest --skill` byte-identical to `skills/crest/SKILL.md` |
+| Embedded skill parity | `tests/skill_package.rs` | `crest --skill` and each `crest --skill TOPIC` byte-identical to the packaged Markdown |
 | Live `rex 0.1.0-preview.25` adopt/start/ask/reply/retire | `tests/real_rex.rs` | Isolated `rex server run` + `rex capture` screen verification |
 | Live `rex` OSC 7501 `blocked` modal gating & drain | `tests/real_rex.rs` | Real PTY `ESC ] 7501` -> `interactive_blocked` -> `idle` -> drains |

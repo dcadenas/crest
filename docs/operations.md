@@ -11,6 +11,10 @@ ln -sfn ~/.cargo/bin/crest ~/.local/bin/crest
 ln -sfn ~/.cargo/bin/crestd ~/.local/bin/crestd
 ```
 
+## Automatically register named terminals
+
+For a Rex session dedicated to agents, add `--auto-adopt-session SID` to the daemon command. Get the exact session ID from `rex ls` and reserve custom labels for agents. Check `auto_adopt_sessions` in `crest --rpc-json report --live`. See the [launch examples and reuse rules](../skills/crest/references/lifecycle.md#automatic-registration).
+
 ## Systemd user service (`crestd.service`)
 
 Example `~/.config/systemd/user/crestd.service`:

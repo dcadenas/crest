@@ -28,6 +28,8 @@ use crate::store_waiter::{
 use crate::test_fault;
 use crate::workspace_trust;
 
+mod auto_adopt;
+
 /// Caller identity hints passed on NDJSON RPC requests.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CallerContext {
@@ -372,7 +374,7 @@ const fn default_settle_ms() -> u64 {
     500
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct AdoptParams {
     name: Option<String>,
     #[serde(default)]
@@ -1519,6 +1521,17 @@ impl CrestService {
                 "Rex block ({session_id}, {block_id}) not found"
             )))
         })?;
+        self.adopt_block(block, p, now_ms)
+    }
+
+    fn adopt_block(
+        &mut self,
+        block: &BlockObservation,
+        p: AdoptParams,
+        now_ms: i64,
+    ) -> Result<PreparedAdopt, ServiceError> {
+        let session_id = block.session_id.clone();
+        let block_id = block.block_id.clone();
         if block.exited {
             return Err(ServiceError::Invalid {
                 code: "block_exited",
@@ -1552,7 +1565,7 @@ impl CrestService {
             .or_else(|| block.foreground_name.clone())
             .unwrap_or_else(|| "unknown".into());
 
-        let launch = self.store.declare_launch(LaunchSpec {
+        let spec = LaunchSpec {
             kind: "adopt",
             public_name: &public_name,
             home_cwd: &home_cwd,
@@ -1568,9 +1581,10 @@ impl CrestService {
             requested_provider: None,
             requested_effort: None,
             now_ms,
-        })?;
+        };
 
         if block.label != public_name {
+            let launch = self.store.declare_launch(spec)?;
             self.store
                 .mark_operation_submitted(launch.operation_id, now_ms)?;
             return Ok(PreparedAdopt::NeedsLabel {
@@ -1583,7 +1597,7 @@ impl CrestService {
             });
         }
 
-        self.store.commit_launch_ready(launch, &block_id, now_ms)?;
+        let launch = self.store.bind_named_block(spec)?;
         Ok(PreparedAdopt::Ready(json!({
             "agent_id": launch.agent_id,
             "incarnation_id": launch.incarnation_id,

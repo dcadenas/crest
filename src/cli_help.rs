@@ -174,6 +174,7 @@ const COMMANDS: &[CommandHelp] = &[
             "From outside, use crest adopt --rex-session SID --rex-block BID for the verified unbound peer.",
             "A new identity uses a valid custom block label or the working directory for a default label.",
             "The foreground program supplies the backend. No native hook is required.",
+            "For direct launches in a dedicated session, see crestd --help for --auto-adopt-session SID.",
             "Verify with crest who --rex-block BID and use your own identity to send.",
             "Adopting a retired name in the same home directory continues that identity and its asks.",
         ],
@@ -370,7 +371,7 @@ Global flags:
   --idempotency-key KEY  Reuse one operation key for the same request
   --json                 Pretty-print JSON output
   --rpc-json             Emit one complete daemon response, including structured errors
-  --skill                Print the embedded agent skill
+  --skill [TOPIC]        Read the agent skill or a reference, e.g. crest --skill lifecycle
   --version              Print the version
 ";
 

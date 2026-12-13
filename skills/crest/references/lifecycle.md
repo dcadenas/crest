@@ -2,7 +2,7 @@
 
 Read before lifecycle operations beyond the entry procedure.
 
-Contents: [Method details](#method-details); [Addressing recovery](#addressing-recovery).
+[Method details](#method-details) · [Automatic registration](#automatic-registration) · [Addressing recovery](#addressing-recovery) · [Native Codex](#native-codex)
 
 ## Method details
 
@@ -136,6 +136,28 @@ for a matching window title. Global caller flags go before the command.
   - `recover` is safe to repeat. It moves interrupted launches and `submitted` deliveries to `unknown` and never resends them.
   - It then checks Rex: live blocks with a cleared label get their Crest name back, and missing or exited blocks become `lost`.
   - `crestd` runs the same recovery at startup.
+
+## Automatic registration
+
+`crest start` always assigns an ID. If you also launch agents through Rex, dedicate a session to them and select its exact ID when starting the daemon. This works for terminal clients without session hooks or program status reports.
+
+```sh
+# In the terminal running your daemon
+crestd --auto-adopt-session SID
+
+# In another terminal, with the same Crest and Rex sockets
+rex run --session SID --label reviewer --shell=none -- my-agent
+crest --rpc-json report --live
+crest who
+```
+
+Replace `SID` with the `session:…` ID from `rex ls` and `my-agent` with the executable and arguments. Repeat the daemon flag for additional sessions. Use one daemon per database and select a given session in only one daemon. This option is off by default.
+
+In those sessions a custom block label means “register this program as an agent.” Reserve such labels for agents. The label must be unique across the selected sessions and match `^[a-z][a-z0-9_-]{0,31}$`. Launch the program directly, or in a labelled shell run `exec my-agent` so it replaces the shell. Running a command temporarily at a shell prompt leaves that shell unregistered.
+
+Crest checks existing blocks at startup and new ones during its regular snapshots. `crest who` refreshes the list. Inside the agent `crest whoami` works on the first turn. A native `session-report` hook can supply the thread ID on launch. Registration records an address. Verify readiness separately before sending a task.
+
+If the name or block has a history, inspect `crest who --all` and use explicit `adopt` to continue it. Auto-registration leaves previous retirements, handoffs, interrupted operations and obligations alone. A session outside the selected set can still use explicit `adopt` or `start`.
 
 ## Addressing recovery
 

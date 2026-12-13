@@ -44,9 +44,40 @@ fn skill_flag_matches_canonical_skill_markdown_byte_for_byte() {
             !ref_contents.trim().is_empty(),
             "reference `{rel}` must not be empty"
         );
+        let topic = Path::new(rel).file_stem().unwrap().to_str().unwrap();
+        let embedded = Command::new(env!("CARGO_BIN_EXE_crest"))
+            .args(["--skill", topic])
+            .output()
+            .unwrap();
+        assert!(embedded.status.success(), "missing skill topic {topic}");
+        assert_eq!(
+            embedded.stdout,
+            ref_contents.as_bytes(),
+            "stale skill topic {topic}"
+        );
         docs.push_str(&ref_contents);
     }
 
+    check_documented_commands(&docs);
+}
+
+#[test]
+fn rejects_missing_or_extra_reference_names() {
+    for args in [
+        &["--skill", "missing"][..],
+        &["--skill", "lifecycle", "messaging"][..],
+    ] {
+        let invalid = Command::new(env!("CARGO_BIN_EXE_crest"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!invalid.status.success());
+        assert_eq!(invalid.stdout.len(), 0);
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("skill"));
+    }
+}
+
+fn check_documented_commands(docs: &str) {
     let help = Command::new(env!("CARGO_BIN_EXE_crest"))
         .arg("--help")
         .output()

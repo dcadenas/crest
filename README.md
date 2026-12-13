@@ -50,7 +50,7 @@ cargo install --path . --force
 
 This puts two binaries on your `PATH`: `crest`, the client that agents call, and `crestd`, the daemon. Agents run `crest` from inside Rex blocks, so `~/.cargo/bin` (or symlinks in `~/.local/bin`, see [docs/operations.md](docs/operations.md)) needs to be on the `PATH` those blocks inherit.
 
-**2. Install the skill for your coding agent.** The skill is what makes an agent reach for `crest tell` and `crest ask` instead of raw `rex send`. Install the entire `skills/crest/` directory — both `SKILL.md` and `references/` — into your agent's skill directory:
+**2. Enable skill discovery in your coding agent.** The skill is what makes an agent reach for `crest tell` and `crest ask` instead of raw `rex send`. Install the entire `skills/crest/` directory — both `SKILL.md` and `references/` — into your agent's skill directory:
 
 ```sh
 # Example: symlink into shared agent skill locations
@@ -61,7 +61,7 @@ ln -sfn ../../../.agents/skills/crest ~/.config/opencode/skills/crest
 ln -sfn "$PWD/skills/crest" ~/.gemini/config/skills/crest
 ```
 
-`crest --skill` prints only the embedded `SKILL.md` entry, which covers routine messaging; advanced procedures live in `skills/crest/references/*.md` alongside it. Restart coding-agent sessions that were already open so they pick up the skill.
+For any client with shell access, `crest --skill` prints the entry page and `crest --skill lifecycle` prints the matching procedure. The binary embeds every reference. No agent-specific installation or running daemon is needed to read the instructions. Already open agents can use these commands immediately.
 
 **3. Connect the native session.** In a Codex block run `crest source --bind` on the first turn and after a clear. This uses the thread ID supplied to Codex tools and requires no change to global hook settings. [Codex source and activity](skills/crest/references/lifecycle.md#native-codex) describes what Crest reads.
 
@@ -113,6 +113,12 @@ crest reply <ask-id> --final --file ./review.md
 ```
 
 Check live bindings and open obligations at any time with `crest who`, `crest pending`, and `crest report`.
+
+### Register agents launched by Rex
+
+`crest start` assigns an ID for any backend. For a session where you launch agents directly, start `crestd --auto-adopt-session SID` with the exact session ID from `rex ls`. Then `rex run --session SID --label reviewer --shell=none -- my-agent` makes the client addressable as `reviewer`. The client can use `crest whoami` immediately. No per-client hook is needed.
+
+This opt-in convention treats custom labels as agent names. Use it in a dedicated session. The [automatic registration guide](skills/crest/references/lifecycle.md#automatic-registration) covers shell launches, reuse and native session IDs.
 
 ### Reach an agent that is already running
 

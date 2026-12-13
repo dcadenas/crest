@@ -119,6 +119,9 @@ pub struct BlockObservation {
     /// Normalized working directory reported by `process` or `pwd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// PID of the program Rex launched directly in this terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_pid: Option<i64>,
     /// Foreground process ID if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground_pid: Option<i64>,
@@ -439,6 +442,7 @@ impl RexConnection {
                         placement,
                         window_id,
                         cwd: None,
+                        child_pid: None,
                         foreground_pid: None,
                         foreground_name: None,
                         exited: false,
@@ -447,6 +451,11 @@ impl RexConnection {
 
                     if creator_name == REX_TERMINAL_CREATOR {
                         self.populate_terminal_details(&mut obs)?;
+                        // Older listings may omit the creator. They remain readable,
+                        // but automatic binding needs positive terminal evidence.
+                        if block_val["creator_name"] != REX_TERMINAL_CREATOR {
+                            obs.child_pid = None;
+                        }
                     }
                     blocks.push(obs);
                 }
@@ -463,6 +472,7 @@ impl RexConnection {
         // A retained terminal can outlive its process. Never reconcile a partial snapshot.
         let proc_val = self.block_method(&obs.session_id, &obs.block_id, "process")?;
         obs.exited = terminal_exited(&proc_val)?;
+        obs.child_pid = proc_val["child"]["pid"].as_i64();
         if let Some(fg) = proc_val.get("foreground").and_then(Value::as_object) {
             obs.foreground_pid = fg.get("pid").and_then(Value::as_i64);
             obs.foreground_name = fg
