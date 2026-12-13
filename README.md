@@ -114,6 +114,22 @@ crest reply <ask-id> --final --file ./review.md
 
 Check live bindings and open obligations at any time with `crest who`, `crest pending`, and `crest report`.
 
+### Reach an agent that is already running
+
+From another terminal, find the live block and check the same Crest daemon for an existing identity. Substitute the actual session and block IDs for `SID` and `BID`.
+
+```sh
+crest who --all
+rex ls
+rex block ls --session SID
+rex block call process --session SID --block BID
+# Run only for a verified unbound agent
+crest adopt --rex-session SID --rex-block BID
+crest who --rex-block BID
+```
+
+Crest uses the existing block and its custom label. Supply `--name reviewer` for a default label or `--backend NAME` if a wrapper hides the actual client. An operator can then run `crest tell reviewer --from-operator --file ./update.md`. Inside the agent, `crest whoami` resolves the same ID from `$REX_BLOCK`. Any terminal client that accepts Crest messages can use this path. Its native conversation ID is optional. See the [lifecycle guide](skills/crest/references/lifecycle.md) for identity continuity and recovery.
+
 ## What you get
 
 - **Durable asks.** Reply obligations (`open` -> `in_progress` -> `resolved` / `cancelled` / `orphaned`) live in SQLite, not in a context window. They survive restarts and trigger 45-minute reminders by default, delivered only when idle or done (never while working or blocked). Receivers can snooze, lengthen, or disable reminders. Callers can also opt into `--reply-delivery pull` with non-destructive cursors and exact-once ACKs.

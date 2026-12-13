@@ -164,12 +164,17 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "adopt",
         group: "Identity and lifecycle",
-        summary: "Bind the current Rex block to a Crest identity without launching anything.",
+        summary: "Give a running Rex agent an ID from inside its block or another terminal.",
         usage: &[
-            "adopt [--name N] [--backend B] [--logical-id ID] [--parentless | --parent-id ID]",
+            "adopt [--rex-session SID] [--rex-block BID] [--name N] [--backend B]",
+            "      [--logical-id ID] [--parentless | --parent-id ID]",
         ],
         notes: &[
-            "The seat comes from $REX_BLOCK; pass --rex-session/--rex-block only from outside the block.",
+            "Inside a block, crest adopt uses $REX_BLOCK. For a peer, check crest who --all and rex ls.",
+            "From outside, use crest adopt --rex-session SID --rex-block BID for the verified unbound peer.",
+            "A new identity uses a valid custom block label or the working directory for a default label.",
+            "The foreground program supplies the backend. No native hook is required.",
+            "Verify with crest who --rex-block BID and use your own identity to send.",
             "Adopting a retired name in the same home directory continues that identity and its asks.",
         ],
     },
@@ -229,9 +234,12 @@ const COMMANDS: &[CommandHelp] = &[
         name: "session-report",
         group: "Identity and lifecycle",
         summary: "Record the harness's native session id for this block.",
-        usage: &["session-report --session-id ID [--backend B]"],
+        usage: &[
+            "session-report --session-id ID [--backend B] [--rex-session SID] [--rex-block BID]",
+        ],
         notes: &[
-            "Harness hooks call this automatically; `clear` and `renew` use it as rotation proof.",
+            "Configured hooks add a native ID to a bound block. See crest adopt --help for an unregistered peer.",
+            "`clear` and `renew` use native session changes as rotation proof.",
         ],
     },
     CommandHelp {
@@ -242,7 +250,10 @@ const COMMANDS: &[CommandHelp] = &[
             "who [NAME | --rex-block ID | --agent-id ID | --incarnation-id ID] [--all]",
             "    [--history | --resolve | --refresh]",
         ],
-        notes: &["--all includes retired, lost, and superseded incarnations."],
+        notes: &[
+            "--all includes retired, lost, and superseded incarnations.",
+            "An agent running in Rex may still need a Crest binding. See crest adopt --help.",
+        ],
     },
     CommandHelp {
         name: "whoami",

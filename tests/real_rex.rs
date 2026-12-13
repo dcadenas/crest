@@ -111,7 +111,11 @@ impl RealRexServer {
     }
 
     fn new_shell_session(&self, label: &str) -> (String, String) {
-        let raw = self.rex(&["new", label, "--json", "--", "/bin/sh", "-i"]);
+        self.new_session(label, &["/bin/sh", "-i"])
+    }
+
+    fn new_session(&self, label: &str, program: &[&str]) -> (String, String) {
+        let raw = self.rex(&[&["new", label, "--json", "--"][..], program].concat());
         let v: Value = serde_json::from_str(&raw).expect("rex new json");
         let sess = v["session_id"].as_str().expect("session_id").to_string();
         let blk = v["initial_windows"][0]["block_ids"][0]
@@ -196,6 +200,68 @@ fn run_json(daemon: &DaemonProcess, envs: &[(&str, &str)], args: &[&str]) -> Val
     let (ok, out, err) = run_crest(daemon, envs, args);
     assert!(ok, "crest {args:?} failed: {err}");
     serde_json::from_str(&out).expect("crest json")
+}
+
+#[test]
+fn real_rex_operator_adopts_an_existing_block_without_becoming_its_sender() {
+    let Some(rex_bin) = find_rex_binary() else {
+        return;
+    };
+    let dir = tempdir().expect("tempdir");
+    let rex = RealRexServer::start(dir.path(), rex_bin);
+    let (sid, bid) = rex.new_session("review", &["/bin/cat"]);
+    let daemon = DaemonProcess::spawn(dir.path(), &rex.socket_path, 40, 150, None, None);
+    daemon.wait_socket_ready();
+    let seat = ["--rex-session", &sid, "--rex-block", &bid];
+    let adopted = run_json(
+        &daemon,
+        &[],
+        &[
+            "adopt",
+            "--rex-session",
+            &sid,
+            "--rex-block",
+            &bid,
+            "--name",
+            "review",
+            "--backend",
+            "custom",
+            "--parentless",
+        ],
+    );
+    let binding = run_json(&daemon, &[], &["who", "--rex-block", &bid]);
+    assert_eq!(binding["agent_id"], adopted["agent_id"], "{binding}");
+    assert_eq!(adopted["backend_kind"], "custom");
+    let blocks = rex.list_blocks(&sid);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["block_id"], bid);
+    assert_eq!(blocks[0]["label"], "review");
+    let inside = run_json(&daemon, &[("REX_BLOCK", &bid)], &["whoami"]);
+    assert_eq!(inside["agent_id"], adopted["agent_id"]);
+    assert_eq!(inside["public_name"], "review");
+    let caller = run_json(&daemon, &[], &[&seat[..], &["whoami"]].concat());
+    assert_eq!(caller["agent_id"], inside["agent_id"]);
+    // The operator's own CLI still has no ambient sender.
+    assert!(!run_crest(&daemon, &[], &["whoami"]).0);
+    let receipt = run_json(
+        &daemon,
+        &[],
+        &[
+            "tell",
+            "review",
+            "--from-operator",
+            "--body",
+            "external adoption test",
+        ],
+    );
+    assert_eq!(receipt["outcome"], "accepted");
+    for _ in 0..40 {
+        if rex.capture(&sid, &bid).contains("external adoption test") {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("operator message was not visible in the adopted block");
 }
 
 #[test]

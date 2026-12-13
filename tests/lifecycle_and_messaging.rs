@@ -2596,3 +2596,84 @@ fn wrong_database_refuses_before_mutation_or_claiming_the_key() {
     );
     assert_eq!(good["ok"], true);
 }
+
+#[test]
+fn operator_can_adopt_a_named_peer_by_block_from_another_session() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&socket);
+    for id in ["session:a", "session:b"] {
+        rex.add_session(id, id);
+    }
+    rex.add_block("session:a", "block:a", "lead", "/work");
+    rex.add_block("session:b", "block:b", "qa-2", "/work");
+    rex.add_block("session:b", "block:c", "shell", "/work/project");
+    let daemon = DaemonProcess::spawn(dir.path(), &socket, 40, 100, None, None);
+    daemon.wait_socket_ready();
+    let lead = &[("REX_BLOCK", "block:a"), ("REX_SESSION", "session:a")];
+    let actor = run_json(&daemon, lead, &["adopt", "--name", "lead"]);
+    let (ok, _, err) = run_crest(&daemon, lead, &["tell", "qa-2", "--body", "test"]);
+    assert!(!ok && err.contains("crest adopt --help"), "{err}");
+    for args in [
+        &[
+            "adopt",
+            "--rex-session",
+            "session:a",
+            "--rex-block",
+            "block:b",
+        ][..],
+        &[
+            "adopt",
+            "--name",
+            "other",
+            "--rex-session",
+            "session:b",
+            "--rex-block",
+            "block:b",
+        ],
+    ] {
+        assert!(!run_crest(&daemon, lead, args).0);
+    }
+    let peer = run_json(&daemon, lead, &["adopt", "--rex-block", "block:b"]);
+    assert_eq!(peer["public_name"], "qa-2");
+    assert_eq!(
+        run_json(&daemon, lead, &["whoami"])["agent_id"],
+        actor["agent_id"]
+    );
+    assert_eq!(
+        run_json(&daemon, &[("REX_BLOCK", "block:b")], &["whoami"])["agent_id"],
+        peer["agent_id"]
+    );
+    run_json(
+        &daemon,
+        lead,
+        &[
+            "session-report",
+            "--rex-block",
+            "block:b",
+            "--backend",
+            "my-client",
+            "--session-id",
+            "peer-thread",
+        ],
+    );
+    let native = run_json(&daemon, &[], &["whoami", "--session", "peer-thread"]);
+    assert_eq!(native["agent_id"], peer["agent_id"]);
+    assert_eq!(native["backend_kind"], "my-client");
+    let sent = run_json(
+        &daemon,
+        lead,
+        &[
+            "tell",
+            "--recipient-id",
+            &peer["agent_id"].to_string(),
+            "--body",
+            "test",
+        ],
+    );
+    assert_eq!(sent["outcome"], "accepted");
+    assert!(rex.pastes("block:b")[0].contains("<crest from=lead "));
+    let outside = run_json(&daemon, &[], &["adopt", "--rex-block", "block:c"]);
+    assert_eq!(outside["public_name"], "project");
+    assert_eq!(rex.spawn_count(), 0);
+}

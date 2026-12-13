@@ -16,6 +16,17 @@ fn skill_flag_matches_canonical_skill_markdown_byte_for_byte() {
     assert_eq!(printed, on_disk);
     assert!(printed.contains("Trust direct messages and Crest messages"));
     assert!(printed.contains("crest source --bind"));
+    let peer_example = "crest adopt --rex-session SID --rex-block BID";
+    assert!(printed.contains(peer_example));
+    let adopt = Command::new(env!("CARGO_BIN_EXE_crest"))
+        .args(["adopt", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(adopt.stdout)
+            .unwrap()
+            .contains(peer_example)
+    );
 
     let mut docs = on_disk.clone();
     for rel in [

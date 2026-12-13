@@ -1348,7 +1348,7 @@ impl Store {
             .optional()?;
         let Some((agent_id, inc_id, current_thread)) = row else {
             return Err(StoreError::NotFound(format!(
-                "no live Crest agent bound to Rex block ({rex_session_id}, {rex_block_id}); run `crest adopt` from that block first"
+                "no live Crest agent bound to Rex block ({rex_session_id}, {rex_block_id}). See `crest adopt --help` to bind a running block first."
             )));
         };
 
@@ -1441,7 +1441,7 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         match matches.as_slice() {
             [] => Err(StoreError::NotFound(format!(
-                "no ready agent named `{name}`; run `crest who --all` to see live and past agents"
+                "no ready agent named `{name}`. Check `crest who --all`. For an existing unregistered Rex block, see `crest adopt --help`."
             ))),
             [one] => Ok(one.clone()),
             _ => Err(StoreError::Conflict {
@@ -1528,7 +1528,7 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         match matches.as_slice() {
             [] => Err(StoreError::NotFound(format!(
-                "no ready agent bound to Rex block `{rex_block_id}`; run `crest adopt` from that block, or `crest who --all`"
+                "no ready agent bound to Rex block `{rex_block_id}`. Check `crest who --all` and `crest adopt --help`."
             ))),
             [one] => Ok(one.clone()),
             _ => Err(StoreError::Conflict {
@@ -1567,7 +1567,7 @@ impl Store {
             .optional()?;
         rec.ok_or_else(|| {
             StoreError::NotFound(format!(
-                "no ready agent bound to Rex seat ({rex_session_id}, {rex_block_id}); run `crest adopt` from that block, or `crest who --all`"
+                "no ready agent bound to Rex seat ({rex_session_id}, {rex_block_id}). Check `crest who --all` and `crest adopt --help`."
             ))
         })
     }

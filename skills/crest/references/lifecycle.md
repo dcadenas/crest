@@ -18,12 +18,26 @@ for a matching window title. Global caller flags go before the command.
 - `adopt`: bind an existing live Rex block without launching a new process:
 
   ```sh
+  # Inside the block
+  crest whoami
   crest adopt --name coordinator
-  crest adopt --name task-foo --backend claude   # seat from $REX_BLOCK; pass --rex-session/--rex-block only from outside the block
-  crest adopt --name task-foo --logical-id 4 --parentless
+
+  # From another terminal, identify the exact running peer first
+  crest who --all
+  rex ls
+  rex block ls --session SID
+  rex block call process --session SID --block BID
+
+  # For an unregistered peer with a suitable label
+  crest adopt --rex-session SID --rex-block BID
+  crest who --rex-block BID
   ```
 
-  - Without `--name`, Crest derives a name from the block's working directory.
+  Use the session and block IDs from Rex for `SID` and `BID`. Check the program and working directory. For an interrupted launch, resolve the [existing claim](#addressing-recovery) first. Use `--name reviewer --backend my-agent` to supply a name and backend for a default-labelled block. A block ID alone also works because Rex block IDs are unique.
+
+  Keep the target selectors after `adopt`. They identify the peer only for that operation. Send as yourself with `crest tell --recipient-id ID --file ./update.md` using the returned `agent_id`. From an operator shell with no agent identity, use `crest tell reviewer --from-operator --file ./update.md`. To ask for an answer from outside Rex, [register a waiter](socket-waiters.md).
+
+  - A prior identity on the same seat takes precedence. For a new binding without `--name`, Crest uses a valid custom label or derives a name from the working directory for a default label.
   - Without `--backend`, Crest uses the block's foreground program (or `unknown`).
   - Crest sets the Rex block label when it is empty or a Rex default such as `shell`.
   - If the block already carries a different label, `adopt` fails with `label_conflict`.
@@ -71,7 +85,7 @@ for a matching window title. Global caller flags go before the command.
   crest session-report --session-id <native-id> --backend claude
   ```
 
-  The harness hooks call this automatically: `hooks/crest-session-start.sh` for Claude Code, Codex, and agy, and `hooks/opencode-crest-session.js` as an OpenCode TUI plugin.
+  This native ID is optional for messaging. Configured hooks report it on session start. If a hook ran before manual adoption, report the current native ID again after binding. The supplied integrations are `hooks/crest-session-start.sh` for Claude Code, Codex, and agy, and `hooks/opencode-crest-session.js` as an OpenCode TUI plugin.
 
 - `who`, `whoami`, `name-info`, `attribution`, and `report`: inspect bound identities and fleet state:
 
@@ -133,8 +147,8 @@ When `crest` reports `caller_unknown` inside a Rex block that has not been named
 
 When a recipient alias fails with `not found` or `no ready agent`:
 
-1. Inspect `crest who --all` and `rex blocks --session <sid>` (or `rex ls`).
-2. If the peer block is still running without a Crest `ready` row (for example after an interrupted launch), run `crest recover` first, then `crest adopt` on that exact live `(rex_session_id, rex_block_id)` under the same `--name` so the logical identity continues.
+1. Inspect `crest who --all` and `rex block ls --session SID` (or `rex ls`).
+2. If a launch was interrupted, run `crest recover` and recheck the binding. To continue that identity on a verified unbound block, use `crest adopt --rex-session SID --rex-block BID --name NAME`. Leave a launch that is still starting alone.
 3. If the block truly exited and obligations were orphaned, spin up a fresh seat with `crest start --name <alias> --cwd <same-home-cwd> --backend <kind>`.
 
 ## Native Codex

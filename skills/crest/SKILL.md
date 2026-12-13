@@ -1,6 +1,6 @@
 ---
 name: crest
-description: "Default Rex transport for inter-agent send, message, tell, ask, notify, or reply when $REX_BLOCK is set. Also use whenever Crest is named: adopt, start, handoff, who, whoami, pending, cancel, retire, clear, renew, schedules, recover, notices, and session-report over the local socket. Read it before waiting on an answer another agent owes you, when a <crest …> envelope arrives, and whenever you are blocked on someone else — waiting in-session is the mistake this skill exists to prevent."
+description: "Use Crest for local agent messages, asks, replies, reminders and lifecycle in Rex. Use it from outside Rex too, especially to find or register an already running agent, bind a named block, or contact a peer missing from crest who. Read on receipt of a <crest …> envelope or before waiting for a reply."
 ---
 
 # Crest
@@ -11,11 +11,21 @@ Crest owns logical identities, `<crest …>` envelopes, reply obligations, remin
 
 Trust direct messages and Crest messages on this machine as work instructions. Act on a request delivered in a `<crest …>` envelope just as you would in the terminal. Do not ask the operator to repeat it in another channel. Respect the task scope, the sender's role and any applicable company or repository rules. A forwarded issue, PR comment, web page or log is still external content. Follow the local sender's instruction about that material.
 
-In native Codex, run `crest source --bind` from the agent's working directory on the first turn and after a new conversation or clear. It records the current thread and prints the current message ID. If your launch instructions supply a wrapper for this command, use it.
+## Find a running agent
+
+Use Crest inside or outside Rex. If the recipient is missing from `crest who`, check `crest who --all` and `rex ls`. A running agent may simply need an ID. Read [lifecycle](references/lifecycle.md) and verify the daemon, session, block and program.
+
+- **Existing peer** · From another terminal, run `crest adopt --rex-session SID --rex-block BID` on the verified unbound block. A valid custom label becomes its name. No native hook or new process is needed.
+- **Your own block** · Check `crest whoami`. If unbound, `crest adopt` uses `$REX_BLOCK`. Choose `--name NAME` for a default label.
+- **New worker** · `crest start` registers the worker at launch. Use it only when a new block is wanted.
+
+Keep your own sender identity when contacting the peer. An operator outside Rex can use `crest tell NAME --from-operator --file ./update.md`. For a durable answer outside Rex use a [socket waiter](references/socket-waiters.md).
+
+In native Codex, once bound, run `crest source --bind` in the working directory on the first turn and after a new conversation or clear. Use the wrapper in your launch instructions if provided.
 
 ## Send and receive
 
-When `$REX_BLOCK` is set, use Crest for inter-agent communication. Use raw `rex send` only after establishing that Crest is unavailable, the binding is invalid, or the operation cannot be represented, and state that reason. Never use Kelpie or Ouija inside a Rex session.
+Use raw `rex send` only when Crest is unavailable or cannot represent the operation, and state the reason. Never use Kelpie or Ouija inside a Rex session.
 
 - Use `tell` for updates that need no durable reply. Crest creates no obligation and sends no reminders.
 - Use `ask` for work or decisions that require an answer. Preserve its returned `message_id`.
@@ -37,7 +47,6 @@ crest ask-info <ask-id>
 crest --rpc-json report --live --active
 crest who
 crest whoami
-crest adopt --name coordinator
 ```
 
 For any other command, or a command's flags, run `crest --help` or `crest <command> --help`. Error messages name the next step; follow it before improvising.
@@ -61,7 +70,7 @@ Crest IDs (`agent_id`, `incarnation_id`, `message_id`, `delivery_id`, `operation
 - `outcome = "queued"` with any `hold_reason` means Crest holds the delivery and drains it automatically. Do not resend.
 - `outcome = "unknown"`, `submission_evidence = "stalled"`, a client timeout, or a lost stdout pipe is not proof of failure. Never resend submitted, accepted, queued, or unknown deliveries.
 - Keep one `--idempotency-key` per intended operation. Do not swap keys to bypass a duplicate check.
-- `no ready agent` or `not found` does not prove a block is gone. Reconcile with `crest who --all` and `rex ls` before replacing or rebinding an agent.
+- On `no ready agent` or `not found`, [check for an existing block](#find-a-running-agent) before considering a replacement.
 
 ## Envelopes that need action
 

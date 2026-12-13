@@ -44,6 +44,26 @@ pub struct CallerContext {
     pub rex_block_id: Option<String>,
 }
 
+impl CallerContext {
+    // A block explicitly targeted after the verb can belong to a different
+    // session. Do not mix that block with the caller's ambient session.
+    fn target_seat(&self, session: Option<String>, block: Option<String>) -> Self {
+        let different_block =
+            block.is_some() && self.rex_block_id.is_some() && block != self.rex_block_id;
+        Self {
+            rex_session_id: session.or_else(|| {
+                if different_block {
+                    None
+                } else {
+                    self.rex_session_id.clone()
+                }
+            }),
+            rex_block_id: block.or_else(|| self.rex_block_id.clone()),
+            ..Self::default()
+        }
+    }
+}
+
 /// Top-level NDJSON request from `crest` CLI to `crestd`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -1475,30 +1495,24 @@ impl CrestService {
         snapshot: &RexSnapshot,
         now_ms: i64,
     ) -> Result<PreparedAdopt, ServiceError> {
-        let caller = &caller_with_snapshot_session(caller, snapshot);
         let p: AdoptParams = parse_params(params)?;
+        let target = caller.target_seat(p.rex_session_id.clone(), p.rex_block_id.clone());
+        let target = caller_with_snapshot_session(&target, snapshot);
         if p.parentless && p.parent_id.is_some() {
             return Err(ServiceError::Invalid {
                 code: "conflicting_parent",
                 message: "specify either --parentless or --parent-id, not both".into(),
             });
         }
-        let session_id = p
-            .rex_session_id
-            .clone()
-            .or_else(|| caller.rex_session_id.clone())
-            .ok_or_else(|| ServiceError::Invalid {
-                code: "missing_rex_seat",
-                message: "adopt requires --rex-session or ambient $REX_SESSION".into(),
-            })?;
-        let block_id = p
-            .rex_block_id
-            .clone()
-            .or_else(|| caller.rex_block_id.clone())
-            .ok_or_else(|| ServiceError::Invalid {
-                code: "missing_rex_seat",
-                message: "adopt requires --rex-block or ambient $REX_BLOCK".into(),
-            })?;
+        let block_id = target.rex_block_id.ok_or_else(|| ServiceError::Invalid {
+            code: "missing_rex_seat",
+            message: "run inside Rex or use `crest adopt --rex-session SID --rex-block BID` for an existing block".into(),
+        })?;
+        let session_id = target.rex_session_id.ok_or_else(|| {
+            ServiceError::Store(StoreError::NotFound(format!(
+                "no live Rex block `{block_id}`. Check `rex ls`."
+            )))
+        })?;
 
         let block = snapshot.find_block(&session_id, &block_id).ok_or_else(|| {
             ServiceError::Store(StoreError::NotFound(format!(
@@ -1521,7 +1535,7 @@ impl CrestService {
             .unwrap_or_else(|| "/".into());
 
         let (logical_id, supersedes, public_name) =
-            self.resolve_adopt_identity(&p, &session_id, &block_id, &home_cwd)?;
+            self.resolve_adopt_identity(&p, block, &home_cwd)?;
 
         if !is_default_rex_label(&block.label) && block.label != public_name {
             return Err(ServiceError::Invalid {
@@ -1628,10 +1642,11 @@ impl CrestService {
     fn resolve_adopt_identity(
         &self,
         p: &AdoptParams,
-        session_id: &str,
-        block_id: &str,
+        block: &BlockObservation,
         home_cwd: &str,
     ) -> Result<(Option<AgentId>, Option<IncarnationId>, String), ServiceError> {
+        let session_id = &block.session_id;
+        let block_id = &block.block_id;
         if let Some(lid) = p.logical_id {
             let existing = self.store.resolve_by_id(lid, false)?;
             let name = match &p.name {
@@ -1664,7 +1679,11 @@ impl CrestService {
             }
             return Ok((Some(cont_rec.agent_id), pred_id, cont_rec.public_name));
         }
-        let name = self.resolve_or_derive_name(p.name.clone(), home_cwd, block_id)?;
+        let preferred = p.name.clone().or_else(|| {
+            (!is_default_rex_label(&block.label) && valid_crest_name(&block.label))
+                .then(|| block.label.clone())
+        });
+        let name = self.resolve_or_derive_name(preferred, home_cwd, block_id)?;
         Ok((None, None, name))
     }
 
@@ -2696,20 +2715,16 @@ impl CrestService {
                 message: "--session-id must not be empty".into(),
             });
         }
-        let session_id = p
-            .rex_session_id
-            .or_else(|| caller.rex_session_id.clone())
-            .ok_or_else(|| ServiceError::Invalid {
-                code: "missing_rex_seat",
-                message: "session-report requires --rex-session or ambient $REX_SESSION".into(),
-            })?;
-        let block_id = p
-            .rex_block_id
-            .or_else(|| caller.rex_block_id.clone())
-            .ok_or_else(|| ServiceError::Invalid {
-                code: "missing_rex_seat",
-                message: "session-report requires --rex-block or ambient $REX_BLOCK".into(),
-            })?;
+        let mut target = caller.target_seat(p.rex_session_id, p.rex_block_id);
+        self.complete_caller_seat(&mut target);
+        let block_id = target.rex_block_id.ok_or_else(|| ServiceError::Invalid {
+            code: "missing_rex_seat",
+            message: "session-report needs --rex-block or $REX_BLOCK".into(),
+        })?;
+        let session_id = target.rex_session_id.ok_or_else(|| ServiceError::Invalid {
+            code: "missing_rex_seat",
+            message: "no session for this Rex block. Check `crest who --all` and `crest adopt --help` before reporting a native ID.".into(),
+        })?;
 
         let (rec, completed_clears) = self.store.record_native_session_if(
             &session_id,
