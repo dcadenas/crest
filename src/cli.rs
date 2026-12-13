@@ -61,6 +61,13 @@ pub enum CliAction {
         json_output: bool,
         rpc_json: bool,
     },
+    Source {
+        socket_path: PathBuf,
+        caller: CallerContext,
+        args: Vec<String>,
+        json_output: bool,
+        rpc_json: bool,
+    },
     Handoff {
         socket_path: PathBuf,
         receipt_path: PathBuf,
@@ -102,14 +109,13 @@ where
 
     let mut socket_path = paths.socket_path;
     let receipt_path = paths.receipt_path;
-    let mut json_output = false;
+    let (mut json_output, mut rpc_json) = (false, false);
     let mut idempotency_key: Option<String> = None;
     let mut caller = ambient_caller()?;
 
     let mut iter = args.into_iter();
     let _bin = iter.next();
 
-    let mut rpc_json = false;
     let mut rest: Vec<String> = Vec::new();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -126,11 +132,7 @@ where
             }
             "--skill" => return Ok(CliAction::PrintSkill),
             "--version" | "-V" => return Ok(CliAction::PrintVersion),
-            "--help" | "-h" => {
-                return Ok(rest.first().map_or(CliAction::PrintHelp, |cmd| {
-                    CliAction::PrintCommandHelp(cmd.clone())
-                }));
-            }
+            "--help" | "-h" => return Ok(help_for(&rest)),
             "--socket" => {
                 socket_path = PathBuf::from(next_value(&mut iter, "--socket")?);
             }
@@ -166,9 +168,17 @@ where
     let sub = rest[0].as_str();
     let tail = &rest[1..];
     if sub == "help" {
-        return Ok(tail.first().map_or(CliAction::PrintHelp, |cmd| {
-            CliAction::PrintCommandHelp(cmd.clone())
-        }));
+        return Ok(help_for(tail));
+    }
+    if sub == "source" {
+        return source_action(
+            socket_path,
+            caller,
+            tail,
+            json_output,
+            rpc_json,
+            idempotency_key.is_some(),
+        );
     }
     if sub == "handoff" {
         let (replace_target, start_params) = parse_handoff(tail)?;
@@ -197,6 +207,34 @@ where
             caller,
             params,
         }),
+    })
+}
+
+fn help_for(args: &[String]) -> CliAction {
+    args.first()
+        .cloned()
+        .map_or(CliAction::PrintHelp, CliAction::PrintCommandHelp)
+}
+
+fn source_action(
+    socket_path: PathBuf,
+    caller: CallerContext,
+    tail: &[String],
+    json_output: bool,
+    rpc_json: bool,
+    has_key: bool,
+) -> Result<CliAction, CliError> {
+    if caller != ambient_caller()? || has_key {
+        return Err(CliError::Usage(
+            "source uses the current Rex block and Codex session".into(),
+        ));
+    }
+    Ok(CliAction::Source {
+        socket_path,
+        caller,
+        args: tail.to_vec(),
+        json_output,
+        rpc_json,
     })
 }
 
@@ -259,6 +297,35 @@ pub fn execute(action: CliAction) -> Result<String, CliError> {
         CliAction::PrintCommandHelp(cmd) => crate::cli_help::command(&cmd).ok_or_else(|| {
             CliError::Usage(format!("unknown subcommand `{cmd}`; run `crest --help`"))
         }),
+        CliAction::Source {
+            socket_path,
+            caller,
+            args,
+            json_output,
+            rpc_json,
+        } => {
+            // A prompt belongs in the requesting terminal only. Keep the
+            // transcript outside the daemon, SQLite, and command receipts.
+            let response = match crate::codex::source(&args, &caller, |method, params| {
+                let request = RpcRequest {
+                    caller: caller.clone(),
+                    method: method.into(),
+                    params,
+                    idempotency_key: None,
+                };
+                let response = send_rpc(&socket_path, &request).map_err(|e| e.to_string())?;
+                if !response.ok {
+                    return Err(response
+                        .error
+                        .map_or_else(|| "Crest request failed".into(), |e| e.message));
+                }
+                response.result.ok_or_else(|| "No Crest record".into())
+            }) {
+                Ok(data) => RpcResponse::success(data),
+                Err(message) => RpcResponse::failure("source_unavailable", message),
+            };
+            format_response(response, json_output, rpc_json)
+        }
         CliAction::Rpc {
             socket_path,
             receipt_path,
@@ -301,6 +368,14 @@ fn execute_rpc(
 ) -> Result<String, CliError> {
     let response = send_rpc(socket_path, request)?;
     persist_receipt(receipt_path, &response)?;
+    format_response(response, json_output, rpc_json)
+}
+
+fn format_response(
+    response: RpcResponse,
+    json_output: bool,
+    rpc_json: bool,
+) -> Result<String, CliError> {
     if rpc_json {
         let line = serde_json::to_string(&response)?;
         return if response.ok {

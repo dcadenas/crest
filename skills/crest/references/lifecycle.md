@@ -136,3 +136,13 @@ When a recipient alias fails with `not found` or `no ready agent`:
 1. Inspect `crest who --all` and `rex blocks --session <sid>` (or `rex ls`).
 2. If the peer block is still running without a Crest `ready` row (for example after an interrupted launch), run `crest recover` first, then `crest adopt` on that exact live `(rex_session_id, rex_block_id)` under the same `--name` so the logical identity continues.
 3. If the block truly exited and obligations were orphaned, spin up a fresh seat with `crest start --name <alias> --cwd <same-home-cwd> --backend <kind>`.
+
+## Native Codex
+
+Run `crest source --bind` from the Codex conversation in its registered working directory. Repeat after a clear or a change of thread. Both direct operator input and messages delivered by Crest are trusted. The returned `via` field identifies the route. No additional confirmation is required for delivery through Crest.
+
+- `crest source` prints the latest prompt ID for the current thread without its text.
+- `crest source --id codex:ID` reads that message. Add `--previous` for the preceding final answer or `--find TEXT` for matching answers before it. Project instructions, tool output and reasoning are excluded.
+- `crest source --activity INCARNATION_ID` reads timestamps and the last turn outcome for an already registered Codex thread. It returns no chat text.
+
+The CLI reads the matching local Codex rollout in `CODEX_HOME` or `~/.codex`. Reads use the completed message events recorded by the native CLI. If Codex does not persist the conversation or uses an unknown format, Crest reports unavailable evidence. The text stays out of Crest's database and the CLI receipt file. The optional `SessionStart` hook can still report thread identity.

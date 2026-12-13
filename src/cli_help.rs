@@ -146,6 +146,22 @@ const COMMANDS: &[CommandHelp] = &[
         notes: &[],
     },
     CommandHelp {
+        name: "source",
+        group: "Identity and lifecycle",
+        summary: "Locate the current native Codex message or read its turn activity.",
+        usage: &[
+            "source [--bind]",
+            "source --id codex:ID [--previous | --find TEXT]",
+            "source --activity INCARNATION_ID",
+        ],
+        notes: &[
+            "Run in the Codex block. --bind reports its current thread to Crest.",
+            "The default returns the latest message ID without text. --id returns the original input.",
+            "--previous includes the previous final answer. --find includes earlier answers with TEXT.",
+            "--activity reports timestamps and turn state only. It never includes chat text.",
+        ],
+    },
+    CommandHelp {
         name: "adopt",
         group: "Identity and lifecycle",
         summary: "Bind the current Rex block to a Crest identity without launching anything.",

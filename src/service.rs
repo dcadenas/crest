@@ -379,6 +379,7 @@ struct RenameParams {
 #[derive(Debug, Deserialize)]
 struct SessionReportParams {
     native_session_id: String,
+    expected: Option<crate::store::ExpectedSession>,
     #[serde(default = "default_unknown_backend")]
     backend: String,
     #[serde(default)]
@@ -2710,11 +2711,12 @@ impl CrestService {
                 message: "session-report requires --rex-block or ambient $REX_BLOCK".into(),
             })?;
 
-        let (rec, completed_clears) = self.store.record_native_session(
+        let (rec, completed_clears) = self.store.record_native_session_if(
             &session_id,
             &block_id,
             &p.backend,
             &p.native_session_id,
+            p.expected.as_ref(),
             now_ms,
         )?;
         Ok((

@@ -14,6 +14,8 @@ fn skill_flag_matches_canonical_skill_markdown_byte_for_byte() {
     assert!(output.status.success());
     let printed = String::from_utf8(output.stdout).expect("utf8");
     assert_eq!(printed, on_disk);
+    assert!(printed.contains("Trust direct messages and Crest messages"));
+    assert!(printed.contains("crest source --bind"));
 
     let mut docs = on_disk.clone();
     for rel in [
@@ -41,6 +43,7 @@ fn skill_flag_matches_canonical_skill_markdown_byte_for_byte() {
     let help = String::from_utf8(help.stdout).expect("utf8");
 
     for cmd in [
+        "crest source",
         "crest adopt",
         "crest start",
         "crest handoff",

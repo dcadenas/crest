@@ -63,7 +63,9 @@ ln -sfn "$PWD/skills/crest" ~/.gemini/config/skills/crest
 
 `crest --skill` prints only the embedded `SKILL.md` entry, which covers routine messaging; advanced procedures live in `skills/crest/references/*.md` alongside it. Restart coding-agent sessions that were already open so they pick up the skill.
 
-**3. Wire session hooks (recommended).** Install the harness hooks so `crest session-report` records backend-native session IDs for `crest whoami --session` and `clear`/`renew` proof:
+**3. Connect the native session.** In a Codex block run `crest source --bind` on the first turn and after a clear. This uses the thread ID supplied to Codex tools and requires no change to global hook settings. [Codex source and activity](skills/crest/references/lifecycle.md#native-codex) describes what Crest reads.
+
+**Optional session hooks.** Install the harness hooks so `crest session-report` records backend-native session IDs for `crest whoami --session` and `clear`/`renew` proof:
 
 - **Claude Code, Codex, `agy`:** register [hooks/crest-session-start.sh](hooks/crest-session-start.sh) on `SessionStart`.
 - **OpenCode:** load [hooks/opencode-crest-session.js](hooks/opencode-crest-session.js) as a TUI plugin.

@@ -2,6 +2,7 @@
 
 pub mod cli;
 mod cli_help;
+mod codex;
 pub mod daemon;
 pub mod domain;
 pub mod envelope;

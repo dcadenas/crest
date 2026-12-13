@@ -86,6 +86,14 @@ pub enum IdempotencyCheck {
     RetryAllowed,
 }
 
+/// A client that inspected a Rex seat before reporting a session can bind
+/// only the incarnation and thread it actually observed there.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ExpectedSession {
+    pub incarnation_id: IncarnationId,
+    pub native_session_id: Option<String>,
+}
+
 /// Durable agent summary joined with its latest incarnation if present.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecord {
@@ -1309,21 +1317,53 @@ impl Store {
         native_session_id: &str,
         now_ms: i64,
     ) -> Result<(AgentRecord, Vec<ClearId>), StoreError> {
+        self.record_native_session_if(
+            rex_session_id,
+            rex_block_id,
+            backend_kind,
+            native_session_id,
+            None,
+            now_ms,
+        )
+    }
+
+    pub(crate) fn record_native_session_if(
+        &mut self,
+        rex_session_id: &str,
+        rex_block_id: &str,
+        backend_kind: &str,
+        native_session_id: &str,
+        expected: Option<&ExpectedSession>,
+        now_ms: i64,
+    ) -> Result<(AgentRecord, Vec<ClearId>), StoreError> {
         let tx = self.conn.transaction()?;
-        let row: Option<(AgentId, IncarnationId)> = tx
+        let row: Option<(AgentId, IncarnationId, Option<String>)> = tx
             .query_row(
-                "SELECT agent_id, id
+                "SELECT agent_id, id, native_session_id
                  FROM incarnations
                  WHERE rex_session_id = ?1 AND rex_block_id = ?2 AND state IN ('starting', 'ready')",
                 params![rex_session_id, rex_block_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((agent_id, inc_id)) = row else {
+        let Some((agent_id, inc_id, current_thread)) = row else {
             return Err(StoreError::NotFound(format!(
                 "no live Crest agent bound to Rex block ({rex_session_id}, {rex_block_id}); run `crest adopt` from that block first"
             )));
         };
+
+        if let Some(expected) = expected
+            && (inc_id != expected.incarnation_id
+                || (expected.native_session_id != current_thread
+                    && current_thread.as_deref() != Some(native_session_id)))
+        {
+            return Err(StoreError::Conflict {
+                code: "session_changed",
+                message:
+                    "Rex block changed during session registration. Retry in the current thread"
+                        .into(),
+            });
+        }
 
         let other: Option<AgentId> = tx
             .query_row(
@@ -4755,6 +4795,56 @@ mod tests {
             .reconcile_with_snapshot(&RexSnapshot::default(), 500)
             .expect("reconcile again");
         assert_eq!(store.list_notices(10).expect("notices").len(), 2);
+    }
+
+    #[test]
+    fn delayed_session_report_cannot_mutate_reused_rex_block_or_rotated_thread() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("crest.sqlite3")).unwrap();
+        let mut adopt = |name, at| {
+            let launch = store
+                .declare_launch(basic_launch(
+                    "adopt",
+                    name,
+                    "/tmp/proj",
+                    "s",
+                    "b",
+                    "codex",
+                    at,
+                ))
+                .unwrap();
+            store.commit_launch_ready(launch, "b", at + 1).unwrap();
+            let rec = store.resolve_ready_by_name(name).unwrap();
+            if name == "first" {
+                store.retire_soft(&rec, at + 2).unwrap();
+            }
+            ExpectedSession {
+                incarnation_id: rec.incarnation_id.unwrap(),
+                native_session_id: None,
+            }
+        };
+        let old = adopt("first", 100);
+        let live = adopt("second", 200);
+        let mut report = |thread, expected| {
+            store.record_native_session_if("s", "b", "codex", thread, Some(expected), 300)
+        };
+        assert_eq!(report("old", &old).unwrap_err().code(), "session_changed");
+        report("current", &live).unwrap();
+        report("current", &live).unwrap();
+        assert_eq!(
+            report("raced", &live).unwrap_err().code(),
+            "session_changed"
+        );
+        let rec = store.resolve_ready_by_name("second").unwrap();
+        assert_eq!(rec.native_session_id.as_deref(), Some("current"));
+        let previous = ExpectedSession {
+            incarnation_id: live.incarnation_id,
+            native_session_id: rec.native_session_id,
+        };
+        let (rotated, _) = store
+            .record_native_session_if("s", "b", "codex", "next", Some(&previous), 400)
+            .unwrap();
+        assert_eq!(rotated.native_session_id.as_deref(), Some("next"));
     }
 
     #[test]

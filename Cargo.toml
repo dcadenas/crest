@@ -33,6 +33,8 @@ name = "crestd"
 path = "src/bin/crestd.rs"
 
 [dependencies]
+jiff = { version = "0.2.37", default-features = false, features = ["std"] }
+uuid = { version = "1.26.1", default-features = false }
 libc = "0.2.175"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
