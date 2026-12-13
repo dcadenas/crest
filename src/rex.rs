@@ -446,7 +446,7 @@ impl RexConnection {
                     };
 
                     if creator_name == REX_TERMINAL_CREATOR {
-                        self.populate_terminal_details(&mut obs);
+                        self.populate_terminal_details(&mut obs)?;
                     }
                     blocks.push(obs);
                 }
@@ -459,24 +459,22 @@ impl RexConnection {
         Ok(RexSnapshot { sessions, blocks })
     }
 
-    fn populate_terminal_details(&mut self, obs: &mut BlockObservation) {
-        if let Ok(proc_val) = self.block_method(&obs.session_id, &obs.block_id, "process") {
-            obs.exited = proc_val
-                .get("last_exit")
-                .is_some_and(|v| !v.is_null() && v.is_object());
-            if let Some(fg) = proc_val.get("foreground").and_then(Value::as_object) {
-                obs.foreground_pid = fg.get("pid").and_then(Value::as_i64);
-                obs.foreground_name = fg
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                obs.cwd = fg.get("cwd").and_then(Value::as_str).map(normalize_cwd);
-            }
-            if obs.cwd.is_none()
-                && let Some(child) = proc_val.get("child").and_then(Value::as_object)
-            {
-                obs.cwd = child.get("cwd").and_then(Value::as_str).map(normalize_cwd);
-            }
+    fn populate_terminal_details(&mut self, obs: &mut BlockObservation) -> Result<(), RexError> {
+        // A retained terminal can outlive its process. Never reconcile a partial snapshot.
+        let proc_val = self.block_method(&obs.session_id, &obs.block_id, "process")?;
+        obs.exited = terminal_exited(&proc_val)?;
+        if let Some(fg) = proc_val.get("foreground").and_then(Value::as_object) {
+            obs.foreground_pid = fg.get("pid").and_then(Value::as_i64);
+            obs.foreground_name = fg
+                .get("name")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            obs.cwd = fg.get("cwd").and_then(Value::as_str).map(normalize_cwd);
+        }
+        if obs.cwd.is_none()
+            && let Some(child) = proc_val.get("child").and_then(Value::as_object)
+        {
+            obs.cwd = child.get("cwd").and_then(Value::as_str).map(normalize_cwd);
         }
         if obs.cwd.is_none()
             && let Ok(pwd_val) = self.block_method(&obs.session_id, &obs.block_id, "pwd")
@@ -488,6 +486,7 @@ impl RexConnection {
         {
             obs.osc_status = parse_root_program_status(&status_val);
         }
+        Ok(())
     }
 
     /// Invoke a `com.superlogical.terminal` block method with empty args.
@@ -651,7 +650,7 @@ impl RexConnection {
             .as_str()
             .or_else(|| process["child"]["cwd"].as_str())
             .map(normalize_cwd);
-        if !process["last_exit"].is_null() || cwd.as_deref() != Some(&guard.cwd) {
+        if terminal_exited(&process).map_err(read_failed)? || cwd.as_deref() != Some(&guard.cwd) {
             return Err(RetireGuard::refused(
                 "the program exited or its working directory is unverified",
             ));
@@ -765,12 +764,12 @@ impl RexConnection {
         block_id: &str,
     ) -> Result<Option<PromptInjectionResult>, RexError> {
         self.ensure_attached(session_id)?;
+        // Even a conflicting second root cannot override an explicit modal.
         if let Ok(status_val) = self.block_method(session_id, block_id, "program_status")
-            && let Some(status) = parse_root_program_status(&status_val)
-            && status.state == OscState::Blocked
+            && let Some(blocked) = root_records(&status_val).find(|r| r["state"] == "blocked")
         {
             return Ok(Some(PromptInjectionResult::HeldInteractiveBlocked {
-                kind: status.kind,
+                kind: OscBlockedKind::from_rex(blocked["kind"].as_str()),
             }));
         }
         Ok(None)
@@ -1061,16 +1060,7 @@ fn event_proves_activity(ev: &RexEvent, session_id: &str, block_id: &str) -> boo
     let Some(data) = block_ev.get("payload") else {
         return false;
     };
-    let record_id = data
-        .get("id")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            data.get("record")
-                .and_then(|r| r.get("id"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("");
-    if !record_id.is_empty() {
+    if !has_root_id(data) || !has_root_id(&data["record"]) {
         return false;
     }
     let state = data
@@ -1081,15 +1071,37 @@ fn event_proves_activity(ev: &RexEvent, session_id: &str, block_id: &str) -> boo
     matches!(state, Some(OscState::Working | OscState::Blocked))
 }
 
-/// Extract the root OSC 7501 record from a `program_status` block method response.
+fn terminal_exited(process: &Value) -> Result<bool, RexError> {
+    match process.get("last_exit") {
+        Some(Value::Null) => Ok(false),
+        Some(Value::Object(_)) => Ok(true),
+        _ => Err(RexError::Malformed(
+            "process missing or invalid last_exit".into(),
+        )),
+    }
+}
+
+// Rex omits the root ID or sends the empty string. A non-string ID is neither.
+fn has_root_id(record: &Value) -> bool {
+    record.is_object() && record.get("id").is_none_or(|id| id == "")
+}
+
+fn root_records(status: &Value) -> impl Iterator<Item = &Value> {
+    status["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| has_root_id(r))
+}
+
+/// Extract the unique root OSC 7501 record from a `program_status` block method response.
 #[must_use]
 pub fn parse_root_program_status(val: &Value) -> Option<OscStatusObservation> {
-    let records = val.get("records").and_then(Value::as_array)?;
-    let root = records.iter().find(|rec| {
-        rec.get("id")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-    })?;
+    let mut records = root_records(val);
+    let root = records.next()?;
+    if records.next().is_some() {
+        return None;
+    }
     let state = OscState::from_rex(root.get("state").and_then(Value::as_str)?)?;
     let kind = if state == OscState::Blocked {
         OscBlockedKind::from_rex(root.get("kind").and_then(Value::as_str))
@@ -1186,6 +1198,28 @@ fn read_next_json_allow_timeout(ws: &mut WebSocket<UnixStream>) -> Result<Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_root_event_can_confirm_activity() {
+        let proves_activity = |data: Value| {
+            let event = RexEvent {
+                event_type: "session_event".into(),
+                payload: json!({"session_id":"s","event":{"type":"block_event","payload":{
+                    "block_id":"b","name":"program_status_changed","payload":data
+                }}}),
+            };
+            event_proves_activity(&event, "s", "b")
+        };
+        assert!(proves_activity(json!({"record":{"state":"working"}})));
+        for id in [json!(7), json!(null), json!("child")] {
+            assert!(!proves_activity(
+                json!({"id":id,"record":{"state":"working"}})
+            ));
+            assert!(!proves_activity(
+                json!({"id":"","record":{"id":id,"state":"blocked"}})
+            ));
+        }
+    }
 
     #[test]
     fn normalizes_file_urls_and_parses_root_osc_status() {

@@ -24,6 +24,7 @@ pub struct FakeBlock {
     pub placement: String,
     pub osc_state: String,
     pub osc_kind: Option<String>,
+    replies: HashMap<String, Option<Value>>,
     pub auto_work_on_enter: bool,
     pub exited: bool,
     pub pastes: Vec<String>,
@@ -139,6 +140,7 @@ impl FakeRexServer {
                 placement: "placed".into(),
                 osc_state: "idle".into(),
                 osc_kind: None,
+                replies: HashMap::new(),
                 auto_work_on_enter: true,
                 exited: false,
                 pastes: Vec::new(),
@@ -153,6 +155,16 @@ impl FakeRexServer {
         let block = g.blocks.get_mut(block_id).unwrap();
         label.clone_into(&mut block.label);
         cwd.clone_into(&mut block.cwd);
+    }
+
+    /// Override a terminal RPC. None simulates a rejected call.
+    pub fn set_reply(&self, block: &str, method: &str, result: Option<Value>) {
+        let mut g = self.inner.lock().expect("lock");
+        g.blocks
+            .get_mut(block)
+            .unwrap()
+            .replies
+            .insert(method.to_owned(), result);
     }
 
     pub fn set_block_delay(&self, block_id: &str, delay_ms: u64) {
@@ -513,6 +525,7 @@ fn handle_spawn_block(
             placement: placement.into(),
             osc_state: spawn_osc_state,
             osc_kind: None,
+            replies: HashMap::new(),
             auto_work_on_enter: true,
             exited: false,
             pastes: Vec::new(),
@@ -542,6 +555,12 @@ fn handle_block_method(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> Dis
     let Some(b) = g.blocks.get(blk) else {
         return DispatchOutcome::err("not_found", 404, format!("no block {blk}"));
     };
+    if let Some(reply) = b.replies.get(b_method) {
+        return match reply {
+            Some(data) => DispatchOutcome::ok(data.clone()),
+            None => DispatchOutcome::err("unavailable", 503, format!("{b_method} unavailable")),
+        };
+    }
     match b_method {
         "process" => {
             let last_exit = if b.exited {

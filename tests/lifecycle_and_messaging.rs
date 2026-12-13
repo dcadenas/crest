@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::tempdir;
 
 use support::{DaemonProcess, FakeRexServer, run_crest};
@@ -2363,17 +2363,98 @@ fn guarded_close_keeps_an_unverified_or_busy_incarnation_ready() {
         rex.set_osc_status("b", state, None, false);
         refuse();
     }
-    rex.set_osc_status("b", "idle", None, false);
+    for records in [
+        json!([{"id":7,"state":"idle"},{"state":"working"}]),
+        json!([{"id":null,"state":"done"}]),
+        json!([{"state":"done"},{"id":"","state":"blocked"}]),
+    ] {
+        rex.set_reply("b", "program_status", Some(json!({"records":records})));
+        refuse();
+    }
+    rex.set_reply(
+        "b",
+        "program_status",
+        Some(json!({"records":[{"id":"","state":"idle"}]})),
+    );
     rex.set_seat("b", "other", "/tmp/work");
     refuse();
     rex.set_seat("b", "worker", "/tmp/elsewhere");
     refuse();
     rex.set_seat("b", "worker", "/tmp/work");
+    let foreground = json!({"cwd":"/tmp/work"});
+    rex.set_reply("b", "process", Some(json!({"foreground":foreground})));
+    refuse();
+    rex.set_reply(
+        "b",
+        "process",
+        Some(json!({"last_exit":null,"foreground":foreground})),
+    );
     assert_eq!(
         run_json(&daemon, &[], &close)["result"]["closed_block"],
         true
     );
     assert!(!rex.block_exists("b"));
+}
+
+#[test]
+fn conflicting_roots_cannot_clear_a_modal_hold() {
+    let dir = tempdir().unwrap();
+    let (rex, daemon, _) = setup_renew_coord_worker(&dir);
+    rex.set_reply(
+        "block:worker",
+        "program_status",
+        Some(json!({"records":[
+            {"state":"idle"}, {"id":"","state":"blocked","kind":"permission"}
+        ]})),
+    );
+    let tell = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:coord")],
+        &["tell", "worker", "--body", "wait"],
+    );
+    assert_eq!(tell["outcome"], "queued");
+    assert_eq!(tell["hold_reason"], "interactive_blocked");
+    assert_eq!(rex.pastes("block:worker"), Vec::<String>::new());
+}
+
+#[test]
+fn unreadable_process_neither_proves_liveness_nor_loses_the_owner() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&socket);
+    rex.add_session("s", "main");
+    rex.add_block("s", "b", "worker", "/tmp/work");
+    let daemon = DaemonProcess::spawn(dir.path(), &socket, 40, 100, None, None);
+    daemon.wait_socket_ready();
+    let worker = run_json(
+        &daemon,
+        &[("REX_BLOCK", "b")],
+        &["adopt", "--name", "worker"],
+    );
+    let report = || run_json(&daemon, &[], &["report", "--live"]);
+    let live = json!({"cwd":"/tmp/work","pid":123});
+    for reply in [
+        None,
+        Some(json!({"foreground":live})),
+        Some(json!({"last_exit":false,"foreground":live})),
+    ] {
+        rex.set_reply("b", "process", reply);
+        let unknown = report();
+        assert_eq!(unknown["rex_observed"], false);
+        let inc = &unknown["agents"][0]["incarnations"][0];
+        assert_eq!(inc["state"], "ready");
+        assert!(inc["live_block"].is_null());
+    }
+    rex.set_reply(
+        "b",
+        "process",
+        Some(json!({"last_exit":null,"foreground":live})),
+    );
+    let restored = report();
+    assert_eq!(restored["rex_observed"], true);
+    let inc = &restored["agents"][0]["incarnations"][0];
+    assert_eq!(inc["incarnation_id"], worker["incarnation_id"]);
+    assert_eq!(inc["live_block"]["block_id"], "b");
 }
 
 #[test]
