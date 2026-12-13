@@ -3515,7 +3515,7 @@ impl CrestService {
         self.resolve_optional_caller(caller)?
             .ok_or_else(|| ServiceError::Invalid {
                 code: "caller_unknown",
-                message: "cannot identify caller; run inside an adopted/started Rex block or pass --sender-id / --session".into(),
+                message: "Cannot identify the caller. Check `crest who --all`. For an existing identity use --sender-id or --session. For an unregistered block see `crest adopt --help`.".into(),
             })
     }
 

@@ -1,8 +1,9 @@
 //! Automatic registration is scoped to Rex sessions dedicated to agents.
 //! A native harness hook can add a thread ID, but is never required for binding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use super::{
     AdoptParams, CrestService, PreparedAdopt, RpcRequest, ServiceError, SessionReportParams,
@@ -18,7 +19,24 @@ impl CrestService {
         if sessions.is_empty() {
             return false;
         }
+        // A registered sender can address a just-launched peer before the
+        // next periodic observation. Do not refresh a known or retired name.
+        let lookup = match req.method.as_str() {
+            "ask" | "tell" => req.params["recipient"].as_str(),
+            "who" if req.params["resolve"] == true => req.params["name"].as_str(),
+            _ => None,
+        };
+        if let Some(name) = lookup
+            && self.store.unclaimed(name, None).unwrap_or(false)
+        {
+            return true;
+        }
         let target = match req.method.as_str() {
+            "who" if !Self::who_needs_snapshot(&req.params) => {
+                return req.params["rex_block_id"]
+                    .as_str()
+                    .is_some_and(|bid| matches!(self.store.rex_session_for_block(bid), Ok(None)));
+            }
             "session_report" => {
                 let Ok(p) = parse_params::<SessionReportParams>(&req.params) else {
                     return false;
@@ -66,7 +84,7 @@ impl CrestService {
             if !sessions.contains(&block.session_id)
                 || counts.get(&block.label) != Some(&1)
                 || !is_agent_terminal(block)
-                || !self.store.unclaimed_block(&block.block_id, &block.label)?
+                || !self.store.unclaimed(&block.label, Some(&block.block_id))?
             {
                 continue;
             }
@@ -111,20 +129,21 @@ fn is_agent_terminal(block: &BlockObservation) -> bool {
     else {
         return false;
     };
-    !matches!(
-        program.trim_start_matches('-'),
-        "" | "login"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "ash"
-            | "dash"
-            | "csh"
-            | "tcsh"
-            | "ksh"
-            | "nu"
-            | "pwsh"
-            | "crestd"
-    )
+    let name = program.trim_start_matches('-');
+    !matches!(name, "" | "login" | "crestd") && !SHELLS.contains(name)
 }
+
+// Custom labels in a selected session are the operator's declaration of
+// intent. Also avoid registering a prompt while waiting for a shell exec.
+// Use whole program names: an arbitrary client can itself end in "sh".
+static SHELLS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    let system = std::fs::read_to_string("/etc/shells").unwrap_or_default();
+    let user = std::env::var("SHELL").unwrap_or_default();
+    let common = "sh bash zsh fish ash dash csh tcsh ksh ksh93 mksh pdksh yash osh xonsh elvish nu pwsh powershell";
+    common
+        .split_whitespace()
+        .chain(system.lines().map(str::trim).filter(|s| s.starts_with('/')))
+        .chain([user.as_str()])
+        .filter_map(|s| Path::new(s).file_name()?.to_str().map(str::to_owned))
+        .collect()
+});

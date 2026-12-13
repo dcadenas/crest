@@ -179,3 +179,113 @@ fn startup_registers_an_existing_agent_without_an_incoming_rpc() {
     }
     panic!("no registration at startup");
 }
+
+#[test]
+fn existing_sender_can_reach_a_new_named_recipient_before_the_next_tick() {
+    let dir = tempdir().unwrap();
+    let rex = FakeRexServer::start(&dir.path().join("rex.sock"));
+    rex.add_session(SCOPE, "agents");
+    terminal(&rex, SCOPE, "block:existing", "lead", direct("custom"));
+    let enabled = daemon(dir.path());
+    assert_eq!(
+        crest(&enabled, Some("block:existing"), &["whoami"])["public_name"],
+        "lead"
+    );
+    terminal(&rex, SCOPE, "block:new", "peer", direct("new-client"));
+    let args = [
+        "--idempotency-key",
+        "one",
+        "tell",
+        "peer",
+        "--body",
+        "one update",
+    ];
+    let receipt = crest(&enabled, Some("block:existing"), &args);
+    assert_eq!(receipt["outcome"], "accepted");
+    assert_eq!(crest(&enabled, Some("block:existing"), &args), receipt);
+    assert_eq!(rex.pastes("block:new").len(), 1);
+    terminal(&rex, SCOPE, "block:lookup", "checker", direct("client"));
+    let check = crest(&enabled, None, &["who", "--rex-block", "block:lookup"]);
+    assert_eq!(check["public_name"], "checker");
+}
+
+#[test]
+fn first_adoption_receipt_is_replayable_from_the_same_block() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&socket);
+    rex.add_session(SCOPE, "agents");
+    terminal(&rex, SCOPE, "block:first", "dev", direct("client"));
+    let plain = DaemonProcess::spawn(dir.path(), &socket, 50, 150, None, None);
+    plain.wait_socket_ready();
+    let args = ["--idempotency-key", "adopt-first", "adopt"];
+    let first = crest(&plain, Some("block:first"), &args);
+    let repeat = crest(&plain, Some("block:first"), &args);
+    assert_eq!(first, repeat);
+    let (ok, _, err) = run_crest(
+        &plain,
+        &[("REX_BLOCK", "block:first")],
+        &[
+            "--idempotency-key",
+            "adopt-first",
+            "adopt",
+            "--rex-session",
+            OTHER,
+        ],
+    );
+    assert!(!ok && err.contains("idempotency_conflict"), "{err}");
+}
+
+#[test]
+fn a_label_on_a_system_shell_does_not_make_it_an_agent() {
+    let dir = tempdir().unwrap();
+    let rex = FakeRexServer::start(&dir.path().join("rex.sock"));
+    rex.add_session(SCOPE, "agents");
+    for (i, program) in [
+        "mksh",
+        "/opt/bin/elvish",
+        "xonsh",
+        "yash",
+        "-ksh",
+        "bash",
+        "/bin/sh",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("block:{program}");
+        let label = format!("lead{i}");
+        terminal(&rex, SCOPE, &id, &label, direct(program));
+    }
+    let enabled = daemon(dir.path());
+    assert_eq!(crest(&enabled, None, &["who"])["agents"], json!([]));
+    // A shell-like suffix alone says nothing about an agent.
+    terminal(&rex, SCOPE, "block:agent", "writer", direct("crush"));
+    assert_eq!(
+        crest(&enabled, None, &["who", "writer", "--resolve"])["public_name"],
+        "writer"
+    );
+}
+
+#[test]
+fn an_old_alias_is_reserved_even_after_rename() {
+    let dir = tempdir().unwrap();
+    let rex = FakeRexServer::start(&dir.path().join("rex.sock"));
+    rex.add_session(SCOPE, "agents");
+    terminal(&rex, SCOPE, "block:old", "reader", direct("custom"));
+    let enabled = daemon(dir.path());
+    let first = crest(&enabled, Some("block:old"), &["whoami"]);
+    crest(&enabled, None, &["rename", "reader", "--name", "reader-v2"]);
+    terminal(&rex, SCOPE, "block:other", "reader", direct("custom"));
+    let observed = crest(&enabled, None, &["who"]);
+    assert_eq!(observed["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(observed["agents"][0]["agent_id"], first["agent_id"]);
+    assert_eq!(observed["agents"][0]["public_name"], "reader-v2");
+    let (ok, _, _) = run_crest(
+        &enabled,
+        &[],
+        &["tell", "reader", "--from-operator", "--body", "test"],
+    );
+    assert!(!ok);
+    assert_eq!(rex.pastes("block:other").len(), 0);
+}

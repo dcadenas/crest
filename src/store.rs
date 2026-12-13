@@ -799,11 +799,23 @@ impl Store {
     }
 
     /// Automatic registration never continues an old identity or reverses a retirement.
-    pub(crate) fn unclaimed_block(&self, block: &str, name: &str) -> Result<bool, StoreError> {
+    pub(crate) fn unclaimed(&self, name: &str, block: Option<&str>) -> Result<bool, StoreError> {
+        // The current agent row loses the previous name on rename or explicit
+        // logical-ID continuation. Launch and rename intents retain those names.
         Ok(self.conn.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM agents WHERE public_name = ?1)
-                AND NOT EXISTS(SELECT 1 FROM incarnations
-                               WHERE rex_block_id = ?2 OR pending_rename_name = ?1)",
+            "SELECT NOT EXISTS(
+                SELECT 1 FROM agents WHERE public_name = ?1
+                UNION ALL
+                SELECT 1 FROM incarnations WHERE rex_block_id = ?2 OR pending_rename_name = ?1
+                UNION ALL
+                SELECT 1 FROM operations
+                WHERE kind IN ('adopt', 'start', 'handoff', 'rename') AND
+                      CASE WHEN json_valid(intent_json) THEN
+                        ?1 IN (json_extract(intent_json, '$.public_name'),
+                               json_extract(intent_json, '$.from'),
+                               json_extract(intent_json, '$.to'))
+                      END
+            )",
             params![name, block],
             |r| r.get(0),
         )?)

@@ -430,7 +430,12 @@ impl DaemonState {
 
     fn handle_registered_request(&mut self, client_id: u64, mut req: RpcRequest) {
         let now_ms = Store::now_ms();
-        self.service.complete_caller_seat(&mut req.caller);
+        // First adoption creates the missing block mapping. Fingerprint what
+        // the caller actually supplied both before and after that write.
+        // Adoption resolves its target from the live snapshot in either case.
+        if req.method != "adopt" {
+            self.service.complete_caller_seat(&mut req.caller);
+        }
         if let Some(idem_res) = self.service.begin_idempotency(&req, now_ms) {
             let response = match idem_res {
                 Ok(value) => RpcResponse::success(value),
