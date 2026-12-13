@@ -289,3 +289,129 @@ fn an_old_alias_is_reserved_even_after_rename() {
     assert!(!ok);
     assert_eq!(rex.pastes("block:other").len(), 0);
 }
+
+#[test]
+fn older_receipts_with_an_inferred_session_replay_only_for_the_original_seat() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&socket);
+    rex.add_session(SCOPE, "agents");
+    terminal(&rex, SCOPE, "block:lead", "lead", direct("client"));
+    terminal(&rex, SCOPE, "block:peer", "review", direct("client"));
+    let plain = DaemonProcess::spawn(dir.path(), &socket, 50, 150, None, None);
+    plain.wait_socket_ready();
+    crest(&plain, Some("block:lead"), &["adopt"]);
+    let args = [
+        "--idempotency-key",
+        "peer",
+        "adopt",
+        "--rex-block",
+        "block:peer",
+    ];
+    // Older daemons recorded the inferred session alongside the supplied block.
+    let (ok, out, err) = run_crest(
+        &plain,
+        &[("REX_BLOCK", "block:lead"), ("REX_SESSION", SCOPE)],
+        &args,
+    );
+    assert!(ok, "{err}");
+    let receipt: Value = serde_json::from_str(&out).unwrap();
+    drop(plain);
+    let restarted = daemon(dir.path());
+    assert_eq!(crest(&restarted, Some("block:lead"), &args), receipt);
+    for other in [
+        &[("REX_BLOCK", "block:lead"), ("REX_SESSION", OTHER)][..],
+        &[("REX_BLOCK", "block:peer")],
+    ] {
+        let (ok, _, err) = run_crest(&restarted, other, &args);
+        assert!(!ok && err.contains("idempotency_conflict"), "{err}");
+    }
+}
+
+#[test]
+fn operator_receipt_survives_later_registration_without_a_second_scheduled_message() {
+    let dir = tempdir().unwrap();
+    let rex = FakeRexServer::start(&dir.path().join("rex.sock"));
+    rex.add_session(SCOPE, "agents");
+    terminal(&rex, SCOPE, "block:known", "known", direct("model"));
+    let enabled = daemon(dir.path());
+    crest(&enabled, Some("block:known"), &["whoami"]);
+    terminal(&rex, SCOPE, "block:new", "new", direct("model"));
+    let args = [
+        "--idempotency-key",
+        "one",
+        "tell",
+        "known",
+        "--from-operator",
+        "--due-in",
+        "1h",
+        "--body",
+        "test",
+    ];
+    let receipt = crest(&enabled, Some("block:new"), &args);
+    assert_eq!(
+        crest(&enabled, Some("block:new"), &["whoami"])["public_name"],
+        "new"
+    );
+    assert_eq!(crest(&enabled, Some("block:new"), &args), receipt);
+    let (ok, _, err) = run_crest(
+        &enabled,
+        &[("REX_BLOCK", "block:new")],
+        &[
+            "--idempotency-key",
+            "one",
+            "tell",
+            "known",
+            "--from-operator",
+            "--due-in",
+            "1h",
+            "--body",
+            "changed",
+        ],
+    );
+    assert!(!ok && err.contains("idempotency_conflict"), "{err}");
+    assert_eq!(receipt["hold_reason"], "scheduled");
+    let db = rusqlite::Connection::open_with_flags(
+        &enabled.db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE kind='tell' AND sender_agent_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(rex.pastes("block:known").len(), 0);
+}
+
+#[test]
+fn failed_initial_lookup_does_not_consume_the_key_or_deliver() {
+    let dir = tempdir().unwrap();
+    let rex = FakeRexServer::start(&dir.path().join("rex.sock"));
+    rex.add_session(SCOPE, "agents");
+    let enabled = daemon(dir.path());
+    assert_eq!(crest(&enabled, None, &["who"])["agents"], json!([]));
+    terminal(&rex, SCOPE, "block:new", "peer", direct("client"));
+    rex.set_reply("block:new", "process", None);
+    let args = [
+        "--idempotency-key",
+        "notify",
+        "tell",
+        "peer",
+        "--from-operator",
+        "--body",
+        "once",
+    ];
+    let (ok, _, err) = run_crest(&enabled, &[], &args);
+    assert!(!ok && err.contains("registration_unavailable"), "{err}");
+    assert_eq!(rex.pastes("block:new").len(), 0);
+    rex.set_reply("block:new", "process", Some(direct("client")));
+    let receipt = crest(&enabled, None, &args);
+    assert_eq!(receipt["outcome"], "accepted");
+    rex.set_reply("block:new", "process", None);
+    assert_eq!(crest(&enabled, None, &args), receipt);
+    assert_eq!(rex.pastes("block:new").len(), 1);
+}

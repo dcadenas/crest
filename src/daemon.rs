@@ -418,6 +418,16 @@ impl DaemonState {
             self.send_client_response(client_id, &Self::database_mismatch());
             return;
         }
+        // A retry must match the request as supplied, even if the first
+        // operation created the block mapping or Rex is now unavailable.
+        if let Some(idem_res) = self.service.begin_idempotency(&req, Store::now_ms()) {
+            let response = match idem_res {
+                Ok(value) => RpcResponse::success(value),
+                Err(err) => RpcResponse::failure(err.code(), err.to_string()),
+            };
+            self.send_client_response(client_id, &response);
+            return;
+        }
         if self
             .service
             .needs_registration_scan(&req, &self.auto_adopt_sessions)
@@ -430,20 +440,7 @@ impl DaemonState {
 
     fn handle_registered_request(&mut self, client_id: u64, mut req: RpcRequest) {
         let now_ms = Store::now_ms();
-        // First adoption creates the missing block mapping. Fingerprint what
-        // the caller actually supplied both before and after that write.
-        // Adoption resolves its target from the live snapshot in either case.
-        if req.method != "adopt" {
-            self.service.complete_caller_seat(&mut req.caller);
-        }
-        if let Some(idem_res) = self.service.begin_idempotency(&req, now_ms) {
-            let response = match idem_res {
-                Ok(value) => RpcResponse::success(value),
-                Err(err) => RpcResponse::failure(err.code(), err.to_string()),
-            };
-            self.send_client_response(client_id, &response);
-            return;
-        }
+        self.service.complete_caller_seat(&mut req.caller);
         if let Some(sync_res) = self.service.try_handle_sync(&req, now_ms) {
             self.send_client_result(client_id, &req, sync_res);
             return;
@@ -1087,11 +1084,11 @@ impl DaemonState {
             PendingJob::Registration { client_id, req } => match ev.result {
                 Ok(RexJobResult::Snapshot(_)) => self.handle_registered_request(client_id, req),
                 Err(error) => {
-                    let error = ServiceError::Rex(error);
-                    self.send_client_response(
-                        client_id,
-                        &RpcResponse::failure(error.code(), error.to_string()),
-                    );
+                    // We reserved the key but have not dispatched the request.
+                    self.send_client_result(client_id, &req, Err(ServiceError::Invalid {
+                        code: "registration_unavailable",
+                        message: format!("Crest could not check the new Rex binding. The request has not run. {error}"),
+                    }));
                 }
                 Ok(_) => unreachable!("registration expects a snapshot"),
             },

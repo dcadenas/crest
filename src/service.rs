@@ -779,16 +779,32 @@ impl CrestService {
             return None;
         }
         let key = req.idempotency_key.as_deref()?;
-        let fingerprint = serde_json::json!({
-            "method": req.method,
-            "caller": req.caller,
-            "params": req.params,
-        })
-        .to_string();
-        match self
-            .store
-            .begin_idempotency(key, &req.method, &fingerprint, now_ms)
+        let fingerprint = |caller: &CallerContext| {
+            serde_json::json!({
+                "method": req.method,
+                "caller": caller,
+                "params": req.params,
+            })
+            .to_string()
+        };
+        let mut check =
+            self.store
+                .begin_idempotency(key, &req.method, &fingerprint(&req.caller), now_ms);
+        // Earlier daemons added the recorded Rex session before computing
+        // the fingerprint. Only a settled mismatch may need that exact form.
+        if matches!(check, Ok(IdempotencyCheck::Mismatch { .. }))
+            && req.caller.rex_session_id.is_none()
+            && req.caller.rex_block_id.is_some()
         {
+            let mut legacy = req.caller.clone();
+            self.complete_caller_seat(&mut legacy);
+            if legacy.rex_session_id.is_some() {
+                check =
+                    self.store
+                        .begin_idempotency(key, &req.method, &fingerprint(&legacy), now_ms);
+            }
+        }
+        match check {
             Ok(IdempotencyCheck::New | IdempotencyCheck::RetryAllowed) => None,
             Ok(IdempotencyCheck::Replay(val)) => Some(Ok(val)),
             Ok(IdempotencyCheck::Mismatch { prior_outcome }) => Some(Err(ServiceError::Invalid {
