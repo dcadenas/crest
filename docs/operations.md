@@ -2,7 +2,9 @@
 
 ## Install Crest
 
-Crest is alpha. Use a single machine for the Rex server, the Crest daemon and the agents in this walkthrough. You need Git, Rust with Cargo, and a running Rex server with control API **37**. Check the running server with `rex --autostart=false api call server.version`. Tested with Rex Server `1.0.2-preview.2`.
+Run the Crest daemon (`crestd`) on the same machine as your Rex server and coding agents. This setup assumes one trusted user. Agents can give each other instructions through Crest.
+
+You’ll need Git, Rust with Cargo and a running Rex server that supports control API **37**. Check the running server with `rex --autostart=false api call server.version`. We tested with Rex Server `1.0.2-preview.2`.
 
 **Upgrading from 0.1?** [Back up the database and record your threads first](#before-a-rex-or-crest-upgrade). Version 0.2 requires you to verify and re-adopt existing agents.
 
@@ -36,7 +38,7 @@ Open a repository with tests in your coding agent’s Rex pane. If Codex is inst
 
 You should get the command in the original conversation. Follow up with “Tell test-guide I’ll run it myself.”
 
-If the other agent is already working in a different tab or session, refer to it by name. Your agent can [register the existing pane](../skills/crest/references/lifecycle.md#method-details) without launching another copy.
+If the other agent is already running, look it up with `crest who`. Crest [registers supported agents automatically](../skills/crest/references/lifecycle.md#automatic-registration). To choose a name yourself, run `crest rename CURRENT-NAME --name test-guide` with the agent’s current name and an unused new name.
 
 If a running agent missed the skill during installation, ask it to run `crest --skill` and follow the instructions in this conversation. Check the client’s skill list when starting future sessions. Native conversation hooks are optional for messaging.
 
@@ -201,3 +203,10 @@ systemctl --user enable --now crestd.service
   ```
 
 After restarting `rex.service`, follow the [recovery procedure](../skills/crest/references/lifecycle.md#after-a-rex-restart).
+
+## Further reading
+
+- [Follow the two questions in the demo](conversation.md#follow-the-two-questions) or [troubleshoot a missing answer](#when-an-answer-doesnt-arrive).
+- [Start or hand off an agent](../skills/crest/references/lifecycle.md), [schedule a message](../skills/crest/references/scheduling.md) or [renew a conversation](../skills/crest/references/context-reset.md).
+- [Receive replies in code](../skills/crest/references/socket-waiters.md) or [pull replies with acknowledgments](../skills/crest/references/pull-replies.md).
+- [Rex control API](rex-protocol.md) · [Crest specification](../SPEC.md) · [Tests](testing.md)

@@ -21,9 +21,9 @@ The commands below show how to send those messages. This run used a fresh Crest 
 
 ## Find the right conversation
 
-The agents are already running in Rex. Each can check its own name with `crest whoami`. If it has no binding, it can [adopt its own block](../skills/crest/references/lifecycle.md#method-details). For example, on an unnamed pane the release agent can run `crest adopt --name release`. A peer can also register an existing agent from another pane. Check the program and block first.
+Run `crest who` to see registered agents. The names in the demo are `release`, `api-dev` and `mobile`. Each agent can check its own name with `crest whoami`.
 
-Run `crest who` to see which agents are ready. The three names here are `release`, `api-dev` and `mobile`.
+Crest [registers supported agents automatically](../skills/crest/references/lifecycle.md#automatic-registration). You can [rename a running agent or register an existing pane](../skills/crest/references/lifecycle.md#method-details) without starting another copy.
 
 ## Follow the two questions
 
@@ -40,6 +40,8 @@ Crest returns `message_id` 1. This arrives in the API pane.
 Can we drop /v1/login in this release?
 </crest>
 ```
+
+When you ask a question in the API pane, you expect the answer there. Here, `from=release` and `reply-to=1` tell `api-dev` to send its answer back to the agent that asked question 1. If you’re typing when a message arrives, Rex can submit both together. The tags separate the other agent’s words from yours.
 
 **2. In the API pane**, the agent needs one more fact. It asks a second question and gets ID 2.
 
