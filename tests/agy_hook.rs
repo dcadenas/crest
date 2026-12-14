@@ -74,7 +74,7 @@ fn run_hook(mut cmd: Command, d: &DaemonProcess, block: &str, inc: Option<&str>,
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(out.stdout, b"{}\n");
-    assert!(out.stderr.is_empty());
+    assert_eq!(out.stderr, b"");
     assert_eq!(before, std::fs::read(&d.receipt_path).ok());
 }
 
