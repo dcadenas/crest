@@ -61,4 +61,20 @@ Use a disposable Rex session and Crest database with fictional tasks. Make both 
 | “Who are we waiting on?” | With one question in each direction, the agent distinguishes the answer it needs from the one it owes. |
 | [Start a new session with a task](operations.md#try-a-round-trip) | One new tab opens. Check the command in the original conversation, whether the reply arrived in the pane or through [pull delivery](../skills/crest/references/pull-replies.md). |
 
-To reproduce the [three-pane exchange](conversation.md), open all three agents first. Tell `release` that `api-dev` owns login. Tell `api-dev` the web client has moved to v2 and to check with `mobile` before retiring an endpoint. Give only `mobile` the support details for versions 8.3 and 8.4. Enter the two human prompts from the transcript in `release`, waiting for the decision before the second. Check who asked and who replied. The nested question should close first. Neither question should remain open after the update.
+## Recreate the three-pane demo
+
+Open three Rex panes in separate working directories named `release`, `api-dev` and `mobile`. Install the [Crest skill](../skills/crest/SKILL.md) for all three agents. Check the names with `crest who`. Give each agent its own brief. The prompts and an example exchange are in [the transcript](conversation.md#transcript).
+
+1. In Codex (`release`), route API questions to `api-dev`. For a status check, look at both questions involving `api-dev`.
+2. In agy (`api-dev`), assume web is on v2. Ask `mobile` before retiring an endpoint. If `mobile` needs a support date, ask `release` in a progress reply.
+3. In the `mobile` directory, save the following as `android.csv`. Tell OpenCode to check this file, ask for missing support dates in a progress reply and answer the original question once it has the date. Leave the date out of all three briefs.
+
+```csv
+app_version,login_endpoint
+8.3,/v1/login
+8.4,/v2/login
+```
+
+In `release`, enter the first prompt. Wait for the support question and enter the second prompt. Both questions should still be open. The third prompt supplies the date directly to `mobile`. Check that it creates no new obligation. The reply to `api-dev` should close the nested question first. The answer to `release` should close the other one. Check the recipients and question IDs even if the wording differs.
+
+For a separate recovery test, run the exercise with a disposable `crestd` and database. Restart only that daemon after the two progress replies. Reuse its database and keep Rex running. Both questions should still appear in `crest pending --agent api-dev` with the same IDs and an `in_progress` state.

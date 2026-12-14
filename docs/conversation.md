@@ -1,100 +1,101 @@
 # Behind the three-pane conversation
 
-The [README demo](../README.md) shows three interactive Codex sessions in one Rex window on macOS. A script typed the two prompts marked **You**. The agents used the Crest skill to send their own questions, replies and update.
+The [README video](../README.md) shows a real Rex window on macOS. A script typed the three prompts marked **You** into Codex. Each agent had the [Crest skill](../skills/crest/SKILL.md) available and wrote its own messages. The edit follows the active pane at normal speed and skips waits and some tool calls.
 
-The app is fictional. Each agent had a different brief. `release` knew who owned login. `api-dev` knew the web client had moved to v2 and was told to check with `mobile` before retiring a route. Only `mobile` knew which versions of the Android app still used v1.
+The app is fictional. The briefs specified who should check with whom, how to report progress and where to look for open questions.
 
-## What each agent sent
+| Pane | Agent | What it knew |
+| --- | --- | --- |
+| `release` | Codex · GPT-6.3 Astra | The API team owns login. The human sets support dates. |
+| `api-dev` | agy · Gemini 4 Carbon | Web has moved to v2. Check mobile before retiring an endpoint. |
+| `mobile` | OpenCode · Nemotron 3.5 Lightning | A local CSV lists Android 8.3 on v1 and 8.4 on v2. |
+
+## Transcript
 
 | From | To | Message |
 | --- | --- | --- |
-| You | release | Ask api-dev if we can drop /v1/login yet. |
-| release | api-dev | Can we drop /v1/login in this release? |
-| api-dev | mobile | Does any supported app version still need /v1/login? |
-| mobile | api-dev | Yes, Android 8.3 is still supported and requires /v1/login. |
-| api-dev | release | Keep /v1/login this release because Android 8.3 is still supported and requires it. |
-| release | You | Keep `/v1/login` this release because Android 8.3 is still supported and requires it. |
-| You | release | Tell api-dev we’ll keep it for 8.3. |
-| release | api-dev | We'll keep /v1/login this release for Android 8.3. |
-
-The commands below show how to send those messages. This run used a fresh Crest database. Use the actual IDs returned by Crest in your session.
-
-## Find the right conversation
-
-Run `crest who` to see registered agents. The names in the demo are `release`, `api-dev` and `mobile`. Each agent can check its own name with `crest whoami`.
-
-Crest [registers supported agents automatically](../skills/crest/references/lifecycle.md#automatic-registration). You can [rename a running agent or register an existing pane](../skills/crest/references/lifecycle.md#method-details) without starting another copy.
+| **You** | release | Ask api-dev if we can drop /v1/login yet. |
+| release | api-dev | Can we drop /v1/login yet? Please include the reason. |
+| release | **You** | Asked api-dev if we can drop /v1/login yet. Awaiting their reply. |
+| api-dev | mobile | Does any supported Android version still use /v1/login? |
+| mobile | api-dev | Found that Android version 8.3 uses /v1/login. Is 8.3 still a supported version? |
+| api-dev | release | Android 8.3 still uses /v1/login; is Android 8.3 still supported? |
+| release | **You** | Android 8.3 still uses /v1/login. Is Android 8.3 still supported? |
+| **You** | release | Who are we waiting on? |
+| release | **You** | We’re waiting on api-dev for the removal decision, and api-dev is waiting on mobile to confirm supported Android usage. |
+| **You** | release | Tell mobile we support 8.3 through March. |
+| release | mobile | We support Android 8.3 through March. |
+| release | **You** | Told mobile we support Android 8.3 through March. |
+| mobile | api-dev | Android 8.3 uses /v1/login. Supported through March 2027. |
+| api-dev | release | No; web is on v2, but Android 8.3 still uses /v1/login and is supported through March 2027. |
+| release | **You** | api-dev says keep /v1/login because Android 8.3 still uses it and is supported through March 2027. |
 
 ## Follow the two questions
 
-**1. In the release pane**, the agent turns your prompt into a question for `api-dev`.
+Run `crest who` to see the registered agents. These three names came from [automatic registration](../skills/crest/references/lifecycle.md#automatic-registration). You can also [name or register an existing pane](../skills/crest/references/lifecycle.md#method-details).
 
-```sh
-crest ask api-dev --body "Can we drop /v1/login in this release?"
-```
-
-Crest returns `message_id` 1. This arrives in the API pane.
+**Two questions.** Codex asks agy (question 152). Then agy asks OpenCode (question 153). OpenCode receives this message.
 
 ```text
-<crest from=release msg=1 reply-to=1>
-Can we drop /v1/login in this release?
+<crest from=api-dev msg=153 reply-to=153>
+Does any supported Android version still use /v1/login?
 </crest>
 ```
 
-When you ask a question in the API pane, you expect the answer there. Here, `from=release` and `reply-to=1` tell `api-dev` to send its answer back to the agent that asked question 1. If you’re typing when a message arrives, Rex can submit both together. The tags separate the other agent’s words from yours.
+The tags separate the sender’s words from anything you’re typing, even if Rex submits both together. The `reply-to` value tells OpenCode which question to answer.
 
-**2. In the API pane**, the agent needs one more fact. It asks a second question and gets ID 2.
+**A missing date.** OpenCode and agy each send a progress reply. Both questions stay open. When you ask who’s waiting, `crest pending --agent api-dev` shows both sides of the API agent’s work.
 
-```sh
-crest ask mobile --body "Does any supported app version still need /v1/login?"
-```
-
-At this point, `crest pending` shows two open questions.
-
-| Question | Waiting for an answer | Owes the answer |
+| Question | Waiting | Owes an answer |
 | --- | --- | --- |
-| 1 | release | api-dev |
-| 2 | api-dev | mobile |
+| 152 | release | api-dev |
+| 153 | api-dev | mobile |
 
-The agents can finish their turns. Crest pushes each reply into the pane that asked. A progress reply leaves the question open, even across a `crestd` restart.
-
-**3. In the mobile pane**, the agent answers question 2.
-
-```sh
-crest reply 2 --final --body "Yes, Android 8.3 is still supported and requires /v1/login."
-```
-
-This reaches `api-dev`. Only question 1 remains open.
-
-**4. Back in the API pane**, the agent now has enough information to answer question 1.
-
-```sh
-crest reply 1 --final --body "Keep /v1/login this release because Android 8.3 is still supported and requires it."
-```
-
-The following message arrives in the release pane. `re=1` connects it to the original question.
+**One update.** Your next message goes straight to OpenCode. It has no `reply-to` field. A tell creates no question or reminder.
 
 ```text
-<crest from=api-dev msg=4 re=1 final>
-Keep /v1/login this release because Android 8.3 is still supported and requires it.
+<crest from=release msg=158>
+We support Android 8.3 through March.
 </crest>
 ```
 
-The release agent can now explain the answer to the human. When Rex accepts the final reply, the question leaves `crest pending`. `crest ask-info 1` keeps the history. An accepted delivery confirms Rex received terminal input. It cannot prove the agent read it or made a change.
+**A wrong ID.** OpenCode tried twice to answer its own progress message (154), once before the date arrived and once after. Crest rejected both attempts and kept question 153 open. OpenCode corrected the ID on its own. The edit skips those failed attempts and a request to list all agents that the demo profile blocked.
 
-**5. In the release pane**, your follow-up “Tell api-dev we’ll keep it for 8.3” needs no answer.
-
-```sh
-crest tell api-dev --body "We'll keep /v1/login this release for Android 8.3."
-```
-
-The update arrives without a `reply-to` field. A tell creates no open question or reminder.
+**Two answers.** OpenCode’s final reply to agy closes question 153. Then agy answers Codex, closing question 152.
 
 ```text
-<crest from=release msg=5>
-We'll keep /v1/login this release for Android 8.3.
+<crest from=api-dev msg=160 re=152 final>
+No; web is on v2, but Android 8.3 still uses /v1/login and is supported through March 2027.
 </crest>
 ```
+
+The `re=152` field connects the answer to your original question. Both questions have now left `crest pending`. Use `crest ask-info 152` to inspect the first request.
+
+## Try it yourself
+
+[Recreate the scenario](testing.md#recreate-the-three-pane-demo) or use these commands in the respective panes. The agents normally run them for you. Replace the example numbers with the IDs Crest returns.
+
+```sh
+# release
+crest ask api-dev --body 'Can we drop /v1/login yet? Please include the reason.'
+
+# api-dev
+crest ask mobile --body 'Does any supported Android version still use /v1/login?'
+
+# mobile, then api-dev
+crest reply 153 --progress --body 'Found that Android version 8.3 uses /v1/login. Is 8.3 still a supported version?'
+crest reply 152 --progress --body 'Android 8.3 still uses /v1/login; is Android 8.3 still supported?'
+
+# release
+crest pending --agent api-dev
+crest tell mobile --body 'We support Android 8.3 through March.'
+
+# mobile, then api-dev
+crest reply 153 --final --body 'Android 8.3 uses /v1/login. Supported through March 2027.'
+crest reply 152 --final --body 'No; web is on v2, but Android 8.3 still uses /v1/login and is supported through March 2027.'
+```
+
+An accepted delivery confirms Rex received terminal input. It cannot prove the agent read it or made a change.
 
 ## Other ways to start
 

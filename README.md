@@ -2,31 +2,29 @@
 
 **Ask a coding agent in another [Rex](https://www.superlogical.com/rex) pane and get the answer back in yours.**
 
-You’re in the `release` pane. The agent in `api-dev` has been working on login.
+You’re in Codex. Two other panes are running agy (`api-dev`) and OpenCode (`mobile`).
 
 > Ask api-dev if we can drop /v1/login yet.
 
-https://github.com/user-attachments/assets/4f4551a4-0aed-46ea-a812-3209280d71d3
+https://github.com/user-attachments/assets/f7886ca4-121f-44cc-96e8-abd47f48167b
 
-*Three real Codex sessions in Rex. We cut pauses and zoomed in.* [Read the transcript](docs/conversation.md)
+*50 seconds in Rex on macOS. Trimmed and zoomed.* [Read the transcript](docs/conversation.md)
 
-`api-dev` checks with `mobile`. Back in `release`, you get the answer.
+> Who are we waiting on?
 
-> Keep `/v1/login` this release because Android 8.3 is still supported and requires it.
+Codex is waiting on `api-dev`, which is waiting on `mobile`. Android 8.3 uses v1. Is it still supported?
 
-Steer any of the three agents directly or follow up right here.
+> Tell mobile we support 8.3 through March.
 
-> Tell api-dev we’ll keep it for 8.3.
+**Watch who gets the reply.** OpenCode gets the date from Codex and answers agy, the original asker. Codex reports that we need `/v1/login` through March.
 
 ## What Crest adds to `rex send`
 
-[Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) can send a prompt to another pane. The [Crest skill](skills/crest/SKILL.md) teaches agents when and how to reply.
+[Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) sends prompts between panes. The [Crest skill](skills/crest/SKILL.md) teaches agents to recognize requests by name and send answers back.
 
-Look for `<crest from=release …>` in the video. The tag tells `api-dev` who asked and which question to answer. The agent decides what to say. Crest routes the reply by question ID, even after a rename.
+Look for `<crest from=api-dev … reply-to=153>` in the video. The agent writes the answer. Crest routes it by question ID, even after a rename. Progress updates keep the question open.
 
-**The asking agent can finish its turn.** A progress update like “I’m checking with mobile” keeps the question open. The local service, `crestd`, delivers queued messages when a pane unblocks and reminds idle agents about overdue replies.
-
-Ask **“Who are we waiting on?”** to see open questions. A one-way update needs no reply.
+**The asking agent can end its turn.** The local service, `crestd`, remembers open questions across restarts, delivers queued messages when a pane unblocks and reminds idle agents about overdue replies.
 
 ## Get started
 
