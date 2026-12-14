@@ -77,7 +77,7 @@ Crest IDs (`agent_id`, `incarnation_id`, `message_id`, `delivery_id`, `operation
 - `outcome = "queued"` with any `hold_reason` means Crest holds the delivery and drains it automatically. Do not resend.
 - `outcome = "unknown"`, `submission_evidence = "stalled"`, a client timeout, or a lost stdout pipe is not proof of failure. Never resend submitted, accepted, queued, or unknown deliveries.
 - Keep one `--idempotency-key` per intended operation. Do not swap keys to bypass a duplicate check.
-- On `no ready agent` or `not found`, [check for an existing block](#find-a-running-agent) before considering a replacement.
+- On `no ready agent` or a missing recipient, [check for an existing block](#find-a-running-agent) before considering a replacement; on `ask ID not found`, check `crest pending --mine` for the original ask ID instead of reusing a progress reply ID.
 
 ## Envelopes that need action
 

@@ -56,7 +56,7 @@ Read [scheduling](scheduling.md) for delayed and repeating tells, and [pull-repl
   crest reply 5 --final --file ./review.md
   ```
 
-  `--progress` sets the obligation state to `in_progress` and leaves it open. `--final` moves the obligation to `resolved` only when delivery outcome commits `accepted`.
+  `--progress` sets the obligation state to `in_progress` and leaves it open. `--final` moves the obligation to `resolved` only when delivery outcome commits `accepted`. Always pass the original ask ID (`reply-to=ID` from the envelope or `crest pending --mine`), not the `message_id` returned by an earlier `--progress` reply.
 
 - `ask-info`: inspect the obligation record (`waiting_agent_id`, `owing_agent_id`, `state`, original `body`, reminder timestamps, cancellation metadata):
 

@@ -738,7 +738,7 @@ fn shell_hosted_agent_holds_when_child_busy_and_blocks_input_on_shell_fallback()
         let receipt: Value = serde_json::from_str(&out_tell).unwrap();
         assert_eq!(receipt["outcome"], "failed", "{receipt}");
     } else {
-        assert!(!err_tell.is_empty());
+        assert_ne!(err_tell, "");
     }
     assert_eq!(rex.pastes("block:agent").len(), 1);
     let after = crest(&enabled, None, &["who", "app", "--all"]);

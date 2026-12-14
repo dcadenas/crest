@@ -1746,7 +1746,7 @@ fn self_renew_codex_waits_for_turn_completion_and_proves_rotation() {
     rex.set_osc_status("block:busy", "working", None, false);
     let (ok, _, err) = run_crest(&daemon, &[], &["clear", "busy"]);
     assert!(!ok && err.contains("turn_active"), "{err}");
-    assert!(rex.pastes("block:busy").is_empty());
+    assert_eq!(rex.pastes("block:busy"), Vec::<String>::new());
 
     let renew = run_json(
         &daemon,
@@ -2965,4 +2965,126 @@ fn operator_can_adopt_a_named_peer_by_block_from_another_session() {
     let outside = run_json(&daemon, &[], &["adopt", "--rex-block", "block:c"]);
     assert_eq!(outside["public_name"], "project");
     assert_eq!(rex.spawn_count(), 0);
+}
+
+fn assert_generic_reply_not_found(
+    daemon: &DaemonProcess,
+    env: &[(&str, &str)],
+    reply_target: &str,
+    original_ask_id: &str,
+    body: &str,
+) {
+    let (ok, _, err) = run_crest(
+        daemon,
+        env,
+        &["reply", reply_target, "--final", "--body", body],
+    );
+    assert!(!ok);
+    assert!(
+        err.contains(&format!("ask {reply_target} not found")),
+        "{err}"
+    );
+    assert!(!err.contains("progress reply"), "{err}");
+    assert!(!err.contains(&format!("reply {original_ask_id}")), "{err}");
+}
+
+#[test]
+fn reply_to_progress_id_hints_only_for_own_active_owed_ask() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+    rex.add_block("session:main", "block:bystander", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 100, None, None);
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    let bystander_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:bystander"),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coord"]);
+    let _ = run_json(&daemon, &worker_env, &["adopt", "--name", "worker"]);
+    let _ = run_json(&daemon, &bystander_env, &["adopt", "--name", "bystander"]);
+
+    let ask = run_json(
+        &daemon,
+        &coord_env,
+        &["ask", "worker", "--body", "investigate"],
+    );
+    let ask_id = ask["message_id"]
+        .as_i64()
+        .expect("ask message_id")
+        .to_string();
+
+    let prog = run_json(
+        &daemon,
+        &worker_env,
+        &["reply", &ask_id, "--progress", "--body", "still checking"],
+    );
+    let prog_id = prog["receipt"]["message_id"]
+        .as_i64()
+        .expect("progress message_id")
+        .to_string();
+    assert_ne!(prog_id, ask_id);
+    assert_eq!(prog["obligation_state"], "in_progress");
+
+    // 1. Own progress reply while original ask is still owed: precise hint, no redirect.
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &worker_env,
+        &["reply", &prog_id, "--final", "--body", "done"],
+    );
+    assert!(!ok, "replying to progress id must fail");
+    assert!(
+        err.contains(&format!("{prog_id} is a progress reply")),
+        "missing progress reply hint: {err}"
+    );
+    assert!(
+        err.contains(&format!("crest ask-info {ask_id}")),
+        "missing ask-info hint: {err}"
+    );
+    assert!(
+        err.contains(&format!("crest reply {ask_id}")),
+        "missing original reply hint: {err}"
+    );
+    let info_mid = run_json(&daemon, &worker_env, &["ask-info", &ask_id]);
+    assert_eq!(info_mid["state"], "in_progress");
+    assert!(
+        !rex.pastes("block:coord").iter().any(|p| p.contains("done")),
+        "failed reply must not inject into coord pane"
+    );
+
+    // 2. Unrelated sender (and waiting sender): generic not-found, no leak of original ask hint.
+    for env in [&bystander_env[..], &coord_env[..]] {
+        assert_generic_reply_not_found(&daemon, env, &prog_id, &ask_id, "hijack");
+    }
+
+    // 3. Closed/terminal ask: resolving original ask stops the hint for that progress ID.
+    let fin = run_json(
+        &daemon,
+        &worker_env,
+        &["reply", &ask_id, "--final", "--body", "actual answer"],
+    );
+    assert_eq!(fin["obligation_state"], "resolved");
+    let fin_msg_id = fin["receipt"]["message_id"]
+        .as_i64()
+        .expect("final message_id");
+    assert_generic_reply_not_found(&daemon, &worker_env, &prog_id, &ask_id, "late");
+    let info_done = run_json(&daemon, &worker_env, &["ask-info", &ask_id]);
+    assert_eq!(info_done["state"], "resolved");
+    assert_eq!(info_done["resolving_message_id"], fin_msg_id);
+
+    // 4. Unknown ID: generic not-found with no progress-reply hint.
+    assert_generic_reply_not_found(&daemon, &worker_env, "999999", &ask_id, "missing");
 }

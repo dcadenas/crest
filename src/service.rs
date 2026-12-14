@@ -2112,7 +2112,7 @@ impl CrestService {
             });
         }
         let sender = self.resolve_required_caller(caller)?;
-        let ob = self.store.get_obligation(p.ask_id)?;
+        let ob = self.resolve_reply_obligation(p.ask_id, sender.agent_id)?;
         if ob.owing_agent_id != sender.agent_id {
             return Err(ServiceError::Invalid {
                 code: "not_owing_agent",
@@ -2232,6 +2232,30 @@ impl CrestService {
         };
         let response_json = self.finish_reply_delivery(ask_id, &receipt)?;
         Ok(PreparedReply::InternalRenew { response_json })
+    }
+
+    fn resolve_reply_obligation(
+        &self,
+        ask_id: MessageId,
+        sender_id: AgentId,
+    ) -> Result<ObligationRecord, ServiceError> {
+        match self.store.get_obligation(ask_id) {
+            Ok(ob) => Ok(ob),
+            Err(StoreError::NotFound(_)) => {
+                if let Some(orig_ask_id) = self
+                    .store
+                    .active_owed_ask_for_progress_reply(ask_id, sender_id)?
+                {
+                    return Err(ServiceError::Store(StoreError::NotFound(format!(
+                        "{ask_id} is a progress reply. Check `crest ask-info {orig_ask_id}` and use `crest reply {orig_ask_id}` to answer the original question."
+                    ))));
+                }
+                Err(ServiceError::Store(StoreError::NotFound(format!(
+                    "ask {ask_id} not found"
+                ))))
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn prepare_ask_pull_reply(

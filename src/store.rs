@@ -2903,6 +2903,30 @@ impl Store {
             .flatten())
     }
 
+    /// Return the original ask ID if `message_id` is a `progress_reply` authored by `sender_id`
+    /// whose ask is still active (`open` or `in_progress`) and owed by `sender_id`.
+    pub(crate) fn active_owed_ask_for_progress_reply(
+        &self,
+        message_id: MessageId,
+        sender_id: AgentId,
+    ) -> Result<Option<MessageId>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT o.ask_message_id
+                 FROM messages m
+                 JOIN obligations o ON o.ask_message_id = m.reply_to_message_id
+                 WHERE m.id = ?1
+                   AND m.kind = 'progress_reply'
+                   AND m.sender_agent_id = ?2
+                   AND o.owing_agent_id = ?2
+                   AND o.state IN ('open', 'in_progress')",
+                params![message_id, sender_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// List active obligations (`open` / `in_progress`), optionally filtered to one agent.
     ///
     /// # Errors
