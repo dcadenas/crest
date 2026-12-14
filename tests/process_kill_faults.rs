@@ -596,7 +596,7 @@ fn uncertain_clear(point: &str) {
         "paste reached Rex",
     );
     if point == "clear_after_paste_before_response" {
-        assert!(rex.keys("block:worker").is_empty());
+        assert_eq!(rex.keys("block:worker"), Vec::<String>::new());
     }
     daemon.child.kill().expect("sigkill clear");
     let _ = daemon.child.wait();

@@ -62,7 +62,7 @@ fn full_id_moves_with_the_original_incarnation_but_a_lookalike_doesnt() {
     );
     assert_eq!(r["outcome"], "accepted");
     assert_eq!(rex.pastes("block:peer").len(), 1);
-    assert!(rex.pastes("block:lookalike").is_empty());
+    assert_eq!(rex.pastes("block:lookalike"), Vec::<String>::new());
 }
 
 #[test]
@@ -120,7 +120,7 @@ fn retirement_during_preflight_cannot_submit_to_a_former_holder() {
         let (ok, _, err) = first.join().unwrap();
         assert!(!ok && err.contains("delivery_changed"), "{err}");
     });
-    assert!(rex.input_parts().is_empty());
+    assert_eq!(rex.input_parts(), Vec::<Value>::new());
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn same_ids_after_restart_cannot_receive_an_old_prompt_even_before_the_next_snap
         ],
     );
     assert_eq!(r["outcome"], "queued");
-    assert!(rex.input_parts().is_empty());
+    assert_eq!(rex.input_parts(), Vec::<Value>::new());
     assert_eq!(call(&d, &["who"])["agents"], json!([]));
     let fresh = call(&d, &["adopt", "--rex-block", "block:peer"]);
     assert_eq!(fresh["agent_id"], old["agent_id"]);
@@ -172,7 +172,7 @@ fn a_status_read_error_holds_input_and_an_empty_status_works() {
         &["tell", "peer", "--from-operator", "--body", "check first"],
     );
     assert_eq!(r["outcome"], "queued");
-    assert!(rex.input_parts().is_empty());
+    assert_eq!(rex.input_parts(), Vec::<Value>::new());
     rex.set_reply("block:peer", "program_status", Some(json!({"records":[]})));
     // A healthy terminal need not have an OSC-reporting program.
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -244,7 +244,7 @@ fn a_modal_opened_by_a_slash_command_withholds_enter_and_leaves_an_unknown_clear
         .unwrap();
     assert_eq!(state, "unknown");
     assert_eq!(rex.pastes("block:menu"), ["/clear"]);
-    assert!(rex.keys("block:menu").is_empty());
+    assert_eq!(rex.keys("block:menu"), Vec::<String>::new());
 }
 
 #[test]
@@ -281,7 +281,7 @@ fn migration_preserves_the_logical_agent_without_trusting_an_unverified_seat() {
     );
     assert_eq!(new["agent_id"], old["agent_id"]);
     assert_ne!(new["incarnation_id"], old["incarnation_id"]);
-    assert!(rex.input_parts().is_empty());
+    assert_eq!(rex.input_parts(), Vec::<Value>::new());
 }
 
 #[test]
@@ -386,7 +386,7 @@ fn a_wrong_launch_result_never_gets_the_initial_message() {
     );
     assert!(!ok && err.contains("unverified_launch"), "{err}");
     assert_eq!(rex.spawn_count(), 1);
-    assert!(rex.input_parts().is_empty());
+    assert_eq!(rex.input_parts(), Vec::<Value>::new());
     let db = Connection::open(&d.db_path).unwrap();
     let result: (String, String, String) = db
         .query_row(
