@@ -5006,6 +5006,57 @@ mod tests {
     }
 
     #[test]
+    fn clear_preserves_a_racing_report_and_forgets_only_uncertain_old_threads() {
+        for outcome in ["accepted", "rejected", "unknown", "restart"] {
+            let dir = tempdir().unwrap();
+            let mut store = Store::open(dir.path().join("crest.sqlite3")).unwrap();
+            let launch = store
+                .declare_launch(basic_launch("adopt", "worker", "/tmp", "s", "b", "agy", 10))
+                .unwrap();
+            store.commit_launch_ready(launch, "b", 11).unwrap();
+            let (worker, _) = store
+                .record_native_session("s", "b", "agy", "before", 12)
+                .unwrap();
+            let clear = store.declare_clear(&worker, 5, None, 13).unwrap().clear_id;
+            store.mark_clear_submitted(clear, 14).unwrap();
+            let expected = match outcome {
+                "accepted" => {
+                    store
+                        .record_native_session("s", "b", "agy", "after", 15)
+                        .unwrap();
+                    let done = store.complete_clear_after_rex(clear, 16).unwrap();
+                    assert_eq!(done.post_clear_native_session_id.as_deref(), Some("after"));
+                    Some("after")
+                }
+                "rejected" => {
+                    store.fail_clear(clear, true, "not sent", 16).unwrap();
+                    Some("before")
+                }
+                "unknown" => {
+                    store
+                        .mark_clear_unknown(clear, "response lost", 16)
+                        .unwrap();
+                    None
+                }
+                _ => {
+                    store.recover(16).unwrap();
+                    None
+                }
+            };
+            let current = store.resolve_ready_by_name("worker").unwrap();
+            assert_eq!(current.native_session_id.as_deref(), expected, "{outcome}");
+            assert_eq!(
+                store
+                    .get_clear(clear)
+                    .unwrap()
+                    .pre_clear_native_session_id
+                    .as_deref(),
+                Some("before")
+            );
+        }
+    }
+
+    #[test]
     fn delayed_session_report_cannot_mutate_reused_rex_block_or_rotated_thread() {
         let dir = tempdir().unwrap();
         let mut store = Store::open(dir.path().join("crest.sqlite3")).unwrap();

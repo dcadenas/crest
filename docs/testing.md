@@ -20,6 +20,7 @@ cargo test --all-targets
 | Idempotent `recover()` on stranded `submitted` rows | `src/store.rs` unit tests | Repeated `recover()` yields `0` changes on second call |
 | `rex.control.v1` revision 37 handshake & RPCs | `tests/lifecycle_and_messaging.rs` | `FakeRexServer` enforcing WebSocket subprotocol & schemas |
 | External adoption and opt-in session registration | `tests/auto_adopt.rs`, `tests/real_rex.rs` | Direct launch, shell `exec`, native hook before the next tick, no hook, retired and duplicate labels, startup without an RPC |
+| Native agy conversation binding | `tests/agy_hook.rs` | First prompt, resume, shared directory, clear and renewal, retirement, child and conflicting events, undisturbed receipt |
 | Seat adopt, start, `session-report`, `whoami --session` | `tests/lifecycle_and_messaging.rs` | Real `crestd` + `crest` subprocesses |
 | `ask` → `pending` → `progress` → `final` | `tests/lifecycle_and_messaging.rs` | Obligation state transitions & envelope receipts |
 | Interactive `blocked` modal holds delivery `queued` | `tests/lifecycle_and_messaging.rs` | `BlockedModal` -> `0` pastes -> flip `idle` -> drains on tick |

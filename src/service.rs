@@ -1256,12 +1256,19 @@ impl CrestService {
             .mark_operation_submitted(launch.operation_id, now_ms)?;
 
         let mut command = Vec::with_capacity(1 + effective_args.len());
-        let environment = p
+        let mut environment = p
             .environment
             .iter()
             .filter_map(|s| s.split_once('='))
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
-            .collect();
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if p.backend.kind() == "agy" {
+            // Pin reports to this launch, even if a later registration reuses the block.
+            environment.insert(
+                "CREST_INCARNATION_ID".into(),
+                launch.incarnation_id.to_string(),
+            );
+        }
         command.push(p.backend.program().to_owned());
         command.extend(effective_args);
 

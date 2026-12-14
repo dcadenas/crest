@@ -129,7 +129,7 @@ Look for a final reply containing “ready” in the **builder's conversation**.
 
 ### For future sessions
 
-- [Install the agent skill and optional session hooks](docs/operations.md#agent-skills-and-session-hooks). In a registered Codex conversation, [`crest source --bind`](skills/crest/references/lifecycle.md#native-codex) records the current thread.
+- [Install the agent skill and optional session hooks](docs/operations.md#agent-skills-and-session-hooks). To track native conversation IDs, see [agy's first prompt hook](docs/operations.md#agy-conversation-ids) and [Codex thread binding](skills/crest/references/lifecycle.md#native-codex).
 - [Register named Rex panes automatically](skills/crest/references/lifecycle.md#automatic-registration) or [start agents with Crest](skills/crest/references/lifecycle.md#method-details).
 
 ## When something interrupts the conversation

@@ -3,7 +3,8 @@
 # Reads hook JSON on stdin if present (falling back to CLI/env args) and reports
 # ($REX_BLOCK, backend, native_session_id) to crestd. Rex exports only $REX_BLOCK
 # into blocks; crestd resolves the session from the block.
-# agy hooks (camelCase payloads with `hookEventName`) must print a JSON object.
+# For agy use `crest session-report --hook agy` on PreInvocation. Delegate
+# existing script registrations to the same parser and incarnation checks.
 set -euo pipefail
 
 AGY_STYLE=0
@@ -14,6 +15,11 @@ finish() {
     exit 0
 }
 
+report_agy() {
+    "${CREST_BIN:-crest}" session-report --hook agy 2>/dev/null || printf '{}\n'
+    exit 0
+}
+
 if [ -z "${REX_BLOCK:-}" ]; then
     [ "${1:-}" = agy ] && AGY_STYLE=1
     finish
@@ -21,15 +27,20 @@ fi
 
 BACKEND="${1:-${CREST_BACKEND:-unknown}}"
 SESSION_ID="${2:-${CREST_NATIVE_SESSION_ID:-}}"
-[ "$BACKEND" = agy ] && AGY_STYLE=1
+if [ "$BACKEND" = agy ]; then
+    AGY_STYLE=1
+    if [ -z "${2:-}" ] && [ ! -t 0 ]; then
+        report_agy
+    fi
+fi
 
 if [ -z "$SESSION_ID" ] && [ ! -t 0 ]; then
     PAYLOAD="$(cat || true)"
     if [ -n "$PAYLOAD" ] && command -v jq >/dev/null 2>&1; then
-        SESSION_ID="$(printf '%s' "$PAYLOAD" | jq -r '.session_id // .sessionId // .conversationId // empty' 2>/dev/null || true)"
-        if [ -n "$(printf '%s' "$PAYLOAD" | jq -r '.hookEventName // empty' 2>/dev/null || true)" ]; then
-            AGY_STYLE=1
+        if printf '%s' "$PAYLOAD" | jq -e 'has("conversationId")' >/dev/null 2>&1; then
+            report_agy <<< "$PAYLOAD"
         fi
+        SESSION_ID="$(printf '%s' "$PAYLOAD" | jq -r '.session_id // .sessionId // empty' 2>/dev/null || true)"
         HOOK_BACKEND="$(printf '%s' "$PAYLOAD" | jq -r '.backend // empty' 2>/dev/null || true)"
         if [ -n "$HOOK_BACKEND" ] && [ "$BACKEND" = "unknown" ]; then
             BACKEND="$HOOK_BACKEND"

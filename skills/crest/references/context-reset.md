@@ -17,6 +17,7 @@ Crest types the backend's clear command into the agent's block, then waits for p
 | `pi`, `grok` | `/new` | same as `claude` |
 | `codex`, `opencode`, `agy` | `/clear` | none; the next prompt starts the new session |
 
+- For a backend that starts its next conversation on the next prompt, the old ID stops resolving after a successful or uncertain clear. Wait for a new report before reading that conversation. See [agy hook setup](lifecycle.md#native-agy) and [Codex thread binding](lifecycle.md#native-codex).
 - Ordinary deliveries to the agent are held while a clear waits for proof.
 - If proof never arrives, the clear ends `unknown`. Later clears then fail with `clear_unproven` until a `session-report` shows a new session.
 - Proof depends on the harness hook (`hooks/crest-session-start.sh`) calling `crest session-report`. Without the hook, `claude`, `pi`, and `grok` clears cannot succeed.

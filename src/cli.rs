@@ -82,6 +82,10 @@ pub enum CliAction {
     PrintHelp,
     /// Help for one subcommand (`crest <command> --help` or `crest help <command>`).
     PrintCommandHelp(String),
+    AgyHook {
+        socket_path: PathBuf,
+        caller: CallerContext,
+    },
     Rpc {
         socket_path: PathBuf,
         receipt_path: PathBuf,
@@ -216,14 +220,18 @@ where
         }
     }
 
-    if rest.is_empty() {
+    let Some((sub, tail)) = rest.split_first() else {
         return Ok(CliAction::PrintHelp);
-    }
-
-    let sub = rest[0].as_str();
-    let tail = &rest[1..];
+    };
     if sub == "help" {
         return Ok(help_for(tail));
+    }
+    if sub == "session-report" && tail == ["--hook", "agy"] {
+        return agy_hook_action(
+            socket_path,
+            caller,
+            idempotency_key.is_some() || rpc_json || json_output,
+        );
     }
     if sub == "source" {
         return source_action(
@@ -269,6 +277,23 @@ fn help_for(args: &[String]) -> CliAction {
     args.first()
         .cloned()
         .map_or(CliAction::PrintHelp, CliAction::PrintCommandHelp)
+}
+
+fn agy_hook_action(
+    socket_path: PathBuf,
+    caller: CallerContext,
+    has_overrides: bool,
+) -> Result<CliAction, CliError> {
+    if caller != ambient_caller()? || has_overrides {
+        return Err(CliError::Usage(
+            "session-report --hook agy uses the current Rex block and the agy response format"
+                .into(),
+        ));
+    }
+    Ok(CliAction::AgyHook {
+        socket_path,
+        caller,
+    })
 }
 
 fn source_action(
@@ -339,6 +364,28 @@ fn dispatch_subcommand(sub: &str, tail: &[String]) -> Result<(&'static str, Valu
     }
 }
 
+// Harness lookups and background reports must not overwrite an operator's receipt.
+fn native_rpc<'a>(
+    socket_path: &'a Path,
+    caller: &'a CallerContext,
+) -> impl FnMut(&str, Value) -> Result<Value, String> + 'a {
+    move |method, params| {
+        let request = RpcRequest {
+            caller: caller.clone(),
+            method: method.into(),
+            params,
+            idempotency_key: None,
+        };
+        let response = send_rpc(socket_path, &request).map_err(|e| e.to_string())?;
+        if !response.ok {
+            return Err(response
+                .error
+                .map_or_else(|| "Crest request failed".into(), |e| e.message));
+        }
+        response.result.ok_or_else(|| "No Crest record".into())
+    }
+}
+
 /// Execute a parsed [`CliAction`] and return formatted stdout text.
 ///
 /// # Errors
@@ -353,6 +400,21 @@ pub fn execute(action: CliAction) -> Result<String, CliError> {
         CliAction::PrintCommandHelp(cmd) => crate::cli_help::command(&cmd).ok_or_else(|| {
             CliError::Usage(format!("unknown subcommand `{cmd}`; run `crest --help`"))
         }),
+        CliAction::AgyHook {
+            socket_path,
+            caller,
+        } => {
+            // Registration is best effort. A global hook must also allow ordinary
+            // sessions outside Rex and sessions without a running Crest daemon.
+            let launch = env::var_os("CREST_INCARNATION_ID");
+            let _ = crate::agy::report(
+                io::stdin().lock(),
+                &caller,
+                launch.as_deref().map(|id| id.to_str().unwrap_or_default()),
+                native_rpc(&socket_path, &caller),
+            );
+            Ok("{}\n".into())
+        }
         CliAction::Source {
             socket_path,
             caller,
@@ -362,24 +424,11 @@ pub fn execute(action: CliAction) -> Result<String, CliError> {
         } => {
             // A prompt belongs in the requesting terminal only. Keep the
             // transcript outside the daemon, SQLite, and command receipts.
-            let response = match crate::codex::source(&args, &caller, |method, params| {
-                let request = RpcRequest {
-                    caller: caller.clone(),
-                    method: method.into(),
-                    params,
-                    idempotency_key: None,
+            let response =
+                match crate::codex::source(&args, &caller, native_rpc(&socket_path, &caller)) {
+                    Ok(data) => RpcResponse::success(data),
+                    Err(message) => RpcResponse::failure("source_unavailable", message),
                 };
-                let response = send_rpc(&socket_path, &request).map_err(|e| e.to_string())?;
-                if !response.ok {
-                    return Err(response
-                        .error
-                        .map_or_else(|| "Crest request failed".into(), |e| e.message));
-                }
-                response.result.ok_or_else(|| "No Crest record".into())
-            }) {
-                Ok(data) => RpcResponse::success(data),
-                Err(message) => RpcResponse::failure("source_unavailable", message),
-            };
             format_response(response, json_output, rpc_json)
         }
         CliAction::Rpc {

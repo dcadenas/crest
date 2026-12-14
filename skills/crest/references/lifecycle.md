@@ -2,7 +2,7 @@
 
 Read before lifecycle operations beyond the entry procedure.
 
-[Method details](#method-details) · [Automatic registration](#automatic-registration) · [After a Rex restart](#after-a-rex-restart) · [Addressing recovery](#addressing-recovery) · [Native Codex](#native-codex)
+[Method details](#method-details) · [Automatic registration](#automatic-registration) · [After a Rex restart](#after-a-rex-restart) · [Addressing recovery](#addressing-recovery) · [Native agy](#native-agy) · [Native Codex](#native-codex)
 
 ## Method details
 
@@ -85,7 +85,7 @@ for a matching window title. Global caller flags go before the command.
   crest session-report --session-id <native-id> --backend claude
   ```
 
-  This native ID is optional for messaging. Configured hooks report it on session start. If a hook ran before manual adoption, report the current native ID again after binding. The supplied integrations are `hooks/crest-session-start.sh` for Claude Code, Codex, and agy, and `hooks/opencode-crest-session.js` as an OpenCode TUI plugin.
+  This native ID is optional for messaging. For [agy](#native-agy), use the first invocation of each turn. Claude Code and [Codex](#native-codex) can run `hooks/crest-session-start.sh` on session start. OpenCode can load `hooks/opencode-crest-session.js` as a TUI plugin. If a hook ran before manual adoption, report the current native ID again after binding.
 
 - `who`, `whoami`, `name-info`, `attribution`, and `report`: inspect bound identities and fleet state:
 
@@ -190,6 +190,12 @@ When a recipient alias fails with `not found` or `no ready agent`:
 1. Inspect `crest who --all` and `rex block ls --session SID` (or `rex ls`).
 2. If a launch was interrupted, run `crest recover` and recheck the binding. To continue that identity on a verified unbound block, use `crest adopt --rex-session SID --rex-block BID --name NAME`. Leave a launch that is still starting alone.
 3. If the block truly exited and obligations were orphaned, spin up a fresh seat with `crest start --name <alias> --cwd <same-home-cwd> --backend <kind>`.
+
+## Native agy
+
+For fresh, resumed and cleared conversations, configure `crest session-report --hook agy` on `PreInvocation` in `~/.gemini/config/hooks.json` or the workspace's `.agents/hooks.json`. Preserve existing hooks. Use a command handler with a five-second timeout. Check `/hooks` in agy. `SessionStart` alone can miss resumed conversations.
+
+After the first prompt, check `crest whoami` in the pane or `crest who --rex-block BLOCK_ID` in the same profile. Read `native_session_id` from the exact ready incarnation. A missing ID means unknown. Check the hook and `CREST_SOCKET_PATH` before trying another lookup. Never select a thread by directory or recency.
 
 ## Native Codex
 

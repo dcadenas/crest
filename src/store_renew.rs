@@ -288,6 +288,7 @@ impl Store {
             current_native.as_deref(),
         );
         if current.rotation_timing == RotationTiming::OnNextPrompt || rotated {
+            forget_cleared_session_tx(&tx, &current)?;
             let post_id = rotated.then_some(current_native.as_deref()).flatten();
             tx.execute(
                 "UPDATE clears
@@ -362,6 +363,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let rec = load_clear_record(&tx, clear_id)?;
+        forget_cleared_session_tx(&tx, &rec)?;
         let base_ts = rec.submitted_at_ms.unwrap_or(now_ms);
         bump_queued_deliveries_past_settle_tx(&tx, rec.incarnation_id, base_ts, rec.settle_gap_ms)?;
         tx.execute(
@@ -686,6 +688,9 @@ impl Store {
              )",
             params![outcome, detail, now_ms, renew_id],
         )?;
+        if matches!(outcome, "accepted" | "unknown") {
+            forget_renewed_session_tx(&tx, renew_id, incarnation_id)?;
+        }
         if outcome == "unknown" {
             let summary = format!(
                 "renew {renew_id} clear submission on incarnation {incarnation_id} ended `unknown`: {}",
@@ -1603,6 +1608,7 @@ pub(crate) fn recover_clear_and_renew_tx(
         rows.collect::<Result<Vec<_>, _>>()?
     };
     for sc in stranded_clears {
+        forget_cleared_session_tx(tx, &load_clear_record(tx, sc.clear_id)?)?;
         tx.execute(
             "UPDATE clears SET state = 'unknown', resolved_at_ms = ?1 WHERE id = ?2",
             params![now_ms, sc.clear_id],
@@ -1633,6 +1639,9 @@ pub(crate) fn recover_clear_and_renew_tx(
         rows.collect::<Result<Vec<_>, _>>()?
     };
     for (att_id, renew_id, inc_id, step) in stranded_attempts {
+        if step == "clear" {
+            forget_renewed_session_tx(tx, renew_id, inc_id)?;
+        }
         tx.execute(
             "UPDATE renew_attempts SET outcome = 'unknown', resolved_at_ms = ?1 WHERE id = ?2",
             params![now_ms, att_id],
@@ -1979,6 +1988,53 @@ fn bump_queued_deliveries_past_settle_tx(
          WHERE target_incarnation_id = ?2 AND outcome = 'queued'",
         params![due_floor, inc_id],
     )?;
+    Ok(())
+}
+
+// After an on-next-prompt clear the old thread is no longer evidence of
+// the current conversation. Preserve the checkpoint and any racing new report.
+fn forget_previous_session_tx(
+    tx: &Transaction<'_>,
+    incarnation_id: IncarnationId,
+    previous: Option<&str>,
+) -> Result<(), StoreError> {
+    if let Some(id) = previous {
+        tx.execute(
+            "UPDATE incarnations SET native_session_id = NULL, native_session_updated_at_ms = NULL
+             WHERE id = ?1 AND native_session_id = ?2 AND state = 'ready'",
+            params![incarnation_id, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn forget_cleared_session_tx(tx: &Transaction<'_>, clear: &ClearRecord) -> Result<(), StoreError> {
+    if clear.rotation_timing == RotationTiming::OnNextPrompt {
+        forget_previous_session_tx(
+            tx,
+            clear.incarnation_id,
+            clear.pre_clear_native_session_id.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+fn forget_renewed_session_tx(
+    tx: &Transaction<'_>,
+    id: RenewId,
+    inc: IncarnationId,
+) -> Result<(), StoreError> {
+    let (backend, previous): (String, Option<String>) = tx.query_row(
+        "SELECT i.backend_kind, r.pre_clear_native_session_id FROM renews r
+         JOIN incarnations i ON i.id = r.incarnation_id WHERE r.id = ?1 AND i.id = ?2",
+        params![id, inc],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if clear_protocol_for(&backend)
+        .is_some_and(|p| p.rotation_timing == RotationTiming::OnNextPrompt)
+    {
+        forget_previous_session_tx(tx, inc, previous.as_deref())?;
+    }
     Ok(())
 }
 

@@ -237,9 +237,11 @@ const COMMANDS: &[CommandHelp] = &[
         summary: "Record the harness's native session id for this block.",
         usage: &[
             "session-report --session-id ID [--backend B] [--rex-session SID] [--rex-block BID]",
+            "session-report --hook agy",
         ],
         notes: &[
             "Configured hooks add a native ID to a bound block. See crest adopt --help for an unregistered peer.",
+            "Use --hook agy on PreInvocation. It reads hook JSON on stdin and returns {} without replacing the CLI receipt.",
             "`clear` and `renew` use native session changes as rotation proof.",
         ],
     },

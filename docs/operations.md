@@ -58,9 +58,32 @@ For clients with their own skill directory, link the whole [`skills/crest` direc
 
 Registering a Rex pane gives it a Crest address. Messaging works without a native conversation ID. To associate the current conversation with that pane, the agent or its hook must report the ID. Check `native_session_id` on the ready incarnation in `crest --rpc-json report --live --active`. If the field is missing, the conversation is unknown. A reported ID supports `crest whoami --session ID` and [context renewal](../skills/crest/references/context-reset.md).
 
-- **Claude Code, Codex and agy** can register [the session start hook](../hooks/crest-session-start.sh) on `SessionStart`.
+- **agy** can [report its conversation on the first invocation of each turn](#agy-conversation-ids).
+- **Claude Code and Codex** can register [the session start hook](../hooks/crest-session-start.sh) on `SessionStart`.
 - **OpenCode** can load [the session reporter](../hooks/opencode-crest-session.js) as a TUI plugin.
 - **Codex** can also [bind the current thread](../skills/crest/references/lifecycle.md#native-codex) with `crest source --bind` on its first turn and after a clear.
+
+### agy conversation IDs
+
+Use the [Antigravity CLI hook](https://antigravity.google/docs/hooks/?tab=cli) named `PreInvocation`. On agy 1.5.30, `SessionStart` runs for a fresh conversation but can be skipped on resume. The first invocation of a turn covers both cases.
+
+Merge this entry into `~/.gemini/config/hooks.json` for your user, or `.agents/hooks.json` for one workspace. Preserve any other entries. The command ships with the `crest` binary. If `crest` is missing from the agent's `PATH`, specify its absolute path.
+
+```json
+{
+  "crest": {
+    "PreInvocation": [
+      { "type": "command", "command": "crest session-report --hook agy", "timeout": 5 }
+    ]
+  }
+}
+```
+
+If you already run `hooks/crest-session-start.sh agy`, update the CLI first. The script now calls the same command. Move its registration to `PreInvocation` and keep just one Crest handler.
+
+Check `/hooks` in agy. Start or resume a conversation in a registered Rex pane, send a prompt, then run `crest whoami` in that pane or `crest who --rex-block BLOCK_ID` from another shell. Look for `native_session_id`. If you run multiple daemons, make sure the agent inherits the [socket and database settings](#runtime-paths) of the daemon that owns its pane.
+
+The hook ignores calls outside Rex and subagent conversations. It sends only the binding information to Crest and leaves the CLI receipt alone. After `crest clear`, expect the ID to be absent until the next prompt. If an ID is missing, check the hook, pane registration and daemon selection. A common working directory cannot identify a conversation.
 
 ## Automatically register named terminals
 
