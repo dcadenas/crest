@@ -38,7 +38,7 @@ Crest enforces a strict **authority split**: **Rex** is the sole authority for l
 - `src/rex.rs` and `src/rex/watch.rs` — `rex.control.v1` revision 37. Bootstrap without joining a session. A background watcher prompts fresh observations. Use native terminal environment options, per-operation launch keys and atomic prompt input. Verify the running Rex instance for targeted jobs.
 - `src/rex_exec.rs` — Off-thread bounded Rex RPC executor with `Snapshot` (coalesced), `Session`, and `Block` lanes so `crestd` never stalls its accept/tick loop on slow Rex RPCs.
 - `src/workspace_trust.rs` — Per-backend workspace trust pre-authorization (`claude`, `codex`, `agy`, `pi`).
-- `src/store.rs` & `migrations/001_*.sql`..`009_*.sql` — SQLite WAL durable state, idempotency, obligations, schedules, recovery, and operator notices.
+- `src/store.rs` & `migrations/001_*.sql`..`010_*.sql` — SQLite WAL durable state, idempotency, obligations, schedules, recovery, and operator notices.
 - `src/store_renew.rs` — Context `clear` & `renew` durable state machines, active-occupancy sampling, silence/abandon sweeps, and crash recovery.
 - `src/store_waiter.rs` — Socket-inbox waiter registration/retirement/streams, `ask_pull` leases, non-destructive cursors, and exact-once ACKs.
 - `src/time.rs` — Zero-dependency RFC 3339 timestamp and compact duration parser.

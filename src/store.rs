@@ -33,6 +33,37 @@ const MIGRATION_009: &str = include_str!("../migrations/009_bound_foreground_pid
 const MIGRATION_007: &str = include_str!("../migrations/007_persistent_waiters.sql");
 const MIGRATION_006: &str = include_str!("../migrations/006_reply_provenance.sql");
 const MIGRATION_005: &str = include_str!("../migrations/005_waiters_and_pull.sql");
+const MIGRATION_010: &str = include_str!("../migrations/010_performance_indexes.sql");
+
+macro_rules! agent_select_latest {
+    () => {
+        "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
+        a.delivery_transport, a.archived_at_ms,
+        i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
+        i.native_session_id, i.pending_rename_name, i.backend_args_json,
+        i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id,
+        i.bound_foreground_pid
+ FROM agents a
+ LEFT JOIN incarnations i ON i.id = (
+     SELECT id FROM incarnations WHERE agent_id = a.id ORDER BY id DESC LIMIT 1
+ )"
+    };
+}
+
+macro_rules! obligation_select {
+    () => {
+        "SELECT o.ask_message_id, o.waiting_agent_id, w.public_name,
+        o.owing_agent_id, ow.public_name, o.state,
+        o.resolving_message_id, o.cancellation_reason,
+        o.remind_interval_ms, o.next_reminder_at_ms, o.snooze_until_ms,
+        o.reminders_disabled, o.reply_delivery,
+        o.created_at_ms, o.last_activity_at_ms, m.body
+ FROM obligations o
+ JOIN agents w ON w.id = o.waiting_agent_id
+ JOIN agents ow ON ow.id = o.owing_agent_id
+ JOIN messages m ON m.id = o.ask_message_id"
+    };
+}
 
 /// Default ask reminder cadence (45 minutes).
 pub const DEFAULT_REMIND_INTERVAL_MS: i64 = 45 * 60 * 1000;
@@ -483,7 +514,8 @@ impl Store {
         let mut conn = Connection::open(path)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.busy_timeout(Duration::from_secs(5))?;
         apply_migrations(&mut conn)?;
         Ok(Self { conn })
@@ -558,20 +590,21 @@ impl Store {
     ) -> Result<IdempotencyCheck, StoreError> {
         let tx = self.conn.transaction()?;
         let existing: Option<(String, String, Option<String>, String)> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT method, outcome, fingerprint, response_json
                  FROM idempotency_records WHERE key = ?1",
-                params![key],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
+            )?
+            .query_row(params![key], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
             .optional()?;
 
         let Some((prev_method, outcome, prev_fp, response_json)) = existing else {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO idempotency_records (key, method, outcome, fingerprint, response_json, created_at_ms)
                  VALUES (?1, ?2, 'in_flight', ?3, '{}', ?4)",
-                params![key, method, fingerprint, now_ms],
-            )?;
+            )?
+            .execute(params![key, method, fingerprint, now_ms])?;
             tx.commit()?;
             return Ok(IdempotencyCheck::New);
         };
@@ -589,12 +622,12 @@ impl Store {
                 })
             }
             "failed" => {
-                tx.execute(
+                tx.prepare_cached(
                     "UPDATE idempotency_records
                      SET method = ?1, outcome = 'in_flight', fingerprint = ?2, created_at_ms = ?3
                      WHERE key = ?4",
-                    params![method, fingerprint, now_ms, key],
-                )?;
+                )?
+                .execute(params![method, fingerprint, now_ms, key])?;
                 tx.commit()?;
                 Ok(IdempotencyCheck::RetryAllowed)
             }
@@ -614,10 +647,11 @@ impl Store {
         outcome: &str,
         response: &Value,
     ) -> Result<(), StoreError> {
-        self.conn.execute(
-            "UPDATE idempotency_records SET outcome = ?1, response_json = ?2 WHERE key = ?3",
-            params![outcome, response.to_string(), key],
-        )?;
+        self.conn
+            .prepare_cached(
+                "UPDATE idempotency_records SET outcome = ?1, response_json = ?2 WHERE key = ?3",
+            )?
+            .execute(params![outcome, response.to_string(), key])?;
         Ok(())
     }
 
@@ -725,11 +759,10 @@ impl Store {
         &self,
         incarnation: IncarnationId,
     ) -> Result<Option<String>, StoreError> {
-        Ok(self.conn.query_row(
-            "SELECT rex_instance_id FROM incarnations WHERE id=?1",
-            [incarnation],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .conn
+            .prepare_cached("SELECT rex_instance_id FROM incarnations WHERE id=?1")?
+            .query_row([incarnation], |r| r.get(0))?)
     }
 
     /// Return the bound foreground process PID for a shell-hosted incarnation, if any.
@@ -737,11 +770,10 @@ impl Store {
         &self,
         incarnation: IncarnationId,
     ) -> Result<Option<i64>, StoreError> {
-        Ok(self.conn.query_row(
-            "SELECT bound_foreground_pid FROM incarnations WHERE id=?1",
-            [incarnation],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .conn
+            .prepare_cached("SELECT bound_foreground_pid FROM incarnations WHERE id=?1")?
+            .query_row([incarnation], |r| r.get(0))?)
     }
 
     /// Mark a `Ready` incarnation `lost` after its bound shell-hosted process exited.
@@ -924,32 +956,36 @@ impl Store {
     pub(crate) fn unclaimed(&self, name: &str, block: Option<&str>) -> Result<bool, StoreError> {
         // The current agent row loses the previous name on rename or explicit
         // logical-ID continuation. Launch and rename intents retain those names.
-        Ok(self.conn.query_row(
-            "SELECT NOT EXISTS(
-                SELECT 1 FROM agents WHERE public_name = ?1
-                UNION ALL
-                SELECT 1 FROM incarnations WHERE rex_block_id = ?2 OR pending_rename_name = ?1
-                UNION ALL
-                SELECT 1 FROM operations
-                WHERE kind IN ('adopt', 'start', 'handoff', 'rename') AND
-                      CASE WHEN json_valid(intent_json) THEN
-                        ?1 IN (json_extract(intent_json, '$.public_name'),
-                               json_extract(intent_json, '$.from'),
-                               json_extract(intent_json, '$.to'))
-                      END
-            )",
-            params![name, block],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT NOT EXISTS(
+                    SELECT 1 FROM agents WHERE public_name = ?1
+                    UNION ALL
+                    SELECT 1 FROM incarnations WHERE rex_block_id = ?2
+                    UNION ALL
+                    SELECT 1 FROM incarnations WHERE pending_rename_name = ?1
+                    UNION ALL
+                    SELECT 1 FROM operations
+                    WHERE kind IN ('adopt', 'start', 'handoff', 'rename') AND
+                          CASE WHEN json_valid(intent_json) THEN
+                            ?1 IN (json_extract(intent_json, '$.public_name'),
+                                   json_extract(intent_json, '$.from'),
+                                   json_extract(intent_json, '$.to'))
+                          END
+                )",
+            )?
+            .query_row(params![name, block], |r| r.get(0))?)
     }
 
     /// Return whether a Rex block ID has never been bound in `incarnations`.
     pub(crate) fn block_unclaimed(&self, block_id: &str) -> Result<bool, StoreError> {
-        Ok(self.conn.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM incarnations WHERE rex_block_id = ?1)",
-            params![block_id],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT NOT EXISTS(SELECT 1 FROM incarnations WHERE rex_block_id = ?1)",
+            )?
+            .query_row(params![block_id], |r| r.get(0))?)
     }
 
     /// Return whether a Rex block ID is eligible for initial auto-adoption or shell-hosted re-adoption.
@@ -957,27 +993,27 @@ impl Store {
         if self.block_unclaimed(block_id)? {
             return Ok(true);
         }
-        let has_active_or_unknown: bool = self.conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM incarnations
-                WHERE rex_block_id = ?1
-                  AND state IN ('starting', 'ready', 'retiring', 'unknown')
-            )",
-            params![block_id],
-            |r| r.get(0),
-        )?;
+        let has_active_or_unknown: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM incarnations
+                    WHERE rex_block_id = ?1
+                      AND state IN ('starting', 'ready', 'retiring', 'unknown')
+                )",
+            )?
+            .query_row(params![block_id], |r| r.get(0))?;
         if has_active_or_unknown {
             return Ok(false);
         }
         let latest: Option<(IncarnationState, Option<i64>)> = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT state, bound_foreground_pid FROM incarnations
                  WHERE rex_block_id = ?1
                  ORDER BY id DESC LIMIT 1",
-                params![block_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            )?
+            .query_row(params![block_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         Ok(matches!(latest, Some((IncarnationState::Lost, Some(_)))))
     }
@@ -986,38 +1022,37 @@ impl Store {
     pub(crate) fn name_may_auto_readopt(&self, name: &str) -> Result<bool, StoreError> {
         let agent_id: Option<AgentId> = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT id FROM agents
                  WHERE public_name = ?1 AND delivery_transport = 'rex_prompt'
                  ORDER BY created_at_ms DESC, id DESC LIMIT 1",
-                params![name],
-                |r| r.get(0),
-            )
+            )?
+            .query_row(params![name], |r| r.get(0))
             .optional()?;
         let Some(agent_id) = agent_id else {
             return Ok(false);
         };
-        let has_active_or_unknown: bool = self.conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM incarnations
-                WHERE agent_id = ?1
-                  AND state IN ('starting', 'ready', 'retiring', 'unknown')
-            )",
-            params![agent_id],
-            |r| r.get(0),
-        )?;
+        let has_active_or_unknown: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM incarnations
+                    WHERE agent_id = ?1
+                      AND state IN ('starting', 'ready', 'retiring', 'unknown')
+                )",
+            )?
+            .query_row(params![agent_id], |r| r.get(0))?;
         if has_active_or_unknown {
             return Ok(false);
         }
         let latest: Option<(IncarnationState, Option<i64>)> = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT state, bound_foreground_pid FROM incarnations
                  WHERE agent_id = ?1
                  ORDER BY id DESC LIMIT 1",
-                params![agent_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            )?
+            .query_row(params![agent_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         Ok(matches!(latest, Some((IncarnationState::Lost, Some(_)))))
     }
@@ -1040,22 +1075,23 @@ impl Store {
             bound_foreground_pid: Option<i64>,
         }
 
-        let block_busy: bool = self.conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM incarnations
-                WHERE rex_block_id = ?1
-                  AND state IN ('starting', 'ready', 'retiring', 'unknown')
-            )",
-            params![block_id],
-            |r| r.get(0),
-        )?;
+        let block_busy: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM incarnations
+                    WHERE rex_block_id = ?1
+                      AND state IN ('starting', 'ready', 'retiring', 'unknown')
+                )",
+            )?
+            .query_row(params![block_id], |r| r.get(0))?;
         if block_busy {
             return Ok(None);
         }
 
         let row: Option<ReadoptCandidateRow> = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT i.agent_id, a.public_name, a.home_cwd, a.delivery_transport,
                         i.state, i.rex_instance_id, i.bound_foreground_pid
                  FROM incarnations i
@@ -1063,19 +1099,18 @@ impl Store {
                  WHERE i.rex_block_id = ?1
                  ORDER BY i.id DESC
                  LIMIT 1",
-                params![block_id],
-                |r| {
-                    Ok(ReadoptCandidateRow {
-                        agent_id: r.get(0)?,
-                        public_name: r.get(1)?,
-                        home_cwd: r.get(2)?,
-                        transport: r.get(3)?,
-                        state: r.get(4)?,
-                        rex_instance_id: r.get(5)?,
-                        bound_foreground_pid: r.get(6)?,
-                    })
-                },
-            )
+            )?
+            .query_row(params![block_id], |r| {
+                Ok(ReadoptCandidateRow {
+                    agent_id: r.get(0)?,
+                    public_name: r.get(1)?,
+                    home_cwd: r.get(2)?,
+                    transport: r.get(3)?,
+                    state: r.get(4)?,
+                    rex_instance_id: r.get(5)?,
+                    bound_foreground_pid: r.get(6)?,
+                })
+            })
             .optional()?;
         let Some(cand) = row else {
             return Ok(None);
@@ -1099,23 +1134,24 @@ impl Store {
             return Ok(None);
         }
 
-        let name_or_agent_blocked: bool = self.conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM incarnations
-                WHERE agent_id = ?1
-                  AND state IN ('starting', 'ready', 'retiring', 'unknown')
-                UNION ALL
-                SELECT 1 FROM incarnations
-                WHERE pending_rename_name = ?2
-                UNION ALL
-                SELECT 1 FROM incarnations i
-                JOIN agents a ON a.id = i.agent_id
-                WHERE a.public_name = ?2
-                  AND i.state IN ('starting', 'ready', 'retiring')
-            )",
-            params![agent_id, public_name],
-            |r| r.get(0),
-        )?;
+        let name_or_agent_blocked: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM incarnations
+                    WHERE agent_id = ?1
+                      AND state IN ('starting', 'ready', 'retiring', 'unknown')
+                    UNION ALL
+                    SELECT 1 FROM incarnations
+                    WHERE pending_rename_name = ?2
+                    UNION ALL
+                    SELECT 1 FROM incarnations i
+                    JOIN agents a ON a.id = i.agent_id
+                    WHERE a.public_name = ?2
+                      AND i.state IN ('starting', 'ready', 'retiring')
+                )",
+            )?
+            .query_row(params![agent_id, public_name], |r| r.get(0))?;
         if name_or_agent_blocked {
             return Ok(None);
         }
@@ -1681,14 +1717,13 @@ impl Store {
     pub fn rex_session_for_block(&self, rex_block_id: &str) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT rex_session_id FROM incarnations
                  WHERE rex_block_id = ?1
                  ORDER BY CASE WHEN state IN ('starting', 'ready', 'retiring') THEN 0 ELSE 1 END, id DESC
                  LIMIT 1",
-                params![rex_block_id],
-                |r| r.get(0),
-            )
+            )?
+            .query_row(params![rex_block_id], |r| r.get(0))
             .optional()?)
     }
 
@@ -1803,7 +1838,7 @@ impl Store {
         }
         let mut stmt = self
             .conn
-            .prepare(&format!("{AGENT_SELECT_LATEST} ORDER BY a.id ASC"))?;
+            .prepare_cached(concat!(agent_select_latest!(), " ORDER BY a.id ASC"))?;
         let rows = stmt.query_map([], map_agent_record)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -1814,9 +1849,9 @@ impl Store {
     ///
     /// Returns [`StoreError::NotFound`] if no addressable agent holds `name`.
     pub fn resolve_ready_by_name(&self, name: &str) -> Result<AgentRecord, StoreError> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{AGENT_SELECT_LATEST}
-             WHERE a.public_name = ?1
+        let mut stmt = self.conn.prepare_cached(concat!(
+            agent_select_latest!(),
+            " WHERE a.public_name = ?1
                AND (
                    i.state = 'ready'
                    OR (a.delivery_transport = 'socket_inbox'
@@ -1872,7 +1907,7 @@ impl Store {
     ) -> Result<AgentRecord, StoreError> {
         let rec: Option<AgentRecord> = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
                     a.delivery_transport, a.archived_at_ms,
                     i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
@@ -1882,9 +1917,8 @@ impl Store {
              FROM incarnations i
              JOIN agents a ON a.id = i.agent_id
              WHERE i.id = ?1",
-                params![incarnation_id],
-                map_agent_record,
-            )
+            )?
+            .query_row(params![incarnation_id], map_agent_record)
             .optional()?;
         rec.ok_or_else(|| StoreError::NotFound(format!("incarnation {incarnation_id} not found")))
     }
@@ -1902,7 +1936,7 @@ impl Store {
         if let Some(sess) = rex_session_id {
             return self.resolve_ready_by_seat(sess, rex_block_id);
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
                     a.delivery_transport, a.archived_at_ms,
                     i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
@@ -1942,7 +1976,7 @@ impl Store {
     ) -> Result<AgentRecord, StoreError> {
         let rec: Option<AgentRecord> = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
                         a.delivery_transport, a.archived_at_ms,
                         i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
@@ -1952,9 +1986,8 @@ impl Store {
                  FROM agents a
                  JOIN incarnations i ON i.agent_id = a.id
                  WHERE i.rex_session_id = ?1 AND i.rex_block_id = ?2 AND i.state = 'ready'",
-                params![rex_session_id, rex_block_id],
-                map_agent_record,
-            )
+            )?
+            .query_row(params![rex_session_id, rex_block_id], map_agent_record)
             .optional()?;
         rec.ok_or_else(|| {
             StoreError::NotFound(format!(
@@ -1974,7 +2007,7 @@ impl Store {
     ) -> Result<AgentRecord, StoreError> {
         let rec: Option<AgentRecord> = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
                         a.delivery_transport, a.archived_at_ms,
                         i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
@@ -1984,9 +2017,8 @@ impl Store {
                  FROM agents a
                  JOIN incarnations i ON i.agent_id = a.id
                  WHERE i.native_session_id = ?1 AND i.state = 'ready'",
-                params![native_session_id],
-                map_agent_record,
-            )
+            )?
+            .query_row(params![native_session_id], map_agent_record)
             .optional()?;
         rec.ok_or_else(|| {
             StoreError::NotFound(format!(
@@ -2525,7 +2557,7 @@ impl Store {
     pub fn sweep_due_tell_schedules(&mut self, now_ms: i64) -> Result<usize, StoreError> {
         let tx = self.conn.transaction()?;
         let due = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT id, agent_id, requester_agent_id, body, interval_ms,
                         next_fire_at_ms, cycle, unavailable_notified
                  FROM schedules
@@ -2716,7 +2748,7 @@ impl Store {
     ///
     /// Returns [`StoreError`] on SQLite error.
     pub fn list_queued_deliveries(&self, now_ms: i64) -> Result<Vec<QueuedDelivery>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT d.id, d.message_id, m.kind, m.reply_to_message_id, m.sender_agent_id,
                     d.target_agent_id, i.id, i.rex_session_id, i.rex_block_id, m.envelope_text,
                     i.bound_foreground_pid
@@ -2754,7 +2786,7 @@ impl Store {
     ) -> Result<Option<QueuedDelivery>, StoreError> {
         let rec = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT d.id, d.message_id, m.kind, m.reply_to_message_id, m.sender_agent_id,
                         d.target_agent_id, i.id, i.rex_session_id, i.rex_block_id, m.envelope_text,
                         i.bound_foreground_pid
@@ -2762,9 +2794,8 @@ impl Store {
                  JOIN messages m ON m.id = d.message_id
                  JOIN incarnations i ON i.id = d.target_incarnation_id
                  WHERE d.id = ?1 AND d.outcome = 'queued' AND i.state = 'ready'",
-                params![delivery_id],
-                map_queued_delivery,
-            )
+            )?
+            .query_row(params![delivery_id], map_queued_delivery)
             .optional()?;
         Ok(rec)
     }
@@ -2780,10 +2811,11 @@ impl Store {
         hold_reason: &str,
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        self.conn.execute(
-            "UPDATE deliveries SET hold_reason = ?1, updated_at_ms = ?2 WHERE id = ?3 AND outcome = 'queued'",
-            params![hold_reason, now_ms, delivery_id],
-        )?;
+        self.conn
+            .prepare_cached(
+                "UPDATE deliveries SET hold_reason = ?1, updated_at_ms = ?2 WHERE id = ?3 AND outcome = 'queued'",
+            )?
+            .execute(params![hold_reason, now_ms, delivery_id])?;
         Ok(())
     }
 
@@ -2801,15 +2833,14 @@ impl Store {
     ) -> Result<String, StoreError> {
         let tx = self.conn.transaction()?;
         let session = tx
-            .query_row(
+            .prepare_cached(
                 "UPDATE incarnations SET last_prompt_submitted_at_ms = ?1
              WHERE state = 'ready' AND id = (
                  SELECT target_incarnation_id FROM deliveries
                  WHERE id = ?2 AND outcome = 'queued'
              ) RETURNING rex_session_id",
-                params![now_ms, delivery_id],
-                |r| r.get(0),
-            )
+            )?
+            .query_row(params![now_ms, delivery_id], |r| r.get(0))
             .optional()?
             .ok_or_else(|| StoreError::Conflict {
                 code: "delivery_changed",
@@ -2817,12 +2848,12 @@ impl Store {
                     "delivery {delivery_id} is no longer queued for a ready incarnation"
                 ),
             })?;
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE deliveries
              SET outcome = 'submitted', hold_reason = NULL, updated_at_ms = ?1
              WHERE id = ?2",
-            params![now_ms, delivery_id],
-        )?;
+        )?
+        .execute(params![now_ms, delivery_id])?;
         tx.commit()?;
         Ok(session)
     }
@@ -2846,18 +2877,18 @@ impl Store {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE deliveries
              SET outcome = ?1, submission_evidence = ?2, error_message = ?3, updated_at_ms = ?4
              WHERE id = ?5",
-            params![
-                outcome,
-                evidence,
-                error_message,
-                now_ms,
-                delivery.delivery_id
-            ],
-        )?;
+        )?
+        .execute(params![
+            outcome,
+            evidence,
+            error_message,
+            now_ms,
+            delivery.delivery_id
+        ])?;
 
         if outcome == DeliveryOutcome::Accepted {
             advance_obligation_on_accepted_tx(&tx, delivery, now_ms)?;
@@ -2878,11 +2909,11 @@ impl Store {
     ) -> Result<ObligationRecord, StoreError> {
         let rec: Option<ObligationRecord> = self
             .conn
-            .query_row(
-                &format!("{OBLIGATION_SELECT} WHERE o.ask_message_id = ?1"),
-                params![ask_message_id],
-                map_obligation_record,
-            )
+            .prepare_cached(concat!(
+                obligation_select!(),
+                " WHERE o.ask_message_id = ?1"
+            ))?
+            .query_row(params![ask_message_id], map_obligation_record)
             .optional()?;
         rec.ok_or_else(|| StoreError::NotFound(format!("ask {ask_message_id} not found")))
     }
@@ -2936,27 +2967,25 @@ impl Store {
         &self,
         agent_filter: Option<AgentId>,
     ) -> Result<Vec<ObligationRecord>, StoreError> {
-        let sql = if agent_filter.is_some() {
-            format!(
-                "{OBLIGATION_SELECT}
-                 WHERE o.state IN ('open', 'in_progress')
+        let rows = if let Some(agent_id) = agent_filter {
+            let mut stmt = self.conn.prepare_cached(concat!(
+                obligation_select!(),
+                " WHERE o.state IN ('open', 'in_progress')
                    AND (o.owing_agent_id = ?1 OR o.waiting_agent_id = ?1)
                  ORDER BY o.ask_message_id ASC"
-            )
-        } else {
-            format!(
-                "{OBLIGATION_SELECT}
-                 WHERE o.state IN ('open', 'in_progress')
-                 ORDER BY o.ask_message_id ASC"
-            )
-        };
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = if let Some(agent_id) = agent_filter {
+            ))?;
             stmt.query_map(params![agent_id], map_obligation_record)?
+                .collect::<Result<Vec<_>, _>>()?
         } else {
+            let mut stmt = self.conn.prepare_cached(concat!(
+                obligation_select!(),
+                " WHERE o.state IN ('open', 'in_progress')
+                 ORDER BY o.ask_message_id ASC"
+            ))?;
             stmt.query_map([], map_obligation_record)?
+                .collect::<Result<Vec<_>, _>>()?
         };
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        Ok(rows)
     }
 
     /// Fetch and mark surfaced any unseen cancelled/orphaned asks for `agent_id`.
@@ -3277,9 +3306,9 @@ impl Store {
     ///
     /// Returns [`StoreError`] on SQLite error.
     pub fn list_due_reminders(&self, now_ms: i64) -> Result<Vec<ObligationRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{OBLIGATION_SELECT}
-             JOIN incarnations i ON i.agent_id = o.owing_agent_id AND i.state = 'ready'
+        let mut stmt = self.conn.prepare_cached(concat!(
+            obligation_select!(),
+            " JOIN incarnations i ON i.agent_id = o.owing_agent_id AND i.state = 'ready'
              WHERE o.state IN ('open', 'in_progress')
                AND o.reminders_disabled = 0
                AND o.next_reminder_at_ms IS NOT NULL
@@ -3412,11 +3441,12 @@ impl Store {
                     ask_id
                 ],
             )?;
-            let ob = tx.query_row(
-                &format!("{OBLIGATION_SELECT} WHERE o.ask_message_id = ?1"),
-                params![ask_id],
-                map_obligation_record,
-            )?;
+            let ob = tx
+                .prepare_cached(concat!(
+                    obligation_select!(),
+                    " WHERE o.ask_message_id = ?1"
+                ))?
+                .query_row(params![ask_id], map_obligation_record)?;
             orphaned.push((ob, wait_rec, owe_rec));
         }
         tx.commit()?;
@@ -4543,6 +4573,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         (7, MIGRATION_007, false),
         (8, MIGRATION_008, false),
         (9, MIGRATION_009, false),
+        (10, MIGRATION_010, false),
     ];
 
     let has_table: bool = conn.query_row(
@@ -4599,33 +4630,10 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-const AGENT_SELECT_LATEST: &str =
-    "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
-        a.delivery_transport, a.archived_at_ms,
-        i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
-        i.native_session_id, i.pending_rename_name, i.backend_args_json,
-        i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id,
-        i.bound_foreground_pid
- FROM agents a
- LEFT JOIN incarnations i ON i.id = (
-     SELECT id FROM incarnations WHERE agent_id = a.id ORDER BY id DESC LIMIT 1
- )";
-
-const OBLIGATION_SELECT: &str = "SELECT o.ask_message_id, o.waiting_agent_id, w.public_name,
-        o.owing_agent_id, ow.public_name, o.state,
-        o.resolving_message_id, o.cancellation_reason,
-        o.remind_interval_ms, o.next_reminder_at_ms, o.snooze_until_ms,
-        o.reminders_disabled, o.reply_delivery,
-        o.created_at_ms, o.last_activity_at_ms, m.body
- FROM obligations o
- JOIN agents w ON w.id = o.waiting_agent_id
- JOIN agents ow ON ow.id = o.owing_agent_id
- JOIN messages m ON m.id = o.ask_message_id";
-
 fn load_live_ready(conn: &Connection) -> Result<Vec<AgentRecord>, StoreError> {
-    let mut stmt = conn.prepare(&format!(
-        "{AGENT_SELECT_LATEST}
-         WHERE i.state = 'ready'
+    let mut stmt = conn.prepare_cached(concat!(
+        agent_select_latest!(),
+        " WHERE i.state = 'ready'
             OR (a.delivery_transport = 'socket_inbox'
                 AND a.archived_at_ms IS NULL
                 AND a.waiter_retired_at_ms IS NULL)
@@ -4640,11 +4648,8 @@ pub(crate) fn load_agent_by_id(
     agent_id: AgentId,
 ) -> Result<AgentRecord, StoreError> {
     let rec: Option<AgentRecord> = conn
-        .query_row(
-            &format!("{AGENT_SELECT_LATEST} WHERE a.id = ?1"),
-            params![agent_id],
-            map_agent_record,
-        )
+        .prepare_cached(concat!(agent_select_latest!(), " WHERE a.id = ?1"))?
+        .query_row(params![agent_id], map_agent_record)
         .optional()?;
     rec.ok_or_else(|| StoreError::NotFound(format!("agent {agent_id} not found")))
 }
@@ -4654,11 +4659,8 @@ pub(crate) fn load_agent_by_id_tx(
     agent_id: AgentId,
 ) -> Result<AgentRecord, StoreError> {
     let rec: Option<AgentRecord> = tx
-        .query_row(
-            &format!("{AGENT_SELECT_LATEST} WHERE a.id = ?1"),
-            params![agent_id],
-            map_agent_record,
-        )
+        .prepare_cached(concat!(agent_select_latest!(), " WHERE a.id = ?1"))?
+        .query_row(params![agent_id], map_agent_record)
         .optional()?;
     rec.ok_or_else(|| StoreError::NotFound(format!("agent {agent_id} not found")))
 }
@@ -4947,7 +4949,7 @@ mod tests {
                 r.get(0)
             })
             .expect("max ver");
-        assert_eq!(max_ver, 9);
+        assert_eq!(max_ver, 10);
         let fk_violations = store
             .conn
             .prepare("PRAGMA foreign_key_check")

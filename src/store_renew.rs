@@ -405,27 +405,31 @@ impl Store {
         &self,
         incarnation_id: IncarnationId,
     ) -> Result<Option<&'static str>, StoreError> {
-        let clear_hold: bool = self.conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM clears
-                WHERE incarnation_id = ?1
-                  AND state IN ('declared', 'submitted', 'awaiting_rotation')
-            )",
-            params![incarnation_id.get()],
-            |r| r.get::<_, i64>(0),
-        )? != 0;
+        let clear_hold: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM clears
+                    WHERE incarnation_id = ?1
+                      AND state IN ('declared', 'submitted', 'awaiting_rotation')
+                )",
+            )?
+            .query_row(params![incarnation_id.get()], |r| r.get::<_, i64>(0))?
+            != 0;
         if clear_hold {
             return Ok(Some("clear_in_progress"));
         }
-        let renew_hold: bool = self.conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM renews
-                WHERE incarnation_id = ?1
-                  AND phase IN ('ready', 'clearing', 'injected')
-            )",
-            params![incarnation_id.get()],
-            |r| r.get::<_, i64>(0),
-        )? != 0;
+        let renew_hold: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM renews
+                    WHERE incarnation_id = ?1
+                      AND phase IN ('ready', 'clearing', 'injected')
+                )",
+            )?
+            .query_row(params![incarnation_id.get()], |r| r.get::<_, i64>(0))?
+            != 0;
         Ok(renew_hold.then_some("renew_in_progress"))
     }
 
@@ -475,7 +479,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let rows = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT r.id, r.schedule_id, i.rex_session_id, i.rex_block_id,
                         r.active_remaining_ms, r.occupancy_sampled_at_ms
                  FROM renews r
@@ -530,7 +534,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let active = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT id, schedule_id, agent_id, incarnation_id, every_ms, cycle, phase,
                         clear_submitted_at_ms, inject_submitted_at_ms, silence_notified
                  FROM renews
@@ -571,28 +575,27 @@ impl Store {
     ) -> Result<Option<RenewClearWork>, StoreError> {
         let tx = self.conn.transaction()?;
         let row: Option<RenewClearCandidate> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT r.id, r.agent_id, r.incarnation_id, i.rex_session_id, i.rex_block_id,
                         i.backend_kind, i.native_session_id, i.last_prompt_submitted_at_ms, r.settle_gap_ms
                  FROM renews r
                  JOIN incarnations i ON i.id = r.incarnation_id
                  WHERE r.phase = 'ready' AND i.state = 'ready'
                  ORDER BY r.id ASC LIMIT 1",
-                [],
-                |r| {
-                    Ok(RenewClearCandidate {
-                        renew_id: r.get(0)?,
-                        agent_id: r.get(1)?,
-                        incarnation_id: r.get(2)?,
-                        rex_session_id: r.get(3)?,
-                        rex_block_id: r.get(4)?,
-                        backend_kind: r.get(5)?,
-                        native_session_id: r.get(6)?,
-                        last_prompt_ts: r.get(7)?,
-                        settle_gap_ms: r.get(8)?,
-                    })
-                },
-            )
+            )?
+            .query_row([], |r| {
+                Ok(RenewClearCandidate {
+                    renew_id: r.get(0)?,
+                    agent_id: r.get(1)?,
+                    incarnation_id: r.get(2)?,
+                    rex_session_id: r.get(3)?,
+                    rex_block_id: r.get(4)?,
+                    backend_kind: r.get(5)?,
+                    native_session_id: r.get(6)?,
+                    last_prompt_ts: r.get(7)?,
+                    settle_gap_ms: r.get(8)?,
+                })
+            })
             .optional()?;
         let Some(cand) = row else {
             return Ok(None);
@@ -717,7 +720,7 @@ impl Store {
     ) -> Result<Option<RenewInjectWork>, StoreError> {
         let tx = self.conn.transaction()?;
         let rows = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT r.id, r.agent_id, r.incarnation_id, r.cycle, r.resume_prompt,
                         i.rex_session_id, i.rex_block_id, i.backend_kind,
                         r.pre_clear_native_session_id, i.native_session_id,
@@ -884,14 +887,13 @@ impl Store {
     #[must_use]
     pub fn has_active_occupancy_renews(&self) -> bool {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT EXISTS(
                      SELECT 1 FROM renews
                      WHERE phase = 'scheduled' AND every_ms IS NOT NULL
                  )",
-                [],
-                |r| r.get::<_, i64>(0),
             )
+            .and_then(|mut stmt| stmt.query_row([], |r| r.get::<_, i64>(0)))
             .unwrap_or(0)
             != 0
     }
@@ -1722,7 +1724,7 @@ pub(crate) fn terminate_renews_for_incarnation_tx(
 
 fn sweep_due_scheduled_renews_tx(tx: &Transaction<'_>, now_ms: i64) -> Result<(), StoreError> {
     let candidates = {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "SELECT r.id, r.schedule_id, r.agent_id, r.incarnation_id, r.requester_agent_id,
                     r.prepare_prompt, r.resume_prompt, r.prepare_timeout_ms,
                     r.cycle, r.scheduled_at_ms, r.settle_gap_ms
@@ -1851,7 +1853,7 @@ fn trigger_one_scheduled_renew_tx(
 
 fn sweep_prepare_timeouts_tx(tx: &Transaction<'_>, now_ms: i64) -> Result<(), StoreError> {
     let timed_out = {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "SELECT id, schedule_id, agent_id, incarnation_id, on_timeout, every_ms, cycle, ask_message_id
              FROM renews
              WHERE phase = 'preparing' AND prepare_deadline_ms IS NOT NULL AND prepare_deadline_ms <= ?1",

@@ -10,6 +10,7 @@ use super::{
     OscState, RexClient, RexConnection, RexEvent, parse_event_frame, read_next_json_allow_timeout,
 };
 use crate::service::AutoAdoptPolicy;
+use crate::wakeup::WakeupSender;
 
 const COALESCE: Duration = Duration::from_millis(150);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
@@ -33,7 +34,11 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
-    pub(crate) fn start(client: RexClient, policy: AutoAdoptPolicy) -> Self {
+    pub(crate) fn start(
+        client: RexClient,
+        policy: AutoAdoptPolicy,
+        wakeup: Option<WakeupSender>,
+    ) -> Self {
         let dirty = Arc::new(Signals::default());
         let stop = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&dirty);
@@ -45,7 +50,10 @@ impl Watch {
                     // There is no replay cursor across connections. Cover the
                     // subscription gap even if Rex is now completely quiet.
                     signal.inventory.store(true, Ordering::Relaxed);
-                    if listen(&mut stream, &policy, &signal, &done) {
+                    if let Some(ref w) = wakeup {
+                        w.wake();
+                    }
+                    if listen(&mut stream, &policy, &signal, wakeup.as_ref(), &done) {
                         delay = COALESCE;
                     }
                 }
@@ -60,6 +68,16 @@ impl Watch {
             stop,
             reader: Some(reader),
             next: Instant::now() + COALESCE,
+        }
+    }
+
+    pub(crate) fn next_refresh_at(&self) -> Option<Instant> {
+        if self.dirty.inventory.load(Ordering::Relaxed)
+            || self.dirty.deliveries.load(Ordering::Relaxed)
+        {
+            Some(self.next)
+        } else {
+            None
         }
     }
 
@@ -95,6 +113,7 @@ fn listen(
     conn: &mut RexConnection,
     policy: &AutoAdoptPolicy,
     dirty: &Signals,
+    wakeup: Option<&WakeupSender>,
     stop: &AtomicBool,
 ) -> bool {
     if conn
@@ -126,6 +145,9 @@ fn listen(
             through = event.seq;
             if should_refresh(&event, policy) {
                 dirty.inventory.store(true, Ordering::Relaxed);
+                if let Some(w) = wakeup {
+                    w.wake();
+                }
             } else if matches!(
                 event.root_status(),
                 Some(OscState::Idle | OscState::Done | OscState::Working)
@@ -133,6 +155,9 @@ fn listen(
                 // A modal may have cleared. Only recheck due deliveries.
                 // Each target still needs its own live preflight.
                 dirty.deliveries.store(true, Ordering::Relaxed);
+                if let Some(w) = wakeup {
+                    w.wake();
+                }
             }
         }
     }

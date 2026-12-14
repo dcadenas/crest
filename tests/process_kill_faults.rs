@@ -738,13 +738,18 @@ fn assert_single_notice(daemon: &DaemonProcess, kind: &str) {
 fn kill_after_retire_close_write_marks_unknown_and_never_recloses() {
     let (_dir, rex, daemon2) = kill_during_close_block_retire("retire_after_write_before_response");
     assert!(!rex.block_exists("block:worker"), "block.close reached rex");
-    assert_single_notice(&daemon2, "operation_unknown");
 
     // Rex is the liveness authority: the closed block reconciles to `lost`, never `ready`.
     let who = json_of(&daemon2, &["who", "--all"]);
     let worker = agent_named(&who, "worker");
     assert_eq!(worker["incarnation_state"], "lost");
     assert_eq!(worker["addressable"], false);
+
+    let notices = json_of(&daemon2, &["notices"]);
+    let list = notices["notices"].as_array().expect("notices array");
+    assert_eq!(list.len(), 2, "notices: {notices}");
+    assert!(list.iter().any(|n| n["kind"] == "operation_unknown"));
+    assert!(list.iter().any(|n| n["kind"] == "incarnation_lost"));
 
     let (ok, _, err) = run_crest(
         &daemon2,

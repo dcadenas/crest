@@ -4,15 +4,19 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::rex::{
-    ForegroundProcessCheck, OscStatusObservation, PromptInjectionResult, RexClient, RexError,
-    RexSnapshot, TerminalLaunch,
+    ForegroundProcessCheck, OscStatusObservation, PromptInjectionResult, RexClient, RexConnection,
+    RexError, RexSnapshot, TerminalLaunch,
 };
+use crate::wakeup::WakeupSender;
 
 /// Default worker threads serving Rex lanes concurrently.
 const DEFAULT_WORKERS: usize = 4;
+
+/// Maximum idle age for reusing an `event_scope = "all"` observation connection.
+const OBSERVE_IDLE_TTL: Duration = Duration::from_secs(5);
 
 /// One unit of Rex work executed off the daemon main loop. FIFO within a [`Lane`].
 #[derive(Debug)]
@@ -134,13 +138,29 @@ impl RexExec {
     /// Spawn the default Rex worker pool.
     #[must_use]
     pub fn spawn(client: RexClient) -> Self {
-        Self::spawn_workers(client, DEFAULT_WORKERS)
+        Self::spawn_workers_with_wakeup(client, DEFAULT_WORKERS, None)
+    }
+
+    /// Spawn the default Rex worker pool with a daemon wakeup handle.
+    #[must_use]
+    pub(crate) fn spawn_with_wakeup(client: RexClient, wakeup: Option<WakeupSender>) -> Self {
+        Self::spawn_workers_with_wakeup(client, DEFAULT_WORKERS, wakeup)
     }
 
     /// Spawn `workers` worker threads (at least 1).
     #[must_use]
-    #[allow(clippy::needless_pass_by_value)]
     pub fn spawn_workers(client: RexClient, workers: usize) -> Self {
+        Self::spawn_workers_with_wakeup(client, workers, None)
+    }
+
+    /// Spawn `workers` worker threads (at least 1) with an optional daemon wakeup handle.
+    #[must_use]
+    #[allow(clippy::needless_pass_by_value)]
+    pub(crate) fn spawn_workers_with_wakeup(
+        client: RexClient,
+        workers: usize,
+        wakeup: Option<WakeupSender>,
+    ) -> Self {
         let workers = workers.max(1);
         let (job_tx, job_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -150,8 +170,9 @@ impl RexExec {
             let client = client.clone();
             let event_tx = event_tx.clone();
             let job_rx = Arc::clone(&job_rx);
+            let wakeup = wakeup.clone();
             handles.push(thread::spawn(move || {
-                worker_loop(&client, &job_rx, &event_tx);
+                worker_loop(&client, &job_rx, &event_tx, wakeup.as_ref());
             }));
         }
         Self {
@@ -291,7 +312,49 @@ fn coalescing_leader(queue: &VecDeque<Work>, job: &RexJob) -> Option<u64> {
     })
 }
 
-fn worker_loop(client: &RexClient, job_rx: &Mutex<Receiver<Work>>, event_tx: &Sender<RexEvent>) {
+#[derive(Default)]
+struct WorkerConns {
+    session: Option<RexConnection>,
+    observe: Option<(RexConnection, Instant)>,
+}
+
+impl WorkerConns {
+    fn take_session(&mut self) -> Option<RexConnection> {
+        let mut conn = self.session.take()?;
+        if conn.is_alive() {
+            conn.clear_buffered_events();
+            Some(conn)
+        } else {
+            None
+        }
+    }
+
+    fn put_session(&mut self, conn: RexConnection) {
+        self.session = Some(conn);
+    }
+
+    fn take_observe(&mut self) -> Option<RexConnection> {
+        let (mut conn, last_used) = self.observe.take()?;
+        if last_used.elapsed() <= OBSERVE_IDLE_TTL && conn.is_alive() {
+            conn.clear_buffered_events();
+            Some(conn)
+        } else {
+            None
+        }
+    }
+
+    fn put_observe(&mut self, conn: RexConnection) {
+        self.observe = Some((conn, Instant::now()));
+    }
+}
+
+fn worker_loop(
+    client: &RexClient,
+    job_rx: &Mutex<Receiver<Work>>,
+    event_tx: &Sender<RexEvent>,
+    wakeup: Option<&WakeupSender>,
+) {
+    let mut conns = WorkerConns::default();
     loop {
         let job = {
             let guard = job_rx
@@ -303,32 +366,122 @@ fn worker_loop(client: &RexClient, job_rx: &Mutex<Receiver<Work>>, event_tx: &Se
             }
         };
         let job_id = job_id_of(&job.job);
-        let result = execute_job(client, job);
+        let result = execute_job(client, &mut conns, job);
         let _ = event_tx.send(RexEvent { job_id, result });
+        if let Some(w) = wakeup {
+            w.wake();
+        }
     }
 }
 
-fn execute_job(client: &RexClient, work: Work) -> Result<RexJobResult, RexError> {
+const fn is_read_only_job(job: &RexJob) -> bool {
+    matches!(
+        job,
+        RexJob::Snapshot { .. } | RexJob::CheckBlockStatus { .. } | RexJob::WaitReadyStep { .. }
+    )
+}
+
+fn check_expected_instance(conn: &RexConnection, expected: &str) -> Result<(), RexError> {
+    if expected != conn.instance_id() {
+        return Err(RexError::Rejected {
+            method: "session.bootstrap".into(),
+            code: "rex_restarted".into(),
+            status: 409,
+            message: "Rex restarted. Inspect 'crest who --refresh' and adopt the intended running program again.".into(),
+        });
+    }
+    Ok(())
+}
+
+fn execute_job(
+    client: &RexClient,
+    conns: &mut WorkerConns,
+    work: Work,
+) -> Result<RexJobResult, RexError> {
     let job = work.job;
     if matches!(job, RexJob::Snapshot { .. }) {
-        return client.snapshot().map(RexJobResult::Snapshot);
+        if let Some(mut conn) = conns.take_session() {
+            match conn.snapshot() {
+                Ok(snap) => {
+                    conns.put_session(conn);
+                    return Ok(RexJobResult::Snapshot(snap));
+                }
+                Err(RexError::Unavailable(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let mut conn = client.open_session()?;
+        let snap = conn.snapshot()?;
+        conns.put_session(conn);
+        return Ok(RexJobResult::Snapshot(snap));
     }
+
     let instance = work
         .instance
         .ok_or_else(|| RexError::Unavailable("missing bound Rex instance".into()))?;
     let observe =
         matches!(&job, RexJob::InjectPrompt { observe_timeout, .. } if !observe_timeout.is_zero());
-    let mut conn = client.for_instance(&instance, observe).map_err(|error| {
-        if matches!(job, RexJob::CloseBlock { guard: Some(_), .. }) {
+    let guarded_close = matches!(job, RexJob::CloseBlock { guard: Some(_), .. });
+
+    let map_conn_err = |error: RexError| {
+        if guarded_close {
             crate::rex::RetireGuard::refused(&error.to_string())
         } else {
             error
         }
-    })?;
+    };
+
+    let cached = if observe {
+        conns.take_observe()
+    } else {
+        conns.take_session()
+    };
+
+    let (mut conn, reused) = if let Some(conn) = cached {
+        check_expected_instance(&conn, &instance).map_err(map_conn_err)?;
+        (conn, true)
+    } else {
+        let conn = client
+            .for_instance(&instance, observe)
+            .map_err(map_conn_err)?;
+        (conn, false)
+    };
+
+    let res = run_bound_job(&mut conn, &job);
+    if reused && is_read_only_job(&job) && matches!(res, Err(RexError::Unavailable(_))) {
+        drop(conn);
+        let mut fresh = client
+            .for_instance(&instance, observe)
+            .map_err(map_conn_err)?;
+        let retry = run_bound_job(&mut fresh, &job);
+        if !matches!(
+            retry,
+            Err(RexError::Unavailable(_) | RexError::Malformed(_))
+        ) {
+            if observe {
+                conns.put_observe(fresh);
+            } else {
+                conns.put_session(fresh);
+            }
+        }
+        return retry;
+    }
+
+    if !matches!(res, Err(RexError::Unavailable(_) | RexError::Malformed(_))) {
+        if observe {
+            conns.put_observe(conn);
+        } else {
+            conns.put_session(conn);
+        }
+    }
+    res
+}
+
+fn run_bound_job(conn: &mut RexConnection, job: &RexJob) -> Result<RexJobResult, RexError> {
     match job {
         RexJob::Snapshot { .. } => unreachable!(),
         RexJob::SpawnTerminal { launch, .. } => {
-            let block_id = conn.spawn_terminal(&launch)?;
+            let block_id = conn.spawn_terminal(launch)?;
             Ok(RexJobResult::Spawned { block_id })
         }
         RexJob::SetBlockLabel {
@@ -340,11 +493,11 @@ fn execute_job(client: &RexClient, work: Work) -> Result<RexJobResult, RexError>
             ..
         } => {
             conn.set_block_label_with_faults(
-                &session_id,
-                &block_id,
-                &label,
+                session_id,
+                block_id,
+                label,
                 window_label.as_deref(),
-                with_faults,
+                *with_faults,
             )?;
             Ok(RexJobResult::Unit)
         }
@@ -355,9 +508,9 @@ fn execute_job(client: &RexClient, work: Work) -> Result<RexJobResult, RexError>
             ..
         } => {
             if let Some(guard) = guard {
-                conn.check_retire_guard(&session_id, &block_id, &guard)?;
+                conn.check_retire_guard(session_id, block_id, guard)?;
             }
-            conn.close_block(&session_id, &block_id)?;
+            conn.close_block(session_id, block_id)?;
             Ok(RexJobResult::Unit)
         }
         RexJob::CheckBlockStatus {
@@ -365,12 +518,12 @@ fn execute_job(client: &RexClient, work: Work) -> Result<RexJobResult, RexError>
             block_id,
             expected_foreground_pid,
             ..
-        } => execute_check_block_status(&mut conn, &session_id, &block_id, expected_foreground_pid),
+        } => execute_check_block_status(conn, session_id, block_id, *expected_foreground_pid),
         RexJob::WaitReadyStep {
             session_id,
             block_id,
             ..
-        } => execute_program_status(&mut conn, &session_id, &block_id),
+        } => execute_program_status(conn, session_id, block_id),
         RexJob::InjectPrompt {
             session_id,
             block_id,
@@ -380,11 +533,11 @@ fn execute_job(client: &RexClient, work: Work) -> Result<RexJobResult, RexError>
             ..
         } => conn
             .inject_prompt(
-                &session_id,
-                &block_id,
-                &text,
-                observe_timeout,
-                expected_foreground_pid,
+                session_id,
+                block_id,
+                text,
+                *observe_timeout,
+                *expected_foreground_pid,
             )
             .map(RexJobResult::Prompt),
         RexJob::ClearBlock {
@@ -394,25 +547,24 @@ fn execute_job(client: &RexClient, work: Work) -> Result<RexJobResult, RexError>
             expected_foreground_pid,
             ..
         } => conn
-            .clear_block(&session_id, &block_id, &command, expected_foreground_pid)
+            .clear_block(session_id, block_id, command, *expected_foreground_pid)
             .map(RexJobResult::Prompt),
     }
 }
 
 fn execute_check_block_status(
-    conn: &mut crate::rex::RexConnection,
+    conn: &mut RexConnection,
     session_id: &str,
     block_id: &str,
     expected_foreground_pid: Option<i64>,
 ) -> Result<RexJobResult, RexError> {
     if let Some(pid) = expected_foreground_pid {
-        match conn.check_foreground_process(session_id, block_id, pid)? {
-            ForegroundProcessCheck::Active => {}
-            ForegroundProcessCheck::BusyChild => return Ok(RexJobResult::ForegroundBusy),
-            ForegroundProcessCheck::Exited => {
-                return Ok(RexJobResult::TargetProcessExited { pid });
-            }
-        }
+        let (check, obs) = conn.check_status_and_process(session_id, block_id, pid)?;
+        return match check {
+            ForegroundProcessCheck::Active => Ok(RexJobResult::ProgramStatus(obs)),
+            ForegroundProcessCheck::BusyChild => Ok(RexJobResult::ForegroundBusy),
+            ForegroundProcessCheck::Exited => Ok(RexJobResult::TargetProcessExited { pid }),
+        };
     }
     execute_program_status(conn, session_id, block_id)
 }
@@ -435,69 +587,104 @@ fn execute_program_status(
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
     use tungstenite::Message;
 
     fn start_counting_rex_server(
         socket_path: &std::path::Path,
         delay: Duration,
-    ) -> (Arc<AtomicUsize>, JoinHandle<()>) {
+    ) -> (Arc<AtomicUsize>, Arc<AtomicBool>, JoinHandle<()>) {
         let listener = UnixListener::bind(socket_path).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
         let count = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
         let count_bg = Arc::clone(&count);
+        let stop_bg = Arc::clone(&stop);
         let handle = thread::spawn(move || {
-            for _ in 0..2 {
-                let Ok((stream, _)) = listener.accept() else {
-                    break;
-                };
-                let c = Arc::clone(&count_bg);
-                thread::spawn(move || {
-                    #[allow(clippy::result_large_err, clippy::unnecessary_wraps)]
-                    fn accept_cb(
-                        _: &tungstenite::handshake::server::Request,
-                        mut resp: tungstenite::handshake::server::Response,
-                    ) -> Result<
-                        tungstenite::handshake::server::Response,
-                        tungstenite::handshake::server::ErrorResponse,
-                    > {
-                        resp.headers_mut().insert(
-                            "Sec-WebSocket-Protocol",
-                            "rex.control.v1".parse().expect("hdr"),
-                        );
-                        Ok(resp)
-                    }
-                    let mut ws = tungstenite::accept_hdr(stream, accept_cb).expect("ws");
-                    let _ = ws.read(); // hello
-                    let welcome = serde_json::json!({
-                        "type": "welcome",
-                        "protocol": "rex.control.v1",
-                        "api_revision": 37,
-                    });
-                    let _ = ws.send(Message::Text(welcome.to_string().into()));
-                    while let Ok(Message::Text(txt)) = ws.read() {
-                        let req: serde_json::Value =
-                            serde_json::from_str(txt.as_ref()).expect("json");
-                        let id = req["id"].as_str().unwrap_or("1");
-                        let method = req["method"].as_str().unwrap_or("");
-                        if method == "session.bootstrap" {
-                            c.fetch_add(1, Ordering::SeqCst);
-                            if !delay.is_zero() {
-                                thread::sleep(delay);
+            let mut clients = Vec::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let c = Arc::clone(&count_bg);
+                        let s = Arc::clone(&stop_bg);
+                        clients.push(thread::spawn(move || {
+                            #[allow(clippy::result_large_err, clippy::unnecessary_wraps)]
+                            fn accept_cb(
+                                _: &tungstenite::handshake::server::Request,
+                                mut resp: tungstenite::handshake::server::Response,
+                            ) -> Result<
+                                tungstenite::handshake::server::Response,
+                                tungstenite::handshake::server::ErrorResponse,
+                            > {
+                                resp.headers_mut().insert(
+                                    "Sec-WebSocket-Protocol",
+                                    "rex.control.v1".parse().expect("hdr"),
+                                );
+                                Ok(resp)
                             }
-                            let resp = serde_json::json!({
-                                "type": "response",
-                                "id": id,
-                                "seq": 0,
-                                "payload": { "server_status":{"instance_id":"test"}, "attach_all":{"sessions":[]} }
+                            let mut ws = tungstenite::accept_hdr(stream, accept_cb).expect("ws");
+                            let _ = ws.read(); // hello
+                            let welcome = serde_json::json!({
+                                "type": "welcome",
+                                "protocol": "rex.control.v1",
+                                "api_revision": 37,
                             });
-                            let _ = ws.send(Message::Text(resp.to_string().into()));
-                        }
+                            let _ = ws.send(Message::Text(welcome.to_string().into()));
+                            while !s.load(Ordering::Relaxed) {
+                                match ws.read() {
+                                    Ok(Message::Text(txt)) => {
+                                        let req: serde_json::Value =
+                                            serde_json::from_str(txt.as_ref()).expect("json");
+                                        let id = req["id"].as_str().unwrap_or("1");
+                                        let method = req["method"].as_str().unwrap_or("");
+                                        if method == "session.bootstrap" || method == "session.list"
+                                        {
+                                            c.fetch_add(1, Ordering::SeqCst);
+                                            if !delay.is_zero() {
+                                                thread::sleep(delay);
+                                            }
+                                            let payload = if method == "session.bootstrap" {
+                                                serde_json::json!({
+                                                    "server_status": {"instance_id": "test"},
+                                                    "attach_all": {"sessions": []}
+                                                })
+                                            } else {
+                                                serde_json::json!({ "sessions": [] })
+                                            };
+                                            let resp = serde_json::json!({
+                                                "type": "response",
+                                                "id": id,
+                                                "seq": 0,
+                                                "payload": payload,
+                                            });
+                                            let _ = ws.send(Message::Text(resp.to_string().into()));
+                                        }
+                                    }
+                                    Err(tungstenite::Error::Io(ref e))
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) => {}
+                                    _ => break,
+                                }
+                            }
+                        }));
                     }
-                });
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in clients {
+                let _ = h.join();
             }
         });
-        (count, handle)
+        (count, stop, handle)
     }
 
     fn drain_n(exec: &mut RexExec, n: usize, timeout: Duration) -> Vec<RexEvent> {
@@ -517,7 +704,8 @@ mod tests {
     fn queued_snapshots_coalesce_while_in_flight_snapshot_is_not_joined() {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("rex.sock");
-        let (count, server_handle) = start_counting_rex_server(&sock, Duration::from_millis(70));
+        let (count, stop, server_handle) =
+            start_counting_rex_server(&sock, Duration::from_millis(70));
 
         let mut exec = RexExec::spawn_workers(RexClient::new(&sock, Duration::from_secs(2)), 1);
         // Job 1 starts immediately (in_flight).
@@ -536,6 +724,104 @@ mod tests {
             "in-flight snapshot must not be joined; queued snapshots coalesce"
         );
         drop(exec);
+        stop.store(true, Ordering::Relaxed);
         let _ = server_handle.join();
+    }
+
+    #[test]
+    fn worker_reuses_session_connection_and_rejects_mismatched_instance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("rex.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let bootstrap_count = Arc::new(AtomicUsize::new(0));
+        let boot_bg = Arc::clone(&bootstrap_count);
+
+        let server = thread::spawn(move || {
+            #[allow(clippy::result_large_err, clippy::unnecessary_wraps)]
+            fn accept_cb(
+                _: &tungstenite::handshake::server::Request,
+                mut resp: tungstenite::handshake::server::Response,
+            ) -> Result<
+                tungstenite::handshake::server::Response,
+                tungstenite::handshake::server::ErrorResponse,
+            > {
+                resp.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    "rex.control.v1".parse().expect("hdr"),
+                );
+                Ok(resp)
+            }
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut ws = tungstenite::accept_hdr(stream, accept_cb).expect("ws");
+            let _ = ws.read(); // hello
+            let welcome = serde_json::json!({
+                "type": "welcome",
+                "protocol": "rex.control.v1",
+                "api_revision": 37,
+            });
+            let _ = ws.send(Message::Text(welcome.to_string().into()));
+            while let Ok(Message::Text(txt)) = ws.read() {
+                let req: serde_json::Value = serde_json::from_str(txt.as_ref()).expect("json");
+                let id = req["id"].as_str().unwrap_or("1");
+                let payload = match req["method"].as_str() {
+                    Some("session.bootstrap") => {
+                        boot_bg.fetch_add(1, Ordering::SeqCst);
+                        serde_json::json!({
+                            "server_status": { "instance_id": "inst-1" },
+                            "attach_all": { "sessions": [] }
+                        })
+                    }
+                    Some("session.list") => serde_json::json!({ "sessions": [] }),
+                    Some("block.method") => serde_json::json!({ "records": [] }),
+                    _ => serde_json::json!({}),
+                };
+                let resp = serde_json::json!({
+                    "type": "response",
+                    "id": id,
+                    "seq": 1,
+                    "payload": payload,
+                });
+                let _ = ws.send(Message::Text(resp.to_string().into()));
+            }
+        });
+
+        let mut exec = RexExec::spawn_workers(RexClient::new(&sock, Duration::from_secs(2)), 1);
+        exec.submit_snapshot(1);
+        exec.submit_bound(
+            RexJob::CheckBlockStatus {
+                job_id: 2,
+                session_id: "session:1".into(),
+                block_id: "block:1".into(),
+                expected_foreground_pid: None,
+            },
+            Ok("inst-1".into()),
+        );
+        exec.submit_bound(
+            RexJob::CheckBlockStatus {
+                job_id: 3,
+                session_id: "session:1".into(),
+                block_id: "block:1".into(),
+                expected_foreground_pid: None,
+            },
+            Ok("inst-2".into()),
+        );
+
+        let events = drain_n(&mut exec, 3, Duration::from_secs(3));
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            bootstrap_count.load(Ordering::SeqCst),
+            1,
+            "single worker should reuse one session connection across jobs"
+        );
+        assert!(events[0].result.is_ok());
+        assert!(events[1].result.is_ok());
+        assert!(matches!(
+            &events[2].result,
+            Err(RexError::Rejected { code, .. }) if code == "rex_restarted"
+        ));
+        drop(exec);
+        let _ = server.join();
     }
 }

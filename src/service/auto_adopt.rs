@@ -167,7 +167,6 @@ impl CrestService {
         for block in &snapshot.blocks {
             if !policy.allows_known_agents(&block.session_id)
                 || counts.get(&block.label) != Some(&1)
-                || !self.store.unclaimed(&block.label, Some(&block.block_id))?
             {
                 continue;
             }
@@ -177,7 +176,10 @@ impl CrestService {
             let known_custom_ok = known_backend.is_some()
                 && !is_default_rex_label(&block.label)
                 && valid_crest_name(&block.label);
-            if !direct_ok && !known_custom_ok {
+            if (!direct_ok && !known_custom_ok)
+                || !self.store.block_unclaimed(&block.block_id)?
+                || !self.store.unclaimed(&block.label, Some(&block.block_id))?
+            {
                 continue;
             }
             let binding = self.adopt_block(

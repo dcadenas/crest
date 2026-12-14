@@ -17,4 +17,5 @@ pub mod store_renew;
 pub mod store_waiter;
 pub mod test_fault;
 pub mod time;
+pub(crate) mod wakeup;
 pub mod workspace_trust;

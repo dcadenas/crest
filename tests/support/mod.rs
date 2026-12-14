@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -61,6 +62,7 @@ pub struct FakeRexInner {
     pub spawn_count: usize,
     /// Initial OSC 7501 state for spawned blocks (`None` means `idle`).
     pub spawn_osc_state: Option<String>,
+    client_streams: Vec<UnixStream>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +90,9 @@ impl FakeRexServer {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if let Ok(cloned) = stream.try_clone() {
+                            inner_bg.lock().unwrap().client_streams.push(cloned);
+                        }
                         let c_inner = Arc::clone(&inner_bg);
                         let c_stop = Arc::clone(&stop_bg);
                         clients.push(thread::spawn(move || {
@@ -190,7 +195,11 @@ impl FakeRexServer {
     }
 
     pub fn restart(&self) {
-        self.inner.lock().unwrap().generation += 1;
+        let mut g = self.inner.lock().unwrap();
+        g.generation += 1;
+        for stream in g.client_streams.drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 
     pub fn transfer(&self, block: &str, session: &str) {
@@ -373,10 +382,15 @@ fn serve_client(stream: UnixStream, inner: &Arc<Mutex<FakeRexInner>>, stop: &Arc
         return;
     }
 
-    let mut attached: HashSet<String> = HashSet::new();
+    let conn_gen = inner.lock().unwrap().generation;
+    let mut event_scope_all = false;
+    let mut inventory_status_remaining: usize = 0;
     let mut seq: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
+        if inner.lock().unwrap().generation != conn_gen {
+            break;
+        }
         let Ok(msg) = ws.read() else { break };
         let Message::Text(txt) = msg else { continue };
         let Ok(req) = serde_json::from_str::<Value>(txt.as_ref()) else {
@@ -387,14 +401,21 @@ fn serve_client(stream: UnixStream, inner: &Arc<Mutex<FakeRexInner>>, stop: &Arc
         }
         let id = req["id"].as_str().unwrap_or("0").to_string();
         let method = req["method"].as_str().unwrap_or_default();
-        let outcome = dispatch_rex_method(method, &req["payload"], inner, &mut attached);
+        let outcome = dispatch_rex_method(method, &req["payload"], inner, &mut event_scope_all);
 
-        // The first targeted status read follows bootstrap directly. A
-        // periodic inventory issues list_blocks first and cannot take this pause.
-        if id == "2" && method == "block.method" && req["payload"]["method"] == "program_status" {
-            let pause = inner.lock().unwrap().pauses.remove("status");
-            if let Some(pause) = pause {
-                pause.wait();
+        if method == "session.list_blocks"
+            && let Ok(ref ok_val) = outcome.payload
+            && let Some(arr) = ok_val["blocks"].as_array()
+        {
+            inventory_status_remaining += arr.len();
+        } else if method == "block.method" && req["payload"]["method"] == "program_status" {
+            if inventory_status_remaining > 0 {
+                inventory_status_remaining -= 1;
+            } else {
+                let pause = inner.lock().unwrap().pauses.remove("status");
+                if let Some(pause) = pause {
+                    pause.wait();
+                }
             }
         }
 
@@ -460,7 +481,7 @@ fn dispatch_rex_method(
     method: &str,
     payload: &Value,
     inner: &Arc<Mutex<FakeRexInner>>,
-    attached: &mut HashSet<String>,
+    event_scope_all: &mut bool,
 ) -> DispatchOutcome {
     match method {
         "session.bootstrap" => {
@@ -476,7 +497,7 @@ fn dispatch_rex_method(
                 .map(|(id, label)| json!({ "session_id": id, "label": label }))
                 .collect();
             if payload["event_scope"] == "all" {
-                attached.extend(g.sessions.iter().map(|(id, _)| id.clone()));
+                *event_scope_all = true;
             }
             DispatchOutcome::ok(json!({
                 "server_status":{"instance_id":format!("fake-{}",g.generation)},
@@ -541,7 +562,9 @@ fn dispatch_rex_method(
                 DispatchOutcome::err("not_found", 404, format!("no block {blk}"))
             }
         }
-        "block.method" if payload["method"] == "input" => handle_input(payload, inner, attached),
+        "block.method" if payload["method"] == "input" => {
+            handle_input(payload, inner, *event_scope_all)
+        }
         "block.method" => handle_block_method(payload, inner),
         other => DispatchOutcome::err("not_found", 404, format!("unknown method {other}")),
     }
@@ -765,7 +788,7 @@ fn handle_block_method(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> Dis
 fn handle_input(
     payload: &Value,
     inner: &Arc<Mutex<FakeRexInner>>,
-    attached: &HashSet<String>,
+    event_scope_all: bool,
 ) -> DispatchOutcome {
     let sess = payload["session_id"]
         .as_str()
@@ -796,7 +819,7 @@ fn handle_input(
         } else if let Some(key) = part["key"].as_str() {
             bytes += 1;
             b.keys.push(key.into());
-            if key == "enter" && b.auto_work_on_enter && attached.contains(&sess) {
+            if key == "enter" && b.auto_work_on_enter && event_scope_all {
                 b.osc_state = "working".into();
                 post_event = Some((sess.clone(), blk.clone()));
             }

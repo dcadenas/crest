@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -26,6 +27,9 @@ pub(crate) mod watch;
 /// an Enter that lands before it settles was observed live leaving `/clear` in
 /// the input unexecuted, so the next prompt was appended to it.
 const CLEAR_ENTER_DELAY: Duration = Duration::from_millis(300);
+
+/// Maximum number of pipelined RPCs sent before draining responses.
+const MAX_PIPELINE_BATCH: usize = 32;
 
 /// Rex placement configuration when spawning a new terminal block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -461,6 +465,10 @@ impl RexClient {
         RexConnection::bootstrap(ws, scope, self.timeout)
     }
 
+    pub(crate) fn open_session(&self) -> Result<RexConnection, RexError> {
+        self.open("session")
+    }
+
     pub(crate) fn for_instance(
         &self,
         expected: &str,
@@ -489,6 +497,56 @@ impl RexClient {
 }
 
 impl RexConnection {
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    pub(crate) fn clear_buffered_events(&mut self) {
+        self.events.clear();
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        let fd = self.ws.get_ref().as_raw_fd();
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLERR | libc::POLLHUP,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid 1-element `pollfd` for the live socket fd.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+        if rc < 0 {
+            return false;
+        }
+        if rc == 0 {
+            return true;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return false;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            let mut byte = 0_u8;
+            // SAFETY: `fd` is open and `byte` is a 1-byte writable buffer.
+            let n = unsafe {
+                libc::recv(
+                    fd,
+                    (&raw mut byte).cast::<libc::c_void>(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n == 0 {
+                return false;
+            }
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                return matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                );
+            }
+        }
+        true
+    }
     fn bootstrap(
         ws: WebSocket<UnixStream>,
         scope: &str,
@@ -553,55 +611,91 @@ impl RexConnection {
             self.events.retain(|e| e.seq > self.response_seq);
             listing
         };
-        let mut seen = HashSet::new();
-        let mut sessions = Vec::new();
-        let mut blocks = Vec::new();
 
-        if let Some(arr) = sessions_val.get("sessions").and_then(Value::as_array) {
-            for item in arr {
-                let session_id = item
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| RexError::Malformed("session missing session_id".into()))?
-                    .to_string();
-                let label = item
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                sessions.push(SessionSummary {
-                    session_id: session_id.clone(),
-                    label,
-                });
-
-                let list_blocks_val =
-                    self.request("session.list_blocks", &json!({ "session_id": session_id }))?;
-                let block_arr = list_blocks_val
-                    .get("blocks")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        RexError::Malformed("session.list_blocks missing blocks".into())
-                    })?;
-                let window_meta = if block_arr.is_empty() {
-                    HashMap::new()
-                } else {
-                    self.read_session_windows(&session_id)?
-                };
-                for block_val in block_arr {
-                    let obs = self.read_block_observation(
-                        &session_id,
-                        block_val,
-                        &window_meta,
-                        &mut seen,
-                    )?;
-                    blocks.push(obs);
-                }
-            }
-        } else {
+        let Some(arr) = sessions_val.get("sessions").and_then(Value::as_array) else {
             // An incomplete listing must not mark every durable incarnation lost.
             return Err(RexError::Malformed("session.list missing sessions".into()));
+        };
+
+        let mut sessions = Vec::with_capacity(arr.len());
+        for item in arr {
+            let session_id = item
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RexError::Malformed("session missing session_id".into()))?
+                .to_string();
+            let label = item
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            sessions.push(SessionSummary { session_id, label });
         }
+
+        if sessions.is_empty() {
+            return Ok(RexSnapshot {
+                instance_id: self.instance_id.clone(),
+                sessions,
+                blocks: Vec::new(),
+            });
+        }
+
+        let mut session_reqs = Vec::with_capacity(sessions.len() * 2);
+        for sess in &sessions {
+            session_reqs.push((
+                "session.list_blocks",
+                json!({ "session_id": sess.session_id }),
+            ));
+            session_reqs.push(("session.view", json!({ "session_id": sess.session_id })));
+        }
+        let session_resps = self.request_batch(&session_reqs)?;
+        let mut resp_iter = session_resps.into_iter();
+
+        let mut seen = HashSet::new();
+        let mut blocks = Vec::new();
+        let mut terminal_indices = Vec::new();
+        let mut detail_reqs = Vec::new();
+
+        for sess in &sessions {
+            let list_blocks_val = resp_iter.next().ok_or_else(|| {
+                RexError::Malformed("missing session.list_blocks response".into())
+            })??;
+            let view_res = resp_iter
+                .next()
+                .ok_or_else(|| RexError::Malformed("missing session.view response".into()))?;
+            let block_arr = list_blocks_val
+                .get("blocks")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RexError::Malformed("session.list_blocks missing blocks".into()))?;
+            let window_meta = if block_arr.is_empty() {
+                HashMap::new()
+            } else {
+                match view_res {
+                    Ok(view) => parse_session_windows(&view),
+                    Err(RexError::Rejected { .. }) => HashMap::new(),
+                    Err(err) => return Err(err),
+                }
+            };
+            for block_val in block_arr {
+                let obs = parse_block_header(&sess.session_id, block_val, &window_meta, &mut seen)?;
+                if obs.creator_name == REX_TERMINAL_CREATOR {
+                    let obs_idx = blocks.len();
+                    terminal_indices.push(obs_idx);
+                    detail_reqs.push((
+                        "block.method",
+                        block_method_payload(&obs.session_id, &obs.block_id, "process"),
+                    ));
+                    detail_reqs.push((
+                        "block.method",
+                        block_method_payload(&obs.session_id, &obs.block_id, "program_status"),
+                    ));
+                }
+                blocks.push(obs);
+            }
+        }
+
+        self.populate_all_terminal_details(&mut blocks, &terminal_indices, &detail_reqs)?;
 
         Ok(RexSnapshot {
             instance_id: self.instance_id.clone(),
@@ -610,104 +704,52 @@ impl RexConnection {
         })
     }
 
-    fn read_block_observation(
+    fn populate_all_terminal_details(
         &mut self,
-        session_id: &str,
-        block_val: &Value,
-        window_meta: &HashMap<String, (String, usize)>,
-        seen: &mut HashSet<String>,
-    ) -> Result<BlockObservation, RexError> {
-        let block_id = block_val
-            .get("block_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| RexError::Malformed("block missing block_id".into()))?;
-        if !seen.insert(block_id.to_string()) {
-            return Err(RexError::Malformed(
-                "Rex block appeared twice during snapshot".into(),
-            ));
+        blocks: &mut [BlockObservation],
+        terminal_indices: &[usize],
+        detail_reqs: &[(&str, Value)],
+    ) -> Result<(), RexError> {
+        if detail_reqs.is_empty() {
+            return Ok(());
         }
-        let creator_name = block_val
-            .get("creator_name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RexError::Malformed("block missing creator".into()))?
-            .to_string();
-        let block_label = block_val
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let placement = block_val
-            .get("placement")
-            .and_then(Value::as_str)
-            .unwrap_or("placed")
-            .to_string();
-        let window_id = block_val
-            .get("window_id")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let (window_label, window_block_count) = window_id
-            .as_deref()
-            .and_then(|wid| window_meta.get(wid))
-            .map_or((None, 0), |(lbl, cnt)| (Some(lbl.clone()), *cnt));
+        let detail_resps = self.request_batch(detail_reqs)?;
+        let mut detail_iter = detail_resps.into_iter();
+        let mut needs_pwd_indices = Vec::new();
+        let mut pwd_reqs = Vec::new();
 
-        let mut obs = BlockObservation {
-            session_id: session_id.to_string(),
-            block_id: block_id.to_string(),
-            label: block_label,
-            creator_name: creator_name.clone(),
-            placement,
-            window_id,
-            window_label,
-            window_block_count,
-            cwd: None,
-            child_pid: None,
-            foreground_pid: None,
-            foreground_name: None,
-            ancestor_pids: Vec::new(),
-            exited: false,
-            osc_status: None,
-        };
+        for &obs_idx in terminal_indices {
+            // A retained terminal can outlive its process. Never reconcile a partial snapshot.
+            let proc_val = detail_iter
+                .next()
+                .ok_or_else(|| RexError::Malformed("missing process response".into()))??;
+            let status_res = detail_iter
+                .next()
+                .ok_or_else(|| RexError::Malformed("missing program_status response".into()))?;
 
-        if creator_name == REX_TERMINAL_CREATOR {
-            self.populate_terminal_details(&mut obs)?;
+            let obs = &mut blocks[obs_idx];
+            apply_process_observation(obs, &proc_val)?;
+            if let Ok(status_val) = status_res {
+                obs.osc_status = parse_root_program_status(&status_val);
+            }
+            if obs.cwd.is_none() {
+                needs_pwd_indices.push(obs_idx);
+                pwd_reqs.push((
+                    "block.method",
+                    block_method_payload(&obs.session_id, &obs.block_id, "pwd"),
+                ));
+            }
         }
-        Ok(obs)
-    }
 
-    fn populate_terminal_details(&mut self, obs: &mut BlockObservation) -> Result<(), RexError> {
-        // A retained terminal can outlive its process. Never reconcile a partial snapshot.
-        let proc_val = self.block_method(&obs.session_id, &obs.block_id, "process")?;
-        obs.exited = terminal_exited(&proc_val)?;
-        obs.child_pid = proc_val["child"]["pid"].as_i64();
-        if let Some(fg) = proc_val.get("foreground").and_then(Value::as_object) {
-            obs.foreground_pid = fg.get("pid").and_then(Value::as_i64);
-            obs.foreground_name = fg
-                .get("name")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            obs.cwd = fg.get("cwd").and_then(Value::as_str).map(normalize_cwd);
-        }
-        if let Some(ancestors) = proc_val.get("ancestors").and_then(Value::as_array) {
-            obs.ancestor_pids = ancestors
-                .iter()
-                .filter_map(|item| item.get("pid").and_then(Value::as_i64))
-                .collect();
-        }
-        if obs.cwd.is_none()
-            && let Some(child) = proc_val.get("child").and_then(Value::as_object)
-        {
-            obs.cwd = child.get("cwd").and_then(Value::as_str).map(normalize_cwd);
-        }
-        if obs.cwd.is_none()
-            && let Ok(pwd_val) = self.block_method(&obs.session_id, &obs.block_id, "pwd")
-            && let Some(raw_pwd) = pwd_val.get("pwd").and_then(Value::as_str)
-        {
-            obs.cwd = Some(normalize_cwd(raw_pwd));
-        }
-        if let Ok(status_val) = self.block_method(&obs.session_id, &obs.block_id, "program_status")
-        {
-            obs.osc_status = parse_root_program_status(&status_val);
+        if !pwd_reqs.is_empty() {
+            let pwd_resps = self.request_batch(&pwd_reqs)?;
+            for (obs_idx, pwd_res) in needs_pwd_indices.into_iter().zip(pwd_resps) {
+                if let Ok(pwd_val) = pwd_res
+                    && let Some(raw_pwd) = pwd_val.get("pwd").and_then(Value::as_str)
+                {
+                    blocks[obs_idx].cwd = Some(normalize_cwd(raw_pwd));
+                }
+            }
         }
         Ok(())
     }
@@ -908,17 +950,6 @@ impl RexConnection {
         Ok(())
     }
 
-    fn read_session_windows(
-        &mut self,
-        session_id: &str,
-    ) -> Result<HashMap<String, (String, usize)>, RexError> {
-        match self.request("session.view", &json!({ "session_id": session_id })) {
-            Ok(view) => Ok(parse_session_windows(&view)),
-            Err(RexError::Rejected { .. }) => Ok(HashMap::new()),
-            Err(err) => Err(err),
-        }
-    }
-
     fn sync_single_pane_default_window_label(
         &mut self,
         session_id: &str,
@@ -1044,11 +1075,28 @@ impl RexConnection {
         observe_timeout: Duration,
         expected_foreground_pid: Option<i64>,
     ) -> Result<PromptInjectionResult, RexError> {
-        if let Some(held) = self.check_blocked_modal(session_id, block_id)? {
-            return Ok(held);
-        }
         if let Some(pid) = expected_foreground_pid {
-            match self.check_foreground_process(session_id, block_id, pid)? {
+            let results = self.request_batch(&[
+                (
+                    "block.method",
+                    block_method_payload(session_id, block_id, "program_status"),
+                ),
+                (
+                    "block.method",
+                    block_method_payload(session_id, block_id, "process"),
+                ),
+            ])?;
+            let mut iter = results.into_iter();
+            let status_val = iter
+                .next()
+                .ok_or_else(|| RexError::Malformed("missing program_status response".into()))??;
+            if let Some(held) = parse_blocked_modal_from_status(&status_val)? {
+                return Ok(held);
+            }
+            let proc_val = iter
+                .next()
+                .ok_or_else(|| RexError::Malformed("missing process response".into()))??;
+            match parse_foreground_process_check(&proc_val, pid)? {
                 ForegroundProcessCheck::Active => {}
                 ForegroundProcessCheck::BusyChild => {
                     return Ok(PromptInjectionResult::HeldForegroundBusy);
@@ -1057,6 +1105,8 @@ impl RexConnection {
                     return Ok(PromptInjectionResult::TargetProcessExited { pid });
                 }
             }
+        } else if let Some(held) = self.check_blocked_modal(session_id, block_id)? {
+            return Ok(held);
         }
 
         // A status event can race the response to input. Preserve events after the
@@ -1153,6 +1203,44 @@ impl RexConnection {
     /// # Errors
     ///
     /// Returns [`RexError`] on transport drop or malformed Rex `process` payload.
+    pub(crate) fn check_status_and_process(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        expected_foreground_pid: i64,
+    ) -> Result<(ForegroundProcessCheck, Option<OscStatusObservation>), RexError> {
+        let results = self.request_batch(&[
+            (
+                "block.method",
+                block_method_payload(session_id, block_id, "process"),
+            ),
+            (
+                "block.method",
+                block_method_payload(session_id, block_id, "program_status"),
+            ),
+        ])?;
+        let mut iter = results.into_iter();
+        let proc_val = iter
+            .next()
+            .ok_or_else(|| RexError::Malformed("missing process response".into()))??;
+        let check = parse_foreground_process_check(&proc_val, expected_foreground_pid)?;
+        if check != ForegroundProcessCheck::Active {
+            return Ok((check, None));
+        }
+        let status_val = iter
+            .next()
+            .ok_or_else(|| RexError::Malformed("missing program_status response".into()))??;
+        if !status_val["records"].is_array() {
+            return Err(RexError::Malformed("program_status missing records".into()));
+        }
+        Ok((check, parse_root_program_status(&status_val)))
+    }
+
+    /// Verify that a shell-hosted bound agent `expected_pid` still owns `block_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RexError`] on transport drop or malformed Rex `process` payload.
     pub fn check_foreground_process(
         &mut self,
         session_id: &str,
@@ -1160,32 +1248,7 @@ impl RexConnection {
         expected_pid: i64,
     ) -> Result<ForegroundProcessCheck, RexError> {
         let proc_val = self.block_method(session_id, block_id, "process")?;
-        if terminal_exited(&proc_val)? {
-            return Ok(ForegroundProcessCheck::Exited);
-        }
-        let fg_pid = proc_val
-            .get("foreground")
-            .and_then(|fg| fg.get("pid"))
-            .and_then(Value::as_i64);
-        let fg_name = proc_val
-            .get("foreground")
-            .and_then(|fg| fg.get("name"))
-            .and_then(Value::as_str);
-        if fg_pid == Some(expected_pid) && !is_shell_program(fg_name) {
-            return Ok(ForegroundProcessCheck::Active);
-        }
-        let ancestor_has_pid = proc_val
-            .get("ancestors")
-            .and_then(Value::as_array)
-            .is_some_and(|list| {
-                list.iter()
-                    .any(|item| item.get("pid").and_then(Value::as_i64) == Some(expected_pid))
-            });
-        if ancestor_has_pid {
-            Ok(ForegroundProcessCheck::BusyChild)
-        } else {
-            Ok(ForegroundProcessCheck::Exited)
-        }
+        parse_foreground_process_check(&proc_val, expected_pid)
     }
 
     fn check_blocked_modal(
@@ -1195,15 +1258,7 @@ impl RexConnection {
     ) -> Result<Option<PromptInjectionResult>, RexError> {
         // Even a conflicting second root cannot override an explicit modal.
         let status_val = self.block_method(session_id, block_id, "program_status")?;
-        if !status_val["records"].is_array() {
-            return Err(RexError::Malformed("program_status missing records".into()));
-        }
-        if let Some(blocked) = root_records(&status_val).find(|r| r["state"] == "blocked") {
-            return Ok(Some(PromptInjectionResult::HeldInteractiveBlocked {
-                kind: OscBlockedKind::from_rex(blocked["kind"].as_str()),
-            }));
-        }
-        Ok(None)
+        parse_blocked_modal_from_status(&status_val)
     }
 
     fn check_clear_preflight(
@@ -1306,6 +1361,67 @@ impl RexConnection {
         self.request_with_fault(method, payload, None)
     }
 
+    fn request_batch(
+        &mut self,
+        requests: &[(&str, Value)],
+    ) -> Result<Vec<Result<Value, RexError>>, RexError> {
+        let mut results = Vec::with_capacity(requests.len());
+        for chunk in requests.chunks(MAX_PIPELINE_BATCH) {
+            let mut pending: HashMap<String, usize> = HashMap::with_capacity(chunk.len());
+            for (idx, (method, payload)) in chunk.iter().enumerate() {
+                let id = self.next_id.to_string();
+                self.next_id += 1;
+                let frame = json!({
+                    "type": "request",
+                    "id": id,
+                    "method": method,
+                    "payload": payload,
+                });
+                self.ws
+                    .write(Message::Text(frame.to_string().into()))
+                    .map_err(|err| RexError::Unavailable(err.to_string()))?;
+                pending.insert(id, idx);
+            }
+            self.ws
+                .flush()
+                .map_err(|err| RexError::Unavailable(err.to_string()))?;
+
+            let mut chunk_results: Vec<Option<Result<Value, RexError>>> =
+                (0..chunk.len()).map(|_| None).collect();
+            while !pending.is_empty() {
+                let val = read_next_json(&mut self.ws)?;
+                let msg_type = val.get("type").and_then(Value::as_str).unwrap_or_default();
+                if msg_type == "event" {
+                    if let Some(ev) = parse_event_frame(&val) {
+                        self.events.push_back(ev);
+                    }
+                    continue;
+                }
+                if msg_type != "response" {
+                    continue;
+                }
+                let resp_id = val.get("id").and_then(Value::as_str).unwrap_or_default();
+                let Some(idx) = pending.remove(resp_id) else {
+                    continue;
+                };
+                let seq = val["seq"]
+                    .as_u64()
+                    .ok_or_else(|| RexError::Malformed("response missing seq".into()))?;
+                self.response_seq = self.response_seq.max(seq);
+                let parsed = parse_rpc_response_payload(chunk[idx].0, &val);
+                chunk_results[idx] = Some(parsed);
+            }
+            for item in chunk_results {
+                results.push(
+                    item.ok_or_else(|| {
+                        RexError::Malformed("missing pipelined Rex response".into())
+                    })?,
+                );
+            }
+        }
+        Ok(results)
+    }
+
     fn request_with_fault(
         &mut self,
         method: &str,
@@ -1346,28 +1462,172 @@ impl RexConnection {
             if resp_id != id {
                 continue;
             }
-            self.response_seq = val["seq"]
+            let seq = val["seq"]
                 .as_u64()
                 .ok_or_else(|| RexError::Malformed("response missing seq".into()))?;
-            if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
-                return Err(RexError::Rejected {
-                    method: method.to_string(),
-                    code: err_obj
-                        .get("code")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    status: err_obj.get("status").and_then(Value::as_i64).unwrap_or(500),
-                    message: err_obj
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("rex rejected request")
-                        .to_string(),
-                });
-            }
-            return Ok(val.get("payload").cloned().unwrap_or(Value::Null));
+            self.response_seq = seq;
+            return parse_rpc_response_payload(method, &val);
         }
     }
+}
+
+fn parse_rpc_response_payload(method: &str, val: &Value) -> Result<Value, RexError> {
+    if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+        return Err(RexError::Rejected {
+            method: method.to_string(),
+            code: err_obj
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            status: err_obj.get("status").and_then(Value::as_i64).unwrap_or(500),
+            message: err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("rex rejected request")
+                .to_string(),
+        });
+    }
+    Ok(val.get("payload").cloned().unwrap_or(Value::Null))
+}
+
+fn block_method_payload(session_id: &str, block_id: &str, method: &str) -> Value {
+    json!({
+        "session_id": session_id,
+        "block_id": block_id,
+        "method": method,
+        "args": {}
+    })
+}
+
+fn parse_block_header(
+    session_id: &str,
+    block_val: &Value,
+    window_meta: &HashMap<String, (String, usize)>,
+    seen: &mut HashSet<String>,
+) -> Result<BlockObservation, RexError> {
+    let block_id = block_val
+        .get("block_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RexError::Malformed("block missing block_id".into()))?;
+    if !seen.insert(block_id.to_string()) {
+        return Err(RexError::Malformed(
+            "Rex block appeared twice during snapshot".into(),
+        ));
+    }
+    let creator_name = block_val
+        .get("creator_name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RexError::Malformed("block missing creator".into()))?
+        .to_string();
+    let block_label = block_val
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let placement = block_val
+        .get("placement")
+        .and_then(Value::as_str)
+        .unwrap_or("placed")
+        .to_string();
+    let window_id = block_val
+        .get("window_id")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let (window_label, window_block_count) = window_id
+        .as_deref()
+        .and_then(|wid| window_meta.get(wid))
+        .map_or((None, 0), |(lbl, cnt)| (Some(lbl.clone()), *cnt));
+
+    Ok(BlockObservation {
+        session_id: session_id.to_string(),
+        block_id: block_id.to_string(),
+        label: block_label,
+        creator_name,
+        placement,
+        window_id,
+        window_label,
+        window_block_count,
+        cwd: None,
+        child_pid: None,
+        foreground_pid: None,
+        foreground_name: None,
+        ancestor_pids: Vec::new(),
+        exited: false,
+        osc_status: None,
+    })
+}
+
+fn apply_process_observation(obs: &mut BlockObservation, proc_val: &Value) -> Result<(), RexError> {
+    obs.exited = terminal_exited(proc_val)?;
+    obs.child_pid = proc_val["child"]["pid"].as_i64();
+    if let Some(fg) = proc_val.get("foreground").and_then(Value::as_object) {
+        obs.foreground_pid = fg.get("pid").and_then(Value::as_i64);
+        obs.foreground_name = fg
+            .get("name")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        obs.cwd = fg.get("cwd").and_then(Value::as_str).map(normalize_cwd);
+    }
+    if let Some(ancestors) = proc_val.get("ancestors").and_then(Value::as_array) {
+        obs.ancestor_pids = ancestors
+            .iter()
+            .filter_map(|item| item.get("pid").and_then(Value::as_i64))
+            .collect();
+    }
+    if obs.cwd.is_none()
+        && let Some(child) = proc_val.get("child").and_then(Value::as_object)
+    {
+        obs.cwd = child.get("cwd").and_then(Value::as_str).map(normalize_cwd);
+    }
+    Ok(())
+}
+
+fn parse_foreground_process_check(
+    proc_val: &Value,
+    expected_pid: i64,
+) -> Result<ForegroundProcessCheck, RexError> {
+    if terminal_exited(proc_val)? {
+        return Ok(ForegroundProcessCheck::Exited);
+    }
+    let fg_pid = proc_val
+        .get("foreground")
+        .and_then(|fg| fg.get("pid"))
+        .and_then(Value::as_i64);
+    let fg_name = proc_val
+        .get("foreground")
+        .and_then(|fg| fg.get("name"))
+        .and_then(Value::as_str);
+    if fg_pid == Some(expected_pid) && !is_shell_program(fg_name) {
+        return Ok(ForegroundProcessCheck::Active);
+    }
+    let ancestor_has_pid = proc_val
+        .get("ancestors")
+        .and_then(Value::as_array)
+        .is_some_and(|list| {
+            list.iter()
+                .any(|item| item.get("pid").and_then(Value::as_i64) == Some(expected_pid))
+        });
+    if ancestor_has_pid {
+        Ok(ForegroundProcessCheck::BusyChild)
+    } else {
+        Ok(ForegroundProcessCheck::Exited)
+    }
+}
+
+fn parse_blocked_modal_from_status(
+    status_val: &Value,
+) -> Result<Option<PromptInjectionResult>, RexError> {
+    if !status_val["records"].is_array() {
+        return Err(RexError::Malformed("program_status missing records".into()));
+    }
+    if let Some(blocked) = root_records(status_val).find(|r| r["state"] == "blocked") {
+        return Ok(Some(PromptInjectionResult::HeldInteractiveBlocked {
+            kind: OscBlockedKind::from_rex(blocked["kind"].as_str()),
+        }));
+    }
+    Ok(None)
 }
 
 fn build_spawn_request(
@@ -1681,5 +1941,196 @@ mod tests {
         assert_eq!(status.state, OscState::Blocked);
         assert_eq!(status.kind, Some(OscBlockedKind::Permission));
         assert_eq!(status.app.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pipelined_snapshot_handles_multiple_sessions_out_of_order_and_pwd_fallback() {
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+        use tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("rex.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            #[allow(clippy::result_large_err)]
+            let mut ws = tungstenite::accept_hdr(stream, |_: &Request, mut resp: Response| {
+                resp.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    "rex.control.v1".parse().expect("hdr"),
+                );
+                Ok::<Response, ErrorResponse>(resp)
+            })
+            .expect("ws");
+            let _ = ws.read(); // hello
+            ws.send(Message::Text(
+                json!({
+                    "type": "welcome",
+                    "protocol": "rex.control.v1",
+                    "api_revision": 37,
+                })
+                .to_string()
+                .into(),
+            ))
+            .expect("welcome");
+
+            // Handle bootstrap
+            let Message::Text(boot_txt) = ws.read().expect("boot") else {
+                panic!("expected text");
+            };
+            let boot_req: Value = serde_json::from_str(boot_txt.as_ref()).expect("json");
+            ws.send(Message::Text(
+                json!({
+                    "type": "response",
+                    "id": boot_req["id"],
+                    "seq": 1,
+                    "payload": {
+                        "server_status": { "instance_id": "inst-pipe" },
+                        "attach_all": {
+                            "sessions": [
+                                { "session_id": "session:1", "label": "one" },
+                                { "session_id": "session:2", "label": "two" }
+                            ]
+                        }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .expect("boot resp");
+
+            // Read 4 pipelined session requests (2x list_blocks + 2x view) and reply in reverse order!
+            let mut batch1 = Vec::new();
+            for _ in 0..4 {
+                let Message::Text(txt) = ws.read().expect("batch1") else {
+                    panic!("expected text");
+                };
+                batch1.push(serde_json::from_str::<Value>(txt.as_ref()).expect("json"));
+            }
+            for (i, req) in batch1.into_iter().rev().enumerate() {
+                let sid = req["payload"]["session_id"].as_str().unwrap_or_default();
+                let payload = match req["method"].as_str() {
+                    Some("session.list_blocks") if sid == "session:1" => json!({
+                        "blocks": [{
+                            "block_id": "block:a",
+                            "label": "alpha",
+                            "creator_name": REX_TERMINAL_CREATOR,
+                            "placement": "placed",
+                            "window_id": "win:1"
+                        }]
+                    }),
+                    Some("session.list_blocks") => json!({
+                        "blocks": [{
+                            "block_id": "block:b",
+                            "label": "beta",
+                            "creator_name": REX_TERMINAL_CREATOR,
+                            "placement": "placed",
+                            "window_id": "win:2"
+                        }]
+                    }),
+                    Some("session.view") if sid == "session:1" => json!({
+                        "windows": [{
+                            "window_id": "win:1",
+                            "label": "Window 1",
+                            "layers": [{ "blocks": [{ "block_id": "block:a" }] }]
+                        }]
+                    }),
+                    Some("session.view") => json!({
+                        "windows": [{
+                            "window_id": "win:2",
+                            "label": "Repo",
+                            "layers": [{ "blocks": [{ "block_id": "block:b" }] }]
+                        }]
+                    }),
+                    other => panic!("unexpected method {other:?}"),
+                };
+                ws.send(Message::Text(
+                    json!({
+                        "type": "response",
+                        "id": req["id"],
+                        "seq": 2 + i,
+                        "payload": payload,
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .expect("batch1 resp");
+            }
+
+            // Read 4 pipelined block.method requests (process + program_status for 2 blocks), reply out of order.
+            // block:a omits cwd in process so it triggers pwd fallback in batch 3.
+            let mut batch2 = Vec::new();
+            for _ in 0..4 {
+                let Message::Text(txt) = ws.read().expect("batch2") else {
+                    panic!("expected text");
+                };
+                batch2.push(serde_json::from_str::<Value>(txt.as_ref()).expect("json"));
+            }
+            for (i, req) in batch2.into_iter().rev().enumerate() {
+                let bid = req["payload"]["block_id"].as_str().unwrap_or_default();
+                let bm = req["payload"]["method"].as_str().unwrap_or_default();
+                let payload = match (bid, bm) {
+                    ("block:a", "process") => json!({
+                        "last_exit": null,
+                        "foreground": { "pid": 11, "name": "codex" }
+                    }),
+                    ("block:b", "process") => json!({
+                        "last_exit": null,
+                        "foreground": { "pid": 22, "name": "claude", "cwd": "/tmp/b" }
+                    }),
+                    (_, "program_status") => json!({
+                        "records": [{ "state": "idle", "app": "codex" }]
+                    }),
+                    other => panic!("unexpected block method {other:?}"),
+                };
+                ws.send(Message::Text(
+                    json!({
+                        "type": "response",
+                        "id": req["id"],
+                        "seq": 6 + i,
+                        "payload": payload,
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .expect("batch2 resp");
+            }
+
+            // Read 1 pwd fallback request for block:a.
+            let Message::Text(pwd_txt) = ws.read().expect("pwd") else {
+                panic!("expected text");
+            };
+            let pwd_req: Value = serde_json::from_str(pwd_txt.as_ref()).expect("json");
+            assert_eq!(pwd_req["payload"]["block_id"], "block:a");
+            assert_eq!(pwd_req["payload"]["method"], "pwd");
+            ws.send(Message::Text(
+                json!({
+                    "type": "response",
+                    "id": pwd_req["id"],
+                    "seq": 10,
+                    "payload": { "pwd": "file://localhost/tmp/a" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .expect("pwd resp");
+        });
+
+        let client = RexClient::new(&sock, Duration::from_secs(2));
+        let snap = client.snapshot().expect("snapshot");
+        assert_eq!(snap.instance_id, "inst-pipe");
+        assert_eq!(snap.sessions.len(), 2);
+        assert_eq!(snap.blocks.len(), 2);
+        let a = snap.find_block("session:1", "block:a").expect("a");
+        assert_eq!(a.cwd.as_deref(), Some("/tmp/a"));
+        assert_eq!(a.window_label.as_deref(), Some("Window 1"));
+        assert_eq!(a.osc_status.as_ref().map(|s| s.state), Some(OscState::Idle));
+        let b = snap.find_block("session:2", "block:b").expect("b");
+        assert_eq!(b.cwd.as_deref(), Some("/tmp/b"));
+        assert_eq!(b.window_label.as_deref(), Some("Repo"));
+        server.join().expect("server join");
     }
 }

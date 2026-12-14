@@ -292,7 +292,7 @@ impl Store {
         now_ms: i64,
     ) -> Result<Vec<WaiterRetireOutcome>, StoreError> {
         let candidates: Vec<AgentId> = {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT id FROM agents
                  WHERE delivery_transport = 'socket_inbox'
                    AND archived_at_ms IS NULL
@@ -323,7 +323,7 @@ impl Store {
         agent_id: AgentId,
         now_ms: i64,
     ) -> Result<Vec<SocketInboxDelivery>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT d.id, d.message_id, m.kind, COALESCE(s.public_name, 'operator'),
                     m.reply_to_message_id, m.body, m.envelope_text, m.created_at_ms
              FROM deliveries d
@@ -572,7 +572,7 @@ impl Store {
             ensure_active_lease(&self.conn, ask_id, lid, caller_id)?;
         }
 
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT e.seq, e.ask_message_id, e.message_id, e.delivery_id, e.event_kind, e.body, e.created_at_ms,
                     m.sender_agent_id, m.sender_incarnation_id, m.sender_public_name, m.sender_source
              FROM ask_pull_events e JOIN messages m ON m.id=e.message_id
@@ -818,12 +818,11 @@ fn load_obligation_pull_check(
     conn: &rusqlite::Connection,
     ask_id: MessageId,
 ) -> Result<(AgentId, ReplyDelivery, ObligationState), StoreError> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT waiting_agent_id, reply_delivery, state
          FROM obligations WHERE ask_message_id = ?1",
-        params![ask_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
+    )?
+    .query_row(params![ask_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
     .optional()?
     .ok_or_else(|| StoreError::NotFound(format!("ask {ask_id} not found")))
 }
@@ -865,14 +864,14 @@ fn ensure_active_lease(
     lease_id: LeaseId,
     caller_id: AgentId,
 ) -> Result<(), StoreError> {
-    let valid: bool = conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM ask_pull_leases
-             WHERE id = ?1 AND ask_message_id = ?2 AND waiting_agent_id = ?3 AND active = 1
-         )",
-        params![lease_id, ask_id, caller_id],
-        |r| r.get(0),
-    )?;
+    let valid: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM ask_pull_leases
+                 WHERE id = ?1 AND ask_message_id = ?2 AND waiting_agent_id = ?3 AND active = 1
+             )",
+        )?
+        .query_row(params![lease_id, ask_id, caller_id], |r| r.get(0))?;
     if !valid {
         return Err(StoreError::Conflict {
             code: "stale_lease",
@@ -890,14 +889,14 @@ fn ensure_active_lease_tx(
     lease_id: LeaseId,
     caller_id: AgentId,
 ) -> Result<(), StoreError> {
-    let valid: bool = tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM ask_pull_leases
-             WHERE id = ?1 AND ask_message_id = ?2 AND waiting_agent_id = ?3 AND active = 1
-         )",
-        params![lease_id, ask_id, caller_id],
-        |r| r.get(0),
-    )?;
+    let valid: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM ask_pull_leases
+                 WHERE id = ?1 AND ask_message_id = ?2 AND waiting_agent_id = ?3 AND active = 1
+             )",
+        )?
+        .query_row(params![lease_id, ask_id, caller_id], |r| r.get(0))?;
     if !valid {
         return Err(StoreError::Conflict {
             code: "stale_lease",

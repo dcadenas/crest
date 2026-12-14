@@ -5,11 +5,11 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -1879,7 +1879,9 @@ impl DaemonState {
         );
     }
 
-    fn process_due_timers(&mut self) {
+    #[allow(clippy::too_many_lines)]
+    fn process_due_timers(&mut self) -> bool {
+        let mut did_work = false;
         let now = Instant::now();
         let mut remaining = Vec::new();
         let timers = std::mem::take(&mut self.timers);
@@ -1895,6 +1897,7 @@ impl DaemonState {
                     timeout,
                 } => {
                     if at <= now {
+                        did_work = true;
                         let session_id = prepared.terminal.session_id.clone();
                         let instance = self.service.rex_instance(prepared.launch.incarnation_id);
                         let job_id = self.alloc_job_id();
@@ -1938,6 +1941,7 @@ impl DaemonState {
                     recipient_name,
                 } => {
                     if at <= now {
+                        did_work = true;
                         self.active_deliveries.remove(&item.delivery_id);
                         self.enqueue_delivery(DeliveryTask {
                             client_id: Some(client_id),
@@ -1964,6 +1968,7 @@ impl DaemonState {
                     clear,
                 } => {
                     if at <= now {
+                        did_work = true;
                         self.submit_clear_rex(client_id, req, &clear, Store::now_ms());
                     } else {
                         remaining.push(DaemonTimer::ClearSettle {
@@ -1977,16 +1982,18 @@ impl DaemonState {
             }
         }
         self.timers = remaining;
-        self.sweep_parked_reply_polls(now);
+        did_work |= self.sweep_parked_reply_polls(now);
+        did_work
     }
 
-    fn sweep_parked_reply_polls(&mut self, now: Instant) {
+    fn sweep_parked_reply_polls(&mut self, now: Instant) -> bool {
         let expired: Vec<u64> = self
             .parked_reply_polls
             .iter()
             .filter(|(_, p)| p.deadline <= now)
             .map(|(cid, _)| *cid)
             .collect();
+        let did_work = !expired.is_empty();
         for client_id in expired {
             if let Some(parked) = self.parked_reply_polls.remove(&client_id) {
                 let res = self
@@ -2001,6 +2008,7 @@ impl DaemonState {
                 self.send_client_result(client_id, &parked.req, res);
             }
         }
+        did_work
     }
 
     fn tick(&mut self) {
@@ -2784,14 +2792,18 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     listener.set_nonblocking(true)?;
     test_fault::pause("daemon_bound");
 
+    let (wakeup_tx, wakeup_rx) = crate::wakeup::pipe()?;
     let auto_adopt_policy = config.auto_adopt_policy();
-    let mut watch = crate::rex::watch::Watch::start(rex.clone(), auto_adopt_policy);
-    let exec = RexExec::spawn(rex);
+    let mut watch =
+        crate::rex::watch::Watch::start(rex.clone(), auto_adopt_policy, Some(wakeup_tx.clone()));
+    let exec = RexExec::spawn_with_wakeup(rex, Some(wakeup_tx));
     let mut state = DaemonState::new(service, exec, config);
     state.request_tick_snapshot();
     let mut last_tick = Instant::now();
+    let mut pollfds: Vec<libc::pollfd> = Vec::new();
 
     while !shutdown.load(Ordering::Relaxed) {
+        wakeup_rx.drain();
         let mut drop_clients = HashSet::new();
         let mut did_work = state.accept_new_clients(&listener);
         did_work |= state.poll_client_reads(&mut drop_clients);
@@ -2801,10 +2813,11 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
             state.handle_rex_event(ev);
         }
 
-        state.process_due_timers();
+        did_work |= state.process_due_timers();
         if !state.tick_snapshot_in_flight
             && let Some(refresh) = watch.take_refresh()
         {
+            did_work = true;
             match refresh {
                 crate::rex::watch::Refresh::Inventory => state.request_tick_snapshot(),
                 crate::rex::watch::Refresh::Deliveries => {
@@ -2816,6 +2829,7 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
         }
 
         if last_tick.elapsed() >= config.tick_interval {
+            did_work = true;
             state.tick();
             last_tick = Instant::now();
         }
@@ -2823,16 +2837,107 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
         did_work |= state.flush_client_writes(&mut drop_clients);
 
         if !drop_clients.is_empty() {
+            did_work = true;
             state.cleanup_dropped_clients(&drop_clients, Store::now_ms());
         }
 
-        if !did_work {
-            thread::sleep(Duration::from_millis(10));
+        if !did_work && !shutdown.load(Ordering::Relaxed) {
+            poll_wait(
+                &listener,
+                &wakeup_rx,
+                &state,
+                &watch,
+                last_tick,
+                config.tick_interval,
+                &mut pollfds,
+            );
         }
     }
 
     let _ = fs::remove_file(&config.socket_path);
     Ok(())
+}
+
+fn poll_wait(
+    listener: &UnixListener,
+    wakeup_rx: &crate::wakeup::WakeupReceiver,
+    state: &DaemonState,
+    watch: &crate::rex::watch::Watch,
+    last_tick: Instant,
+    tick_interval: Duration,
+    pollfds: &mut Vec<libc::pollfd>,
+) {
+    pollfds.clear();
+    pollfds.push(libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    pollfds.push(libc::pollfd {
+        fd: wakeup_rx.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    for client in &state.clients {
+        let mut events: i16 = 0;
+        if matches!(
+            client.phase,
+            ClientPhase::ReadingRequest | ClientPhase::InboxStream { .. }
+        ) {
+            events |= libc::POLLIN;
+        }
+        if client.write_pos < client.write_buf.len() {
+            events |= libc::POLLOUT;
+        }
+        if events != 0 {
+            pollfds.push(libc::pollfd {
+                fd: client.stream.as_raw_fd(),
+                events,
+                revents: 0,
+            });
+        }
+    }
+
+    let now = Instant::now();
+    let mut earliest = (last_tick + tick_interval).min(now + Duration::from_millis(100));
+    for timer in &state.timers {
+        let at = match timer {
+            DaemonTimer::ReadyPoll { at, .. }
+            | DaemonTimer::StartSettle { at, .. }
+            | DaemonTimer::ClearSettle { at, .. } => *at,
+        };
+        if at < earliest {
+            earliest = at;
+        }
+    }
+    for parked in state.parked_reply_polls.values() {
+        if parked.deadline < earliest {
+            earliest = parked.deadline;
+        }
+    }
+    for client in &state.clients {
+        if client.phase == ClientPhase::ReadingRequest {
+            let idle_deadline = client.accepted_at + CLIENT_READ_IDLE_TIMEOUT;
+            if idle_deadline < earliest {
+                earliest = idle_deadline;
+            }
+        }
+    }
+    if !state.tick_snapshot_in_flight
+        && let Some(refresh_at) = watch.next_refresh_at()
+        && refresh_at < earliest
+    {
+        earliest = refresh_at;
+    }
+
+    let wait = earliest.saturating_duration_since(now);
+    let mut timeout_ms = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX);
+    if !wait.is_zero() && timeout_ms == 0 {
+        timeout_ms = 1;
+    }
+    let nfds = libc::nfds_t::try_from(pollfds.len()).unwrap_or(libc::nfds_t::MAX);
+    // SAFETY: `pollfds` is valid for `nfds` elements for the duration of `poll(2)`.
+    let _ = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds, timeout_ms) };
 }
 
 /// Ensure the parent directory exists and no live `crestd` already owns `socket_path`.
