@@ -91,6 +91,7 @@ impl CrestService {
             // No label writes or launches. The same daemon serializes this
             // check and the binding transaction with manual lifecycle requests.
             let binding = self.adopt_block(
+                &snapshot.instance_id,
                 block,
                 AdoptParams {
                     name: Some(block.label.clone()),

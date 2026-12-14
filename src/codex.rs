@@ -4,6 +4,7 @@
 //! The caller decides what a local instruction means.
 
 use crate::domain::{IncarnationId, IncarnationState};
+use crate::paths::same_dir;
 use crate::service::CallerContext;
 use crate::store::AgentRecord;
 use crate::time::parse_rfc3339_ms;
@@ -321,13 +322,6 @@ fn read_rollout(
     }
     file.rewind().map_err(|e| e.to_string())?;
     history(BufReader::new(file.take(len)), thread, cwd, query)
-}
-
-fn same_dir(one: &Path, two: &Path) -> bool {
-    one == two
-        || one
-            .canonicalize()
-            .is_ok_and(|v| two.canonicalize().is_ok_and(|w| w == v))
 }
 
 fn codex_home() -> Result<PathBuf, String> {

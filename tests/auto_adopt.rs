@@ -40,7 +40,7 @@ fn direct(name: &str) -> Value {
 
 fn terminal(rex: &FakeRexServer, session: &str, id: &str, label: &str, process: Value) {
     rex.add_block(session, id, label, "/work");
-    rex.set_reply(id, "program_status", None);
+    rex.set_reply(id, "program_status", Some(json!({"records":[]})));
     rex.set_reply(id, "process", Some(process));
 }
 

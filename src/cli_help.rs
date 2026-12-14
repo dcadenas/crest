@@ -286,7 +286,8 @@ const COMMANDS: &[CommandHelp] = &[
         usage: &["report [--live] [--active]"],
         notes: &[
             "Check rex_observed before treating the report as a live observation.",
-            "With --live, verify database_path and rex_socket_path before managing a fleet.",
+            "With --live, verify database_path, rex_socket_path, rex_api_revision and rex_instance_id.",
+            "If Rex could not be observed, check rex_error before acting.",
         ],
     },
     CommandHelp {

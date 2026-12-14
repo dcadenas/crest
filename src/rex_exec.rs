@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::rex::{
-    OscStatusObservation, PromptInjectionResult, RexClient, RexError, RexSnapshot, SpawnPlacement,
+    OscStatusObservation, PromptInjectionResult, RexClient, RexError, RexSnapshot, TerminalLaunch,
 };
 
 /// Default worker threads serving Rex lanes concurrently.
@@ -16,18 +16,10 @@ const DEFAULT_WORKERS: usize = 4;
 /// One unit of Rex work executed off the daemon main loop. FIFO within a [`Lane`].
 #[derive(Debug)]
 pub enum RexJob {
-    /// Full live Rex snapshot (`session.list` + `session.list_blocks` + block details).
+    /// Full live Rex snapshot (`session.bootstrap` + `session.list_blocks` + block details).
     Snapshot { job_id: u64 },
     /// Spawn a terminal block via `session.new_split`, `session.new_window`, or `session.new_block`.
-    SpawnTerminal {
-        job_id: u64,
-        session_id: String,
-        placement: SpawnPlacement,
-        has_placed_blocks: bool,
-        label: String,
-        cwd: String,
-        command: Vec<String>,
-    },
+    SpawnTerminal { job_id: u64, launch: TerminalLaunch },
     /// Update a block's display label via `session.set_block_label`.
     SetBlockLabel {
         job_id: u64,
@@ -55,7 +47,7 @@ pub enum RexJob {
         session_id: String,
         block_id: String,
     },
-    /// Inject a prompt envelope via `block.event` (`paste` + `key(enter)` + observe).
+    /// Inject one atomic paste and Enter and observe the target's status.
     InjectPrompt {
         job_id: u64,
         session_id: String,
@@ -63,7 +55,7 @@ pub enum RexJob {
         text: String,
         observe_timeout: Duration,
     },
-    /// Submit a backend clear command (`/clear` or `/new`) via `block.event`.
+    /// Submit a backend clear command with time for the slash menu to settle.
     ClearBlock {
         job_id: u64,
         session_id: String,
@@ -93,14 +85,20 @@ pub struct RexEvent {
 enum Lane {
     Snapshot,
     Session(String),
-    Block(String, String),
+    Block(String),
+}
+
+/// Bind before enqueuing. A queued write must never follow a server restart.
+struct Work {
+    job: RexJob,
+    instance: Option<String>,
 }
 
 /// Bounded thread pool executing Rex requests off the daemon accept/tick thread.
 pub struct RexExec {
-    job_tx: Option<Sender<RexJob>>,
+    job_tx: Option<Sender<Work>>,
     event_rx: Receiver<RexEvent>,
-    queued: HashMap<Lane, VecDeque<RexJob>>,
+    queued: HashMap<Lane, VecDeque<Work>>,
     in_flight: HashMap<Lane, u64>,
     coalesced: HashMap<u64, Vec<u64>>,
     pending_events: VecDeque<RexEvent>,
@@ -160,28 +158,49 @@ impl RexExec {
         }
     }
 
+    pub fn submit_snapshot(&mut self, job_id: u64) {
+        self.enqueue(Work {
+            job: RexJob::Snapshot { job_id },
+            instance: None,
+        });
+    }
+
+    pub(crate) fn submit_bound(&mut self, job: RexJob, instance: Result<String, RexError>) {
+        match instance {
+            Ok(id) => self.enqueue(Work {
+                job,
+                instance: Some(id),
+            }),
+            Err(e) => self.pending_events.push_back(RexEvent {
+                job_id: job_id_of(&job),
+                result: Err(e),
+            }),
+        }
+    }
+
     /// Queue `job` behind any active work on its lane, or dispatch immediately.
     ///
     /// Never coalesces into an already in-flight `Snapshot`; only coalesces
     /// into a `Snapshot` still waiting in the lane queue.
-    pub fn submit(&mut self, job: RexJob) {
-        let lane = lane_for(&job);
+    fn enqueue(&mut self, work: Work) {
+        let job = &work.job;
+        let lane = lane_for(job);
         if let Some(queue) = self.queued.get_mut(&lane) {
-            if let Some(leader) = coalescing_leader(queue, &job) {
+            if let Some(leader) = coalescing_leader(queue, job) {
                 self.coalesced
                     .entry(leader)
                     .or_default()
-                    .push(job_id_of(&job));
+                    .push(job_id_of(job));
                 return;
             }
-            queue.push_back(job);
+            queue.push_back(work);
             return;
         }
         if self.in_flight.contains_key(&lane) {
-            self.queued.entry(lane).or_default().push_back(job);
+            self.queued.entry(lane).or_default().push_back(work);
             return;
         }
-        self.dispatch(lane, job);
+        self.dispatch(lane, work);
     }
 
     /// Non-blocking poll for the next completed [`RexEvent`].
@@ -220,11 +239,11 @@ impl RexExec {
         }
     }
 
-    fn dispatch(&mut self, lane: Lane, job: RexJob) {
-        let job_id = job_id_of(&job);
+    fn dispatch(&mut self, lane: Lane, work: Work) {
+        let job_id = job_id_of(&work.job);
         self.in_flight.insert(lane, job_id);
         if let Some(tx) = &self.job_tx {
-            let _ = tx.send(job);
+            let _ = tx.send(work);
         }
     }
 }
@@ -245,51 +264,27 @@ const fn job_id_of(job: &RexJob) -> u64 {
 fn lane_for(job: &RexJob) -> Lane {
     match job {
         RexJob::Snapshot { .. } => Lane::Snapshot,
-        RexJob::SpawnTerminal { session_id, .. } => Lane::Session(session_id.clone()),
-        RexJob::SetBlockLabel {
-            session_id,
-            block_id,
-            ..
-        }
-        | RexJob::CloseBlock {
-            session_id,
-            block_id,
-            ..
-        }
-        | RexJob::CheckBlockStatus {
-            session_id,
-            block_id,
-            ..
-        }
-        | RexJob::WaitReadyStep {
-            session_id,
-            block_id,
-            ..
-        }
-        | RexJob::InjectPrompt {
-            session_id,
-            block_id,
-            ..
-        }
-        | RexJob::ClearBlock {
-            session_id,
-            block_id,
-            ..
-        } => Lane::Block(session_id.clone(), block_id.clone()),
+        RexJob::SpawnTerminal { launch, .. } => Lane::Session(launch.session_id.clone()),
+        RexJob::SetBlockLabel { block_id, .. }
+        | RexJob::CloseBlock { block_id, .. }
+        | RexJob::CheckBlockStatus { block_id, .. }
+        | RexJob::WaitReadyStep { block_id, .. }
+        | RexJob::InjectPrompt { block_id, .. }
+        | RexJob::ClearBlock { block_id, .. } => Lane::Block(block_id.clone()),
     }
 }
 
-fn coalescing_leader(queue: &VecDeque<RexJob>, job: &RexJob) -> Option<u64> {
+fn coalescing_leader(queue: &VecDeque<Work>, job: &RexJob) -> Option<u64> {
     if !matches!(job, RexJob::Snapshot { .. }) {
         return None;
     }
-    queue.iter().find_map(|queued| match queued {
+    queue.iter().find_map(|queued| match &queued.job {
         RexJob::Snapshot { job_id } => Some(*job_id),
         _ => None,
     })
 }
 
-fn worker_loop(client: &RexClient, job_rx: &Mutex<Receiver<RexJob>>, event_tx: &Sender<RexEvent>) {
+fn worker_loop(client: &RexClient, job_rx: &Mutex<Receiver<Work>>, event_tx: &Sender<RexEvent>) {
     loop {
         let job = {
             let guard = job_rx
@@ -300,53 +295,33 @@ fn worker_loop(client: &RexClient, job_rx: &Mutex<Receiver<RexJob>>, event_tx: &
                 Err(_) => return,
             }
         };
-        let job_id = job_id_of(&job);
+        let job_id = job_id_of(&job.job);
         let result = execute_job(client, job);
         let _ = event_tx.send(RexEvent { job_id, result });
     }
 }
 
-fn close_block(
-    client: &RexClient,
-    session_id: &str,
-    block_id: &str,
-    guard: Option<&crate::rex::RetireGuard>,
-) -> Result<RexJobResult, RexError> {
-    let mut conn = client.connect().map_err(|err| {
-        if guard.is_some() {
-            crate::rex::RetireGuard::refused(&err.to_string())
+fn execute_job(client: &RexClient, work: Work) -> Result<RexJobResult, RexError> {
+    let job = work.job;
+    if matches!(job, RexJob::Snapshot { .. }) {
+        return client.snapshot().map(RexJobResult::Snapshot);
+    }
+    let instance = work
+        .instance
+        .ok_or_else(|| RexError::Unavailable("missing bound Rex instance".into()))?;
+    let observe =
+        matches!(&job, RexJob::InjectPrompt { observe_timeout, .. } if !observe_timeout.is_zero());
+    let mut conn = client.for_instance(&instance, observe).map_err(|error| {
+        if matches!(job, RexJob::CloseBlock { guard: Some(_), .. }) {
+            crate::rex::RetireGuard::refused(&error.to_string())
         } else {
-            err
+            error
         }
     })?;
-    if let Some(guard) = guard {
-        conn.check_retire_guard(session_id, block_id, guard)?;
-    }
-    conn.close_block(session_id, block_id)?;
-    Ok(RexJobResult::Unit)
-}
-
-fn execute_job(client: &RexClient, job: RexJob) -> Result<RexJobResult, RexError> {
     match job {
-        RexJob::Snapshot { .. } => client.snapshot().map(RexJobResult::Snapshot),
-        RexJob::SpawnTerminal {
-            session_id,
-            placement,
-            has_placed_blocks,
-            label,
-            cwd,
-            command,
-            ..
-        } => {
-            let mut conn = client.connect()?;
-            let block_id = conn.spawn_terminal(
-                &session_id,
-                &placement,
-                has_placed_blocks,
-                &label,
-                &cwd,
-                &command,
-            )?;
+        RexJob::Snapshot { .. } => unreachable!(),
+        RexJob::SpawnTerminal { launch, .. } => {
+            let block_id = conn.spawn_terminal(&launch)?;
             Ok(RexJobResult::Spawned { block_id })
         }
         RexJob::SetBlockLabel {
@@ -356,7 +331,6 @@ fn execute_job(client: &RexClient, job: RexJob) -> Result<RexJobResult, RexError
             with_faults,
             ..
         } => {
-            let mut conn = client.connect()?;
             conn.set_block_label_with_faults(&session_id, &block_id, &label, with_faults)?;
             Ok(RexJobResult::Unit)
         }
@@ -365,33 +339,30 @@ fn execute_job(client: &RexClient, job: RexJob) -> Result<RexJobResult, RexError
             block_id,
             guard,
             ..
-        } => close_block(client, &session_id, &block_id, guard.as_ref()),
+        } => {
+            if let Some(guard) = guard {
+                conn.check_retire_guard(&session_id, &block_id, &guard)?;
+            }
+            conn.close_block(&session_id, &block_id)?;
+            Ok(RexJobResult::Unit)
+        }
         RexJob::CheckBlockStatus {
             session_id,
             block_id,
             ..
-        } => {
-            let mut conn = client.connect()?;
-            match conn.block_method(&session_id, &block_id, "program_status") {
-                Ok(val) => Ok(RexJobResult::ProgramStatus(
-                    crate::rex::parse_root_program_status(&val),
-                )),
-                Err(RexError::Rejected { .. }) => Ok(RexJobResult::ProgramStatus(None)),
-                Err(err) => Err(err),
-            }
         }
-        RexJob::WaitReadyStep {
+        | RexJob::WaitReadyStep {
             session_id,
             block_id,
             ..
         } => {
-            let mut conn = client.connect()?;
-            match conn.block_method(&session_id, &block_id, "program_status") {
-                Ok(val) => Ok(RexJobResult::ProgramStatus(
-                    crate::rex::parse_root_program_status(&val),
-                )),
-                Err(_) => Ok(RexJobResult::ProgramStatus(None)),
+            let val = conn.block_method(&session_id, &block_id, "program_status")?;
+            if !val["records"].is_array() {
+                return Err(RexError::Malformed("program_status missing records".into()));
             }
+            Ok(RexJobResult::ProgramStatus(
+                crate::rex::parse_root_program_status(&val),
+            ))
         }
         RexJob::InjectPrompt {
             session_id,
@@ -399,21 +370,17 @@ fn execute_job(client: &RexClient, job: RexJob) -> Result<RexJobResult, RexError
             text,
             observe_timeout,
             ..
-        } => {
-            let mut conn = client.connect()?;
-            conn.inject_prompt(&session_id, &block_id, &text, observe_timeout)
-                .map(RexJobResult::Prompt)
-        }
+        } => conn
+            .inject_prompt(&session_id, &block_id, &text, observe_timeout)
+            .map(RexJobResult::Prompt),
         RexJob::ClearBlock {
             session_id,
             block_id,
             command,
             ..
-        } => {
-            let mut conn = client.connect()?;
-            conn.clear_block(&session_id, &block_id, &command)
-                .map(RexJobResult::Prompt)
-        }
+        } => conn
+            .clear_block(&session_id, &block_id, &command)
+            .map(RexJobResult::Prompt),
     }
 }
 
@@ -458,7 +425,7 @@ mod tests {
                     let welcome = serde_json::json!({
                         "type": "welcome",
                         "protocol": "rex.control.v1",
-                        "api_revision": 18,
+                        "api_revision": 37,
                     });
                     let _ = ws.send(Message::Text(welcome.to_string().into()));
                     while let Ok(Message::Text(txt)) = ws.read() {
@@ -466,7 +433,7 @@ mod tests {
                             serde_json::from_str(txt.as_ref()).expect("json");
                         let id = req["id"].as_str().unwrap_or("1");
                         let method = req["method"].as_str().unwrap_or("");
-                        if method == "session.list" {
+                        if method == "session.bootstrap" {
                             c.fetch_add(1, Ordering::SeqCst);
                             if !delay.is_zero() {
                                 thread::sleep(delay);
@@ -475,7 +442,7 @@ mod tests {
                                 "type": "response",
                                 "id": id,
                                 "seq": 0,
-                                "payload": { "sessions": [] }
+                                "payload": { "server_status":{"instance_id":"test"}, "attach_all":{"sessions":[]} }
                             });
                             let _ = ws.send(Message::Text(resp.to_string().into()));
                         }
@@ -507,11 +474,11 @@ mod tests {
 
         let mut exec = RexExec::spawn_workers(RexClient::new(&sock, Duration::from_secs(2)), 1);
         // Job 1 starts immediately (in_flight).
-        exec.submit(RexJob::Snapshot { job_id: 1 });
+        exec.submit_snapshot(1);
         thread::sleep(Duration::from_millis(15));
         // Jobs 2 and 3 arrive while job 1 is in_flight: job 2 queues, job 3 coalesces into job 2.
-        exec.submit(RexJob::Snapshot { job_id: 2 });
-        exec.submit(RexJob::Snapshot { job_id: 3 });
+        exec.submit_snapshot(2);
+        exec.submit_snapshot(3);
 
         let events = drain_n(&mut exec, 3, Duration::from_secs(3));
         assert_eq!(events.len(), 3);

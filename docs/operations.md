@@ -2,6 +2,15 @@
 
 Operational recipes for running `crestd` under systemd and connecting remote Rex clients.
 
+## Before a Rex or Crest upgrade
+
+A Rex server restart can stop every terminal program, including a `crestd` running inside Rex. A [restored layout](https://www.superlogical.com/rex/docs/features/session-restore) may show the same blocks with new shells. Keep the daemon outside the server it watches when possible.
+
+1. Check the actual server with `rex --autostart=false api call server.version`. This build requires control API 37. Select the same socket in both tools. The daemon accepts `--rex-socket PATH` or `CREST_REX_SOCKET`, then checks `REX_SERVER` before platform defaults.
+2. Pause new assignments. Record the results of `crest --rpc-json report --live`, `crest who --all` and `crest pending` privately. For each active agent confirm the logical ID, working directory, harness, native conversation ID and how to resume that exact conversation. Save uncommitted work. A block ID alone cannot resume an agent.
+3. Before upgrading Crest, back up the selected SQLite database with SQLite's `.backup`. **Migration 008** leaves existing terminal bindings without an instance ID. The first complete observation marks these ready bindings lost, even when Rex stayed up. Verify and adopt each surviving program again. The logical identities and earlier receipts remain in the database.
+4. After the upgrade, check `rex_observed`, `rex_api_revision` and `rex_instance_id` in `crest --rpc-json report --live`. Check `rex_error` if the observation failed. Follow [recovery after a Rex restart](../skills/crest/references/lifecycle.md#after-a-rex-restart) before resuming assignments.
+
 ## PATH in Rex-spawned panes
 
 If your `rex.service` unit puts `~/.local/bin` on `PATH` without `~/.cargo/bin`, symlink both binaries there so coding agents spawned inside Rex panes can invoke `crest`:
@@ -71,4 +80,4 @@ systemctl --user enable --now crestd.service
   sudo tailscale serve --bg --yes unix:"$XDG_RUNTIME_DIR/rex/tailnet-serve.sock"
   ```
 
-After restarting `rex.service`, run `crest recover` to reconcile live block state.
+After restarting `rex.service`, follow the [recovery procedure](../skills/crest/references/lifecycle.md#after-a-rex-restart).

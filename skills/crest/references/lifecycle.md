@@ -2,12 +2,12 @@
 
 Read before lifecycle operations beyond the entry procedure.
 
-[Method details](#method-details) · [Automatic registration](#automatic-registration) · [Addressing recovery](#addressing-recovery) · [Native Codex](#native-codex)
+[Method details](#method-details) · [Automatic registration](#automatic-registration) · [After a Rex restart](#after-a-rex-restart) · [Addressing recovery](#addressing-recovery) · [Native Codex](#native-codex)
 
 ## Method details
 
 For a supervisor, inspect `crest --rpc-json report --live` first. Verify
-`result.rex_observed`, `database_path`, `rex_socket_path` and the exact session.
+`result.rex_observed`, `database_path`, `rex_socket_path`, `rex_instance_id` and the exact session. Check `rex_error` if the observation failed.
 Set `CREST_EXPECT_DATABASE` to the expected absolute database path for every
 command in a supervisor. A mismatch fails before any operation, even when two
 databases contain identical numeric IDs.
@@ -54,11 +54,11 @@ for a matching window title. Global caller flags go before the command.
 
   - `--backend` defaults to `codex`. `--cwd` defaults to the caller's working directory.
   - Pass extra harness arguments after `--`, or with repeated `--arg VALUE`. A backend's `--session` stays with that backend.
-  - Repeat `--env KEY=VALUE` for non-secret process settings. These assignments go through the terminal command's argv. Rex supplies its own `REX_*` variables.
+  - Repeat `--env KEY=VALUE` for non-secret process settings. Rex receives them in the terminal environment and can save them with the terminal. Rex supplies its own `REX_*` variables.
   - For scripting, `crest --rpc-json ...` returns the full daemon response. Check both exit status and the individual start and delivery outcomes. An absent response leaves the effect uncertain.
   - Placement: `--placement split|window|detached`, `--split-direction`, `--split-side`, `--anchor-block`, `--window-id`, `--window-label`, `--ratio`, `--focus`. Run `crest start --help` for values.
   - `--tell` or `--ask` delivers a first message once the agent is ready; `--settle-ms` adds a delay before it.
-  - `--wait-ready` waits up to `--readiness-timeout-ms` (default `5000`) for the agent to report `idle` or `working`. During a blocked startup, use `crest report --live` to find the starting block and inspect it in Rex. No message is sent into a modal. If it stays blocked until the deadline, inspect the reported seat before adopting it.
+  - `--wait-ready` waits up to `--readiness-timeout-ms` (default `5000`) for the agent to report `idle` or `working`. During a blocked startup, use `crest report --live` to find the starting block and inspect it in Rex. No message is sent into a modal. Some startup screens, including update and hook review, appear before the first status report. If the deadline expires, inspect the existing block before adopting it. A timeout does not imply the program exited.
   - Crest prepares workspace trust for `claude`, `codex`, `agy` and `pi`. For Codex the launch carries one inline TOML projects table so dotted paths are literal. A linked checkout includes its main repository only when Git's worktree metadata points back to the checkout. An explicit projects override is preserved. These Codex settings last for the invocation. No user config is edited. Set `CREST_DISABLE_WORKSPACE_TRUST=1` on the daemon to handle workspace prompts yourself.
   - If a retired identity holds `--name`, `start` continues it only when `--cwd` matches its recorded `home_cwd`. A different directory is rejected.
   - A live (`starting`, `ready`, or `retiring`) holder blocks the name.
@@ -155,9 +155,27 @@ Replace `SID` with the `session:…` ID from `rex ls` and `my-agent` with the ex
 
 In those sessions a custom block label means “register this program as an agent.” Reserve such labels for agents. The label must be unique across the selected sessions and match `^[a-z][a-z0-9_-]{0,31}$`. Launch the program directly, or in a labelled shell run `exec my-agent` so it replaces the shell. Crest skips ordinary shell prompts and transient child processes. It checks common shells, `$SHELL` and `/etc/shells`. Rex cannot establish the purpose of an arbitrary program. Keep shells and unrelated tools on default labels, especially when using custom shells.
 
-Crest checks existing blocks at startup and new ones during its regular snapshots. `crest who` refreshes the list. First contact with a new alias and the agent's own `crest whoami` can also trigger a check before the next snapshot. A native `session-report` hook can supply the thread ID on launch. Registration records an address. Verify readiness separately before sending a task.
+Crest checks existing blocks at startup. Rex lifecycle events trigger a fresh inventory, including after a reconnect. Periodic checks cover missed events. `crest who` refreshes the list. First contact with a new alias and the agent's own `crest whoami` can also trigger a check before the next snapshot. A native `session-report` hook can supply the thread ID on launch. Registration records an address. Verify readiness separately before sending a task.
 
 If the name or block has a history, inspect `crest who --all` and use explicit `adopt` for deliberate reuse. A renamed agent's former alias stays reserved from automatic registration. Auto-registration leaves previous retirements, handoffs, interrupted operations and obligations alone. A session outside the selected set can still use explicit `adopt` or `start`.
+
+## After a Rex restart
+
+A restored window can contain a fresh shell with the old block ID. Check the program before sending input. If the daemon ran inside Rex, check whether it survived before starting another copy. Use the original database and sockets. A recreated session has a new ID, so check the daemon’s `--auto-adopt-session` selection.
+
+```sh
+crest --rpc-json report --live
+crest who NAME --history
+crest who --all
+rex ls
+rex block ls --session SID
+rex block call process --session SID --block BID
+```
+
+1. Confirm `rex_observed` is true and check the instance, database and selected session. Recover the previous `agent_id`, working directory, backend and native thread ID from the saved inventory or harness history. An empty inventory during a failed observation tells you nothing about running processes.
+2. Check for an existing copy of that conversation. If a resume was requested and it is absent, use that harness’s resume command in the original checkout with its original settings. For example, `rex run --session SID --cwd DIR --label NAME --focus=false -- codex resume THREAD_ID` reopens a specific Codex conversation. Never guess based on the most recent session.
+3. Verify the running thread, block, process and directory again. If the program has no ready binding, run `crest adopt --name NAME --logical-id AGENT_ID --backend BACKEND --rex-session SID --rex-block BID`. Keep the logical ID and expect a new incarnation. A live holder or a conflicting claim needs inspection.
+4. In the resumed Codex conversation use `crest source --bind`. For another harness use its hook or `crest session-report --session-id THREAD_ID --backend BACKEND` from the bound block. Check `crest whoami --session THREAD_ID` and `crest pending`. Keep uncertain submissions for inspection and never replay them blindly.
 
 ## Addressing recovery
 

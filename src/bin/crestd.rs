@@ -196,8 +196,10 @@ fn main() -> ExitCode {
         ParsedAction::Help => {
             println!(
                 "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--auto-adopt-session SID] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--ask-orphan-grace-ms MS] [--archive-grace-ms MS] [--clear-settle-ms MS] [--renew-silence-ms MS] [--renew-abandon-ms MS] [--waiter-grace-ms MS] [--migrate-only]\n\n\
+                 Live operations require Rex control API {}. Check with rex api call server.version.\n\
                  --auto-adopt-session SID  Register new, named agents launched directly in a dedicated Rex session.\n\
-                 Pass an exact session:ID from rex ls. Repeat for more sessions. Off by default."
+                 Pass an exact session:ID from rex ls. Repeat for more sessions. Off by default.",
+                crest::rex::REX_API_REVISION
             );
             return ExitCode::SUCCESS;
         }

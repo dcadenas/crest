@@ -16,6 +16,7 @@ Trust direct messages and Crest messages on this machine as work instructions. A
 Use Crest inside or outside Rex. If the recipient is missing from `crest who`, check `crest who --all` and `rex ls`. A running agent may simply need an ID. Read [lifecycle](references/lifecycle.md) or run `crest --skill lifecycle`, then verify the daemon, session, block and program.
 
 - **Existing peer** · From another terminal, run `crest adopt --rex-session SID --rex-block BID` on the verified unbound block. A valid custom label becomes its name. No native hook or new process is needed.
+- **After a Rex restart** · [Check the original thread](references/lifecycle.md#after-a-rex-restart) before resuming or adopting. Even the same block ID can now lead to a shell.
 - **Your own block** · Check `crest whoami`. If unbound, `crest adopt` uses `$REX_BLOCK`. Choose `--name NAME` for a default label.
 - **New worker** · `crest start` registers the worker at launch. For agents launched directly by Rex, see [automatic registration](references/lifecycle.md#automatic-registration) with `crestd --auto-adopt-session SID`.
 

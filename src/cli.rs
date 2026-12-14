@@ -874,7 +874,10 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
     };
 
     let cwd = match cwd {
-        Some(c) => c,
+        Some(c) if c.trim().is_empty() => {
+            return Err(CliError::Usage("--cwd must not be empty".into()));
+        }
+        Some(c) => std::path::absolute(c)?.to_string_lossy().into_owned(),
         None => env::current_dir()?.to_string_lossy().into_owned(),
     };
 

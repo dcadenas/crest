@@ -5,6 +5,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Compare the working directory supplied by a caller with Rex's resolved path.
+pub(crate) fn same_dir(one: &Path, two: &Path) -> bool {
+    one == two
+        || one
+            .canonicalize()
+            .is_ok_and(|v| two.canonicalize().is_ok_and(|w| w == v))
+}
+
 /// Resolved filesystem paths for `crestd`, `crest`, and Rex.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrestPaths {

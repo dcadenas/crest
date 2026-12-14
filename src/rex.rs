@@ -1,4 +1,4 @@
-//! Typed synchronous client for Rex's `rex.control.v1` (API revision 18) WebSocket protocol.
+//! Typed synchronous client for Rex's `rex.control.v1` (API revision 37) WebSocket protocol.
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -15,6 +15,8 @@ use tungstenite::{Error as WsError, WebSocket};
 
 use crate::domain::{OscBlockedKind, OscState, SplitDirection, SplitSide, SubmissionEvidence};
 use crate::test_fault;
+
+pub(crate) mod watch;
 
 /// Pause between pasting a slash command (`/clear`, `/new`) and pressing Enter.
 ///
@@ -50,11 +52,21 @@ pub enum SpawnPlacement {
     Detached,
 }
 
-/// Minimum Rex API revision supported by Crest.
-pub const MIN_REX_API_REVISION: u32 = 18;
+/// A launch request whose key was recorded with its Crest operation.
+#[derive(Debug, Clone)]
+pub struct TerminalLaunch {
+    pub session_id: String,
+    pub placement: SpawnPlacement,
+    pub has_placed_blocks: bool,
+    pub label: String,
+    pub cwd: String,
+    pub command: Vec<String>,
+    pub environment: std::collections::BTreeMap<String, String>,
+    pub key: uuid::Uuid,
+}
 
-/// Maximum Rex API revision supported by Crest (matches `rex 0.1.0-preview.25`).
-pub const MAX_REX_API_REVISION: u32 = 24;
+/// The Rex contract Crest exercises. A newer server can negotiate this exact protocol.
+pub const REX_API_REVISION: u32 = 37;
 
 /// Subprotocol negotiated during the `/api/control` WebSocket upgrade.
 pub const REX_CONTROL_SUBPROTOCOL: &str = "rex.control.v1";
@@ -147,6 +159,8 @@ pub struct SessionSummary {
 /// Authoritative live Rex runtime snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RexSnapshot {
+    /// Changes on a Rex restart, even if all session and block IDs survive.
+    pub instance_id: String,
     /// Active sessions on the Rex server.
     pub sessions: Vec<SessionSummary>,
     /// Active blocks across all sessions.
@@ -184,7 +198,7 @@ pub enum RexError {
     /// Could not open or write/read the Unix stream or WebSocket transport.
     #[error("rex transport unavailable: {0}")]
     Unavailable(String),
-    /// Server failed `rex.control.v1` or API revision `18` handshake.
+    /// Server failed `rex.control.v1` or API revision `37` handshake.
     #[error("rex handshake incompatible: {0}")]
     Incompatible(String),
     /// Rex returned a structured RPC error payload.
@@ -199,6 +213,11 @@ pub enum RexError {
         /// Human-readable error message.
         message: String,
     },
+    /// The launch returned a block, but its identity or working directory is unconfirmed.
+    #[error(
+        "could not verify launched Rex block {block_id}: {reason}. Inspect it before retrying."
+    )]
+    UnverifiedLaunch { block_id: String, reason: String },
     /// Unexpected or malformed frame received from Rex.
     #[error("malformed rex protocol frame: {0}")]
     Malformed(String),
@@ -217,14 +236,45 @@ pub struct RexConnection {
     ws: WebSocket<UnixStream>,
     next_id: u64,
     events: VecDeque<RexEvent>,
-    attached: HashSet<String>,
+    instance_id: String,
+    bootstrap_listing: Option<Value>,
+    response_seq: u64,
     default_timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
 struct RexEvent {
+    seq: u64,
     event_type: String,
     payload: Value,
+}
+
+impl RexEvent {
+    fn root_status(&self) -> Option<OscState> {
+        let inner = &self.payload["event"];
+        let change = &inner["payload"];
+        let data = &change["payload"];
+        if self.event_type != "session_event"
+            || inner["type"] != "block_event"
+            || change["name"] != "program_status_changed"
+            || !has_root_id(data)
+            || !has_root_id(&data["record"])
+        {
+            return None;
+        }
+        OscState::from_rex(data["record"]["state"].as_str()?)
+    }
+
+    fn topology_changed(&self) -> bool {
+        matches!(
+            self.event_type.as_str(),
+            "session_created" | "session_destroyed"
+        ) || (self.event_type == "session_event"
+            && matches!(
+                self.payload["event"]["type"].as_str(),
+                Some("block_created" | "block_closed" | "session_view_changed")
+            ))
+    }
 }
 
 impl RexClient {
@@ -243,13 +293,17 @@ impl RexClient {
         &self.socket_path
     }
 
-    /// Connect to Rex and complete the `rex.control.v1` revision-18 handshake.
+    /// Connect to Rex and complete the `rex.control.v1` revision-37 handshake and subscribe to control events.
     ///
     /// # Errors
     ///
     /// Returns [`RexError::Unavailable`] if the socket cannot connect, or
     /// [`RexError::Incompatible`] if protocol/API revision negotiation fails.
     pub fn connect(&self) -> Result<RexConnection, RexError> {
+        self.open("all")
+    }
+
+    fn open(&self, scope: &str) -> Result<RexConnection, RexError> {
         let stream = UnixStream::connect(&self.socket_path).map_err(|err| {
             RexError::Unavailable(format!("{}: {err}", self.socket_path.display()))
         })?;
@@ -281,18 +335,20 @@ impl RexClient {
             }
         })?;
 
-        if let Some(proto) = response.headers().get("Sec-WebSocket-Protocol")
-            && proto.to_str().ok() != Some(REX_CONTROL_SUBPROTOCOL)
-        {
+        let proto = response
+            .headers()
+            .get("Sec-WebSocket-Protocol")
+            .and_then(|v| v.to_str().ok());
+        if proto != Some(REX_CONTROL_SUBPROTOCOL) {
             return Err(RexError::Incompatible(format!(
-                "unexpected Sec-WebSocket-Protocol: {proto:?}"
+                "expected {REX_CONTROL_SUBPROTOCOL}, received {proto:?}"
             )));
         }
 
         let hello = json!({
             "type": "hello",
-            "api_revision": MAX_REX_API_REVISION,
-            "api_min_revision": MIN_REX_API_REVISION,
+            "api_revision": REX_API_REVISION,
+            "api_min_revision": REX_API_REVISION,
             "client": {
                 "kind": "agent",
                 "name": "crestd",
@@ -302,14 +358,18 @@ impl RexClient {
         ws.send(Message::Text(hello.to_string().into()))
             .map_err(|err| RexError::Unavailable(err.to_string()))?;
 
-        let welcome_val = read_next_json(&mut ws)?;
+        let welcome_val = read_next_json(&mut ws).map_err(|error| {
+            RexError::Incompatible(format!(
+                "need Rex API {REX_API_REVISION}. Check the running server with 'rex api call server.version'. {error}"
+            ))
+        })?;
         let msg_type = welcome_val
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
         if msg_type != "welcome" {
             return Err(RexError::Incompatible(format!(
-                "expected `welcome`, got `{msg_type}`"
+                "need Rex API {REX_API_REVISION} welcome, got `{msg_type}`"
             )));
         }
         let protocol = welcome_val
@@ -326,19 +386,29 @@ impl RexClient {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
-        if !(MIN_REX_API_REVISION..=MAX_REX_API_REVISION).contains(&rev) {
+        if rev != REX_API_REVISION {
             return Err(RexError::Incompatible(format!(
-                "server API revision {rev} outside supported range {MIN_REX_API_REVISION}..={MAX_REX_API_REVISION}"
+                "need Rex API {REX_API_REVISION}, negotiated {rev}. Check 'rex api call server.version'."
             )));
         }
+        RexConnection::bootstrap(ws, scope, self.timeout)
+    }
 
-        Ok(RexConnection {
-            ws,
-            next_id: 1,
-            events: VecDeque::new(),
-            attached: HashSet::new(),
-            default_timeout: self.timeout,
-        })
+    pub(crate) fn for_instance(
+        &self,
+        expected: &str,
+        observe: bool,
+    ) -> Result<RexConnection, RexError> {
+        let conn = self.open(if observe { "all" } else { "session" })?;
+        if expected != conn.instance_id {
+            return Err(RexError::Rejected {
+                method: "session.bootstrap".into(),
+                code: "rex_restarted".into(),
+                status: 409,
+                message: "Rex restarted. Inspect 'crest who --refresh' and adopt the intended running program again.".into(),
+            });
+        }
+        Ok(conn)
     }
 
     /// Take a complete live snapshot of Rex sessions, blocks, processes, `pwd`, and OSC 7501 status.
@@ -347,28 +417,44 @@ impl RexClient {
     ///
     /// Returns [`RexError`] if Rex is unavailable, incompatible, or returns invalid payloads.
     pub fn snapshot(&self) -> Result<RexSnapshot, RexError> {
-        let mut conn = self.connect()?;
-        conn.snapshot()
+        self.open("session")?.snapshot()
     }
 }
 
 impl RexConnection {
-    /// Ensure this control connection is attached to `session_id`.
-    ///
-    /// Rex requires `session.attach` before any session-scoped RPC (`session.list_blocks`,
-    /// `session.new_split`, `session.set_block_label`, `block.close`, `block.method`,
-    /// `block.event`) is accepted.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RexError`] if Rex rejects the attach or the transport drops.
-    pub fn ensure_attached(&mut self, session_id: &str) -> Result<(), RexError> {
-        if self.attached.contains(session_id) {
-            return Ok(());
-        }
-        let _ = self.request("session.attach", &json!({ "session_id": session_id }))?;
-        self.attached.insert(session_id.to_string());
-        Ok(())
+    fn bootstrap(
+        ws: WebSocket<UnixStream>,
+        scope: &str,
+        default_timeout: Duration,
+    ) -> Result<Self, RexError> {
+        let mut conn = Self {
+            ws,
+            next_id: 1,
+            events: VecDeque::new(),
+            instance_id: String::new(),
+            bootstrap_listing: None,
+            response_seq: 0,
+            default_timeout,
+        };
+        // Omitting attach_session_ids would join a selected session as a visible client.
+        let mut boot = conn.request(
+            "session.bootstrap",
+            &json!({
+                "event_scope": scope, "attach_session_ids": []
+            }),
+        )?;
+        boot["server_status"]["instance_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| RexError::Malformed("bootstrap missing server instance ID".into()))?
+            .clone_into(&mut conn.instance_id);
+        conn.bootstrap_listing = Some(
+            boot.get_mut("attach_all")
+                .ok_or_else(|| RexError::Malformed("bootstrap missing session listing".into()))?
+                .take(),
+        );
+        conn.events.retain(|e| e.seq > conn.response_seq);
+        Ok(conn)
     }
 
     /// Take a live snapshot over this established connection.
@@ -377,7 +463,30 @@ impl RexConnection {
     ///
     /// Returns [`RexError`] if Rex RPCs fail.
     pub fn snapshot(&mut self) -> Result<RexSnapshot, RexError> {
-        let sessions_val = self.request("session.list", &json!({}))?;
+        // A transfer can cross two list_blocks calls in either order. Resample
+        // once on the same connection. Never retry a write on this basis.
+        let first = self.read_inventory();
+        if !self.events.iter().any(RexEvent::topology_changed) {
+            return first;
+        }
+        let second = self.read_inventory();
+        if self.events.iter().any(RexEvent::topology_changed) {
+            return Err(RexError::Unavailable(
+                "Rex layout changed during both observations".into(),
+            ));
+        }
+        second
+    }
+
+    fn read_inventory(&mut self) -> Result<RexSnapshot, RexError> {
+        let sessions_val = if let Some(listing) = self.bootstrap_listing.take() {
+            listing
+        } else {
+            let listing = self.request("session.list", &json!({}))?;
+            self.events.retain(|e| e.seq > self.response_seq);
+            listing
+        };
+        let mut seen = HashSet::new();
         let mut sessions = Vec::new();
         let mut blocks = Vec::new();
 
@@ -399,7 +508,6 @@ impl RexConnection {
                     label,
                 });
 
-                self.ensure_attached(&session_id)?;
                 let list_blocks_val =
                     self.request("session.list_blocks", &json!({ "session_id": session_id }))?;
                 let block_arr = list_blocks_val
@@ -414,10 +522,15 @@ impl RexConnection {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| RexError::Malformed("block missing block_id".into()))?;
+                    if !seen.insert(block_id.to_string()) {
+                        return Err(RexError::Malformed(
+                            "Rex block appeared twice during snapshot".into(),
+                        ));
+                    }
                     let creator_name = block_val
                         .get("creator_name")
                         .and_then(Value::as_str)
-                        .unwrap_or(REX_TERMINAL_CREATOR)
+                        .ok_or_else(|| RexError::Malformed("block missing creator".into()))?
                         .to_string();
                     let block_label = block_val
                         .get("label")
@@ -451,11 +564,6 @@ impl RexConnection {
 
                     if creator_name == REX_TERMINAL_CREATOR {
                         self.populate_terminal_details(&mut obs)?;
-                        // Older listings may omit the creator. They remain readable,
-                        // but automatic binding needs positive terminal evidence.
-                        if block_val["creator_name"] != REX_TERMINAL_CREATOR {
-                            obs.child_pid = None;
-                        }
                     }
                     blocks.push(obs);
                 }
@@ -465,7 +573,11 @@ impl RexConnection {
             return Err(RexError::Malformed("session.list missing sessions".into()));
         }
 
-        Ok(RexSnapshot { sessions, blocks })
+        Ok(RexSnapshot {
+            instance_id: self.instance_id.clone(),
+            sessions,
+            blocks,
+        })
     }
 
     fn populate_terminal_details(&mut self, obs: &mut BlockObservation) -> Result<(), RexError> {
@@ -510,7 +622,6 @@ impl RexConnection {
         block_id: &str,
         method: &str,
     ) -> Result<Value, RexError> {
-        self.ensure_attached(session_id)?;
         self.request(
             "block.method",
             &json!({
@@ -522,40 +633,49 @@ impl RexConnection {
         )
     }
 
-    /// Spawn a new Rex terminal block running `command` in `working_directory`.
-    ///
-    /// Uses `session.new_split`, `session.new_window`, or `session.new_block`
-    /// according to `placement` (falling back to `session.new_window` when `Split`
-    /// is requested in a session with no placed blocks and no explicit anchor/window).
-    /// Never emits an `"env"` key inside `options` (`additionalProperties: false` in
-    /// Rex API rev 18).
+    /// Launch one terminal and verify the returned seat before enabling deliveries.
     ///
     /// # Errors
     ///
-    /// Returns [`RexError`] if Rex rejects the spawn or the transport drops.
-    pub fn spawn_terminal(
-        &mut self,
-        session_id: &str,
-        placement: &SpawnPlacement,
-        has_placed_blocks: bool,
-        label: &str,
-        working_directory: &str,
-        command: &[String],
-    ) -> Result<String, RexError> {
+    /// A rejected creation had no effect. Any failure verifying a returned ID
+    /// leaves an uncertain operation for the operator to inspect.
+    pub fn spawn_terminal(&mut self, launch: &TerminalLaunch) -> Result<String, RexError> {
+        let cwd = Path::new(&launch.cwd)
+            .canonicalize()
+            .ok()
+            .filter(|path| path.join(".").is_dir())
+            .ok_or_else(|| RexError::Rejected {
+                method: "start".into(),
+                code: "invalid_cwd".into(),
+                status: 400,
+                message: format!("launch directory {} is no longer accessible", launch.cwd),
+            })?;
         let mut options = serde_json::Map::new();
-        options.insert("cwd".into(), Value::String(working_directory.to_string()));
-        if !command.is_empty() {
-            options.insert(
-                "command".into(),
-                Value::Array(command.iter().cloned().map(Value::String).collect()),
-            );
-        }
+        options.insert("cwd".into(), json!(cwd));
+        options.insert("command".into(), json!(launch.command));
         options.insert("exit".into(), json!({ "on_completion": false }));
+        if !launch.environment.is_empty() {
+            options.insert("env".into(), json!(launch.environment));
+        }
+        // A pinned path needs no shell lookup. On macOS 'none' without
+        // login=false can leave login as the terminal owner.
+        if launch
+            .command
+            .first()
+            .is_some_and(|p| Path::new(p).is_absolute())
+        {
+            options.insert("shell".into(), json!("none"));
+            options.insert("login".into(), json!(false));
+        }
+        let (method, mut payload, is_detached) = build_spawn_request(
+            &launch.session_id,
+            &launch.placement,
+            launch.has_placed_blocks,
+            &launch.label,
+            options,
+        );
+        payload["idempotency_key"] = json!(launch.key.to_string());
 
-        let (method, payload, is_detached) =
-            build_spawn_request(session_id, placement, has_placed_blocks, label, options);
-
-        self.ensure_attached(session_id)?;
         test_fault::pause("start_before_write");
         let result =
             self.request_with_fault(method, &payload, Some("start_after_write_before_response"))?;
@@ -569,6 +689,7 @@ impl RexConnection {
             result
                 .get("block_ids")
                 .and_then(Value::as_array)
+                .filter(|arr| arr.len() == 1)
                 .and_then(|arr| arr.first())
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
@@ -576,7 +697,64 @@ impl RexConnection {
                 })?
                 .to_string()
         };
+        self.verify_launch(launch, &block_id, &cwd)
+            .map_err(|error| RexError::UnverifiedLaunch {
+                block_id: block_id.clone(),
+                reason: error.to_string(),
+            })?;
         Ok(block_id)
+    }
+
+    fn verify_launch(
+        &mut self,
+        launch: &TerminalLaunch,
+        block_id: &str,
+        cwd: &Path,
+    ) -> Result<(), RexError> {
+        // A replayed key can return a closed or moved block. Never accept a label
+        // or a short ID match as proof that the returned block is live.
+        let resolved = self.request(
+            "target.resolve",
+            &json!({"kinds":["block"],"queries":[block_id]}),
+        )?;
+        let row = &resolved["results"][0];
+        let target = &row["target"];
+        if block_id.is_empty()
+            || row["status"] != "resolved"
+            || target["kind"] != "block"
+            || target["block_id"] != block_id
+            || target["session_id"] != launch.session_id
+            || target["label"] != launch.label
+        {
+            return Err(RexError::Malformed(
+                "launch did not resolve to the requested terminal".into(),
+            ));
+        }
+        // Rex falls back to HOME when cwd is inaccessible. Allow the initial
+        // process observation to settle, then require a positive match.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let process = self.block_method(&launch.session_id, block_id, "process")?;
+            if terminal_exited(&process)? {
+                return Err(RexError::Unavailable("launched program exited".into()));
+            }
+            if let Some(raw) = process["foreground"]["cwd"]
+                .as_str()
+                .or_else(|| process["child"]["cwd"].as_str())
+                && Path::new(&normalize_cwd(raw))
+                    .canonicalize()
+                    .is_ok_and(|actual| actual == cwd)
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(RexError::Unavailable(format!(
+                    "could not confirm launch directory {}",
+                    cwd.display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Update a block's display label in Rex.
@@ -608,7 +786,6 @@ impl RexConnection {
         label: &str,
         with_faults: bool,
     ) -> Result<(), RexError> {
-        self.ensure_attached(session_id)?;
         if with_faults {
             test_fault::pause("rename_before_write");
         }
@@ -633,7 +810,7 @@ impl RexConnection {
         guard: &RetireGuard,
     ) -> Result<(), RexError> {
         let read_failed = |e: RexError| RetireGuard::refused(&e.to_string());
-        self.ensure_attached(session).map_err(read_failed)?;
+
         let listing = self
             .request("session.list_blocks", &json!({"session_id":session}))
             .map_err(read_failed)?;
@@ -660,7 +837,10 @@ impl RexConnection {
             .as_str()
             .or_else(|| process["child"]["cwd"].as_str())
             .map(normalize_cwd);
-        if terminal_exited(&process).map_err(read_failed)? || cwd.as_deref() != Some(&guard.cwd) {
+        if terminal_exited(&process).map_err(read_failed)?
+            || !cwd
+                .is_some_and(|path| crate::paths::same_dir(Path::new(&path), Path::new(&guard.cwd)))
+        {
             return Err(RetireGuard::refused(
                 "the program exited or its working directory is unverified",
             ));
@@ -685,7 +865,6 @@ impl RexConnection {
     ///
     /// Returns [`RexError`] if Rex rejects the close or disconnects.
     pub fn close_block(&mut self, session_id: &str, block_id: &str) -> Result<(), RexError> {
-        self.ensure_attached(session_id)?;
         test_fault::pause("retire_before_write");
         let _ = self.request_with_fault(
             "block.close",
@@ -698,7 +877,7 @@ impl RexConnection {
         Ok(())
     }
 
-    /// Inject a prompt envelope into a Rex block using ordered `paste` + `key(enter)`.
+    /// Submit an envelope and Enter in one terminal input operation.
     ///
     /// Checks `program_status` first; if the root record is `blocked`, returns
     /// [`PromptInjectionResult::HeldInteractiveBlocked`] without writing any bytes.
@@ -717,16 +896,14 @@ impl RexConnection {
             return Ok(held);
         }
 
-        // Clear pre-existing events before submitting the new prompt so post-Enter
-        // observation reflects activity caused by this submission.
+        // A status event can race the response to input. Preserve events after the
+        // preflight read, including ones received before the write response.
         self.events.clear();
-        self.submit_paste_and_enter(
+        self.terminal_input(
             session_id,
             block_id,
-            text,
-            Duration::ZERO,
-            Some("deliver_after_paste_before_enter"),
-            None,
+            &json!([{"paste":text},{"key":"enter"}]),
+            Some("deliver_after_write_before_response"),
         )?;
         test_fault::pause("deliver_after_write_before_commit");
 
@@ -755,14 +932,35 @@ impl RexConnection {
             return Ok(held);
         }
         test_fault::pause("clear_before_write");
-        self.submit_paste_and_enter(
+        // Slash-command menus need time to settle on some TUIs.
+        self.terminal_input(
             session_id,
             block_id,
-            command,
-            CLEAR_ENTER_DELAY,
-            None,
-            Some("clear_after_write_before_response"),
+            &json!([{"paste":command}]),
+            Some("clear_after_paste_before_response"),
         )?;
+        std::thread::sleep(CLEAR_ENTER_DELAY);
+        // A modal can open while the TUI completes the slash command. Once a
+        // paste has landed, a failure here is partial input, never a safe retry.
+        let partial = |error: RexError| {
+            RexError::Unavailable(format!("clear command pasted, Enter unconfirmed. {error}"))
+        };
+        if self
+            .check_blocked_modal(session_id, block_id)
+            .map_err(partial)?
+            .is_some()
+        {
+            return Err(RexError::Unavailable(
+                "clear command pasted, withheld Enter because a modal opened".into(),
+            ));
+        }
+        self.terminal_input(
+            session_id,
+            block_id,
+            &json!([{"key":"enter"}]),
+            Some("clear_after_write_before_response"),
+        )
+        .map_err(partial)?;
         Ok(PromptInjectionResult::Delivered {
             evidence: SubmissionEvidence::Unchecked,
         })
@@ -773,11 +971,12 @@ impl RexConnection {
         session_id: &str,
         block_id: &str,
     ) -> Result<Option<PromptInjectionResult>, RexError> {
-        self.ensure_attached(session_id)?;
         // Even a conflicting second root cannot override an explicit modal.
-        if let Ok(status_val) = self.block_method(session_id, block_id, "program_status")
-            && let Some(blocked) = root_records(&status_val).find(|r| r["state"] == "blocked")
-        {
+        let status_val = self.block_method(session_id, block_id, "program_status")?;
+        if !status_val["records"].is_array() {
+            return Err(RexError::Malformed("program_status missing records".into()));
+        }
+        if let Some(blocked) = root_records(&status_val).find(|r| r["state"] == "blocked") {
             return Ok(Some(PromptInjectionResult::HeldInteractiveBlocked {
                 kind: OscBlockedKind::from_rex(blocked["kind"].as_str()),
             }));
@@ -785,54 +984,24 @@ impl RexConnection {
         Ok(None)
     }
 
-    fn submit_paste_and_enter(
+    fn terminal_input(
         &mut self,
         session_id: &str,
         block_id: &str,
-        text: &str,
-        enter_delay: Duration,
-        after_paste_fault: Option<&str>,
-        after_enter_write_fault: Option<&str>,
+        parts: &Value,
+        after_write_fault: Option<&str>,
     ) -> Result<(), RexError> {
-        let _ = self.request(
-            "block.event",
-            &json!({
-                "session_id": session_id,
-                "block_id": block_id,
-                "event": {
-                    "type": "paste",
-                    "payload": { "text": text }
-                }
-            }),
+        let reply = self.request_with_fault(
+            "block.method",
+            &json!({"session_id":session_id, "block_id":block_id,
+                    "method":"input", "args":{"parts":parts}}),
+            after_write_fault,
         )?;
-
-        if let Some(point) = after_paste_fault {
-            test_fault::pause(point);
+        if reply["bytes_written"].as_u64().is_none_or(|n| n == 0) {
+            return Err(RexError::Malformed(
+                "terminal input returned no positive byte count".into(),
+            ));
         }
-        if !enter_delay.is_zero() {
-            std::thread::sleep(enter_delay);
-        }
-
-        let _ = self.request_with_fault(
-            "block.event",
-            &json!({
-                "session_id": session_id,
-                "block_id": block_id,
-                "event": {
-                    "type": "key",
-                    "payload": {
-                        "key": "enter",
-                        "mods": "",
-                        "consumed_mods": "",
-                        "text": "\r",
-                        "unshifted_codepoint": 13,
-                        "composing": false,
-                        "action": "press"
-                    }
-                }
-            }),
-            after_enter_write_fault,
-        )?;
         Ok(())
     }
 
@@ -846,6 +1015,10 @@ impl RexConnection {
         loop {
             while let Some(ev) = self.events.pop_front() {
                 if event_proves_activity(&ev, session_id, block_id) {
+                    self.ws
+                        .get_mut()
+                        .set_read_timeout(Some(self.default_timeout))
+                        .map_err(|err| RexError::Unavailable(err.to_string()))?;
                     return Ok(SubmissionEvidence::Observed);
                 }
             }
@@ -931,6 +1104,9 @@ impl RexConnection {
             if resp_id != id {
                 continue;
             }
+            self.response_seq = val["seq"]
+                .as_u64()
+                .ok_or_else(|| RexError::Malformed("response missing seq".into()))?;
             if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
                 return Err(RexError::Rejected {
                     method: method.to_string(),
@@ -1040,45 +1216,19 @@ fn parse_event_frame(val: &Value) -> Option<RexEvent> {
     let event_type = outer.get("type")?.as_str()?.to_string();
     let payload = outer.get("payload").cloned().unwrap_or(Value::Null);
     Some(RexEvent {
+        seq: val["seq"].as_u64()?,
         event_type,
         payload,
     })
 }
 
 fn event_proves_activity(ev: &RexEvent, session_id: &str, block_id: &str) -> bool {
-    if ev.event_type != "session_event" {
-        return false;
-    }
-    if ev.payload.get("session_id").and_then(Value::as_str) != Some(session_id) {
-        return false;
-    }
-    let Some(inner) = ev.payload.get("event") else {
-        return false;
-    };
-    if inner.get("type").and_then(Value::as_str) != Some("block_event") {
-        return false;
-    }
-    let Some(block_ev) = inner.get("payload") else {
-        return false;
-    };
-    if block_ev.get("block_id").and_then(Value::as_str) != Some(block_id) {
-        return false;
-    }
-    if block_ev.get("name").and_then(Value::as_str) != Some("program_status_changed") {
-        return false;
-    }
-    let Some(data) = block_ev.get("payload") else {
-        return false;
-    };
-    if !has_root_id(data) || !has_root_id(&data["record"]) {
-        return false;
-    }
-    let state = data
-        .get("record")
-        .and_then(|r| r.get("state"))
-        .and_then(Value::as_str)
-        .and_then(OscState::from_rex);
-    matches!(state, Some(OscState::Working | OscState::Blocked))
+    ev.payload["session_id"] == session_id
+        && ev.payload["event"]["payload"]["block_id"] == block_id
+        && matches!(
+            ev.root_status(),
+            Some(OscState::Working | OscState::Blocked)
+        )
 }
 
 fn terminal_exited(process: &Value) -> Result<bool, RexError> {
@@ -1213,6 +1363,7 @@ mod tests {
     fn only_a_root_event_can_confirm_activity() {
         let proves_activity = |data: Value| {
             let event = RexEvent {
+                seq: 1,
                 event_type: "session_event".into(),
                 payload: json!({"session_id":"s","event":{"type":"block_event","payload":{
                     "block_id":"b","name":"program_status_changed","payload":data

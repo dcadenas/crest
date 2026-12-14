@@ -600,7 +600,7 @@ mod tests {
         let parsed: Value =
             serde_json::from_slice(&fs::read(&config_path).expect("read")).expect("valid json");
         let subdir_key = subdir.to_string_lossy().into_owned();
-        let repo_key = repo.to_string_lossy().into_owned();
+        let repo_key = repo.canonicalize().unwrap().to_string_lossy().into_owned();
         assert_eq!(
             parsed["projects"][&subdir_key]["hasTrustDialogAccepted"],
             Value::Bool(true)
@@ -737,7 +737,7 @@ mod tests {
     #[test]
     fn codex_pi_claude_and_opencode_launch_args_match_backend_contracts() {
         let root = tempfile::tempdir().expect("tempdir");
-        let dir = root.path().join("repo");
+        let dir = root.path().canonicalize().unwrap().join("repo");
         fs::create_dir_all(&dir).expect("dir");
         let cwd = dir.to_string_lossy().into_owned();
 

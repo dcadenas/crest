@@ -459,7 +459,7 @@ fn real_rex_osc_7501_blocked_modal_holds_and_drains() {
     let rex = RealRexServer::start(dir.path(), rex_bin);
     let (sess, coord_blk) = rex.new_shell_session("main");
 
-    let daemon = DaemonProcess::spawn(dir.path(), &rex.socket_path, 40, 150, None, None);
+    let daemon = DaemonProcess::spawn(dir.path(), &rex.socket_path, 60_000, 150, None, None);
     daemon.wait_socket_ready();
 
     let coord_env = [
@@ -513,6 +513,9 @@ fn real_rex_osc_7501_blocked_modal_holds_and_drains() {
         thread::sleep(Duration::from_millis(25));
     }
     assert!(is_blocked, "real rex did not observe OSC 7501 blocked");
+    // Let launch events settle. The 60s periodic timer cannot drain this
+    // request before the test deadline.
+    thread::sleep(Duration::from_millis(450));
 
     let tell = run_json(
         &daemon,
@@ -678,4 +681,161 @@ fn real_rex_auto_registers_a_direct_program_or_shell_exec_without_native_hooks()
         thread::sleep(Duration::from_millis(25));
     }
     panic!("expected message from the automatically registered reader");
+}
+
+fn wait_for_binding(db: &rusqlite::Connection, block: &str, session: &str, state: &str) -> i64 {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let id: Option<i64> = db
+            .query_row(
+                "SELECT MAX(i.id) FROM incarnations i
+             WHERE i.rex_session_id=?1 AND i.rex_block_id=?2 AND i.state=?3",
+                [session, block, state],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if let Some(id) = id {
+            return id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no event-driven {state} binding in {session}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// No Crest query during the wait. "who" would itself request a scan and hide
+/// a broken subscription. The watchdog is deliberately much slower than this test.
+#[test]
+fn real_rex_events_register_relocate_and_retire_without_an_inspection_request() {
+    let Some(rex_bin) = find_rex_binary() else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let rex = RealRexServer::start(dir.path(), rex_bin);
+    let (a, _) = rex.new_shell_session("team");
+    let daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex.socket_path,
+        60_000,
+        100,
+        None,
+        None,
+        &["--auto-adopt-session", &a],
+    );
+    daemon.wait_socket_ready();
+    let db = rusqlite::Connection::open_with_flags(
+        &daemon.db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    // Keep an inventory whose bootstrap predates a new session. A transfer
+    // into the new session cannot be reconciled using the original listing.
+    let mut observer = crest::rex::RexClient::new(&rex.socket_path, Duration::from_secs(3))
+        .connect()
+        .unwrap();
+    let (b, _) = rex.new_shell_session("elsewhere");
+    let raw = rex.rex(&[
+        "run",
+        "--session",
+        &a,
+        "--shell=none",
+        "--focus=false",
+        "--json",
+        "--",
+        "/bin/cat",
+    ]);
+    let created: Value = serde_json::from_str(&raw).unwrap();
+    let bid = created["block_ids"][0].as_str().unwrap();
+    let window = created["window_id"].as_str().unwrap();
+    // Allow startup and creation notifications to settle before the label changes.
+    thread::sleep(Duration::from_millis(450));
+    let wait = |session, state| wait_for_binding(&db, bid, session, state);
+    rex.rex(&[
+        "api",
+        "call",
+        "session.set_block_label",
+        &json!({
+            "session_id":a,"block_id":bid,"label":"direct"
+        })
+        .to_string(),
+    ]);
+    let inc = wait(&a, "ready");
+    rex.rex(&[
+        "api",
+        "call",
+        "session.transfer_window",
+        &json!({
+            "session_id":a,"to_session_id":b,"window_id":window,"focus":false
+        })
+        .to_string(),
+    ]);
+    assert_eq!(inc, wait(&b, "ready"));
+    let inventory = observer.snapshot().unwrap();
+    assert!(inventory.find_block(&b, bid).is_some());
+    assert!(inventory.find_block(&a, bid).is_none());
+    let receipt = run_json(
+        &daemon,
+        &[],
+        &[
+            "tell",
+            "direct",
+            "--from-operator",
+            "--body",
+            "after transfer",
+        ],
+    );
+    assert_eq!(receipt["outcome"], "accepted");
+    assert!(rex.capture(&b, bid).contains("after transfer"));
+    rex.rex(&[
+        "api",
+        "call",
+        "block.close",
+        &json!({"session_id":b,"block_id":bid}).to_string(),
+    ]);
+    assert_eq!(inc, wait(&b, "lost"));
+}
+
+/// Restart only this test's server. No periodic snapshot or client query can
+/// hide a watcher that permanently lost its subscription on disconnect.
+#[test]
+fn real_rex_reconnect_refreshes_a_quiet_server_after_restart() {
+    let Some(rex_bin) = find_rex_binary() else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let rex = RealRexServer::start(dir.path(), rex_bin.clone());
+    let (sid, bid) = rex.new_session("before", &["/bin/cat"]);
+    let daemon = DaemonProcess::spawn(dir.path(), &rex.socket_path, 60_000, 100, None, None);
+    daemon.wait_socket_ready();
+    let bound = run_json(
+        &daemon,
+        &[],
+        &[
+            "adopt",
+            "--rex-session",
+            &sid,
+            "--rex-block",
+            &bid,
+            "--name",
+            "previous",
+        ],
+    );
+    let inc = bound["incarnation_id"].as_i64().unwrap();
+    let before = run_json(&daemon, &[], &["report", "--live"]);
+    assert_eq!(before["rex_api_revision"], 37);
+    let db = rusqlite::Connection::open_with_flags(
+        &daemon.db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(350));
+    assert_eq!(inc, wait_for_binding(&db, &bid, &sid, "ready"));
+    drop(rex);
+    let _replacement = RealRexServer::start(dir.path(), rex_bin);
+    assert_eq!(inc, wait_for_binding(&db, &bid, &sid, "lost"));
+    let after = run_json(&daemon, &[], &["report", "--live"]);
+    assert_eq!(after["rex_observed"], true);
+    assert_ne!(before["rex_instance_id"], after["rex_instance_id"]);
 }

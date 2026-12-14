@@ -49,6 +49,10 @@ impl Pause {
 pub struct FakeRexInner {
     pauses: HashMap<&'static str, Pause>,
     pub sessions: Vec<(String, String)>,
+    pub generation: u64,
+    pub divert: bool,
+    pub launches: Vec<Value>,
+    pub input_parts: Vec<Value>,
     pub blocks: HashMap<String, FakeBlock>,
     pub block_order: Vec<String>,
     pub next_block_seq: u64,
@@ -148,6 +152,35 @@ impl FakeRexServer {
                 delay_ms: 0,
             },
         );
+    }
+
+    pub fn divert_launch(&self) {
+        self.inner.lock().unwrap().divert = true;
+    }
+
+    pub fn restart(&self) {
+        self.inner.lock().unwrap().generation += 1;
+    }
+
+    pub fn transfer(&self, block: &str, session: &str) {
+        session.clone_into(
+            &mut self
+                .inner
+                .lock()
+                .unwrap()
+                .blocks
+                .get_mut(block)
+                .unwrap()
+                .session_id,
+        );
+    }
+
+    pub fn launches(&self) -> Vec<Value> {
+        self.inner.lock().unwrap().launches.clone()
+    }
+
+    pub fn input_parts(&self) -> Vec<Value> {
+        self.inner.lock().unwrap().input_parts.clone()
     }
 
     pub fn set_seat(&self, block_id: &str, label: &str, cwd: &str) {
@@ -296,16 +329,13 @@ fn serve_client(stream: UnixStream, inner: &Arc<Mutex<FakeRexInner>>, stop: &Arc
     assert_eq!(hello["type"], "hello");
     let min_rev = hello["api_min_revision"].as_u64().unwrap_or(0);
     let max_rev = hello["api_revision"].as_u64().unwrap_or(0);
-    assert!(
-        min_rev <= 18 && max_rev >= 18,
-        "client revision range {min_rev}..={max_rev} must include 18"
-    );
+    assert_eq!((min_rev, max_rev), (37, 37));
 
     let welcome = json!({
         "type": "welcome",
         "protocol": "rex.control.v1",
         "limits": { "max_message_bytes": 16_777_216 },
-        "api_revision": 18,
+        "api_revision": 37,
         "features": []
     });
     if ws.send(Message::Text(welcome.to_string().into())).is_err() {
@@ -327,6 +357,15 @@ fn serve_client(stream: UnixStream, inner: &Arc<Mutex<FakeRexInner>>, stop: &Arc
         let id = req["id"].as_str().unwrap_or("0").to_string();
         let method = req["method"].as_str().unwrap_or_default();
         let outcome = dispatch_rex_method(method, &req["payload"], inner, &mut attached);
+
+        // The first targeted status read follows bootstrap directly. A
+        // periodic inventory issues list_blocks first and cannot take this pause.
+        if id == "2" && method == "block.method" && req["payload"]["method"] == "program_status" {
+            let pause = inner.lock().unwrap().pauses.remove("status");
+            if let Some(pause) = pause {
+                pause.wait();
+            }
+        }
 
         let frame = match outcome.payload {
             Ok(ok_val) => json!({ "type": "response", "id": id, "seq": seq, "payload": ok_val }),
@@ -393,6 +432,35 @@ fn dispatch_rex_method(
     attached: &mut HashSet<String>,
 ) -> DispatchOutcome {
     match method {
+        "session.bootstrap" => {
+            assert_eq!(payload["attach_session_ids"], json!([]));
+            assert!(matches!(
+                payload["event_scope"].as_str(),
+                Some("all" | "session")
+            ));
+            let g = inner.lock().unwrap();
+            let sessions: Vec<Value> = g
+                .sessions
+                .iter()
+                .map(|(id, label)| json!({ "session_id": id, "label": label }))
+                .collect();
+            if payload["event_scope"] == "all" {
+                attached.extend(g.sessions.iter().map(|(id, _)| id.clone()));
+            }
+            DispatchOutcome::ok(json!({
+                "server_status":{"instance_id":format!("fake-{}",g.generation)},
+                "attach_all":{"sessions":sessions},
+                "selected_session":null,
+                "attached_sessions":[]
+            }))
+        }
+        "target.resolve" => {
+            let g = inner.lock().unwrap();
+            let query = payload["queries"][0].as_str().unwrap();
+            let result = g.blocks.get(query).map_or_else(||json!({"status":"not_found"}),|b|
+                json!({"status":"resolved","target":{"kind":"block","block_id":b.block_id,"session_id":b.session_id,"label":b.label}}));
+            DispatchOutcome::ok(json!({"results":[result]}))
+        }
         "session.list" => {
             let g = inner.lock().expect("lock");
             let sessions: Vec<Value> = g
@@ -428,12 +496,6 @@ fn dispatch_rex_method(
             }
             DispatchOutcome::ok(json!({ "blocks": blocks }))
         }
-        "session.attach" => {
-            if let Some(sess) = payload["session_id"].as_str() {
-                attached.insert(sess.to_string());
-            }
-            DispatchOutcome::ok(json!({ "attached": true }))
-        }
         "session.new_split" | "session.new_window" | "session.new_block" => {
             let pause = inner.lock().unwrap().pauses.remove("spawn");
             if let Some(pause) = pause {
@@ -462,8 +524,8 @@ fn dispatch_rex_method(
                 DispatchOutcome::err("not_found", 404, format!("no block {blk}"))
             }
         }
+        "block.method" if payload["method"] == "input" => handle_input(payload, inner, attached),
         "block.method" => handle_block_method(payload, inner),
-        "block.event" => handle_block_event(payload, inner, attached),
         other => DispatchOutcome::err("not_found", 404, format!("unknown method {other}")),
     }
 }
@@ -493,10 +555,9 @@ fn handle_spawn_block(
         (&payload["layout"]["block"], "placed")
     };
     let options = &block_node["options"];
-    assert!(
-        options.get("env").is_none(),
-        "Rex com.superlogical.terminal.shell options_schema forbids `env`"
-    );
+    let key = payload["idempotency_key"].as_str().unwrap();
+    assert!(!key.is_empty() && key.len() <= 128);
+    inner.lock().unwrap().launches.push(payload.clone());
     let label = block_node["label"].as_str().unwrap_or("").to_string();
     let cwd = options["cwd"].as_str().unwrap_or("/tmp").to_string();
     let command: Vec<String> = options["command"].as_array().map_or_else(Vec::new, |arr| {
@@ -512,6 +573,11 @@ fn handle_spawn_block(
     g.next_block_seq += 1;
     g.spawn_count += 1;
     let block_id = format!("block:spawned-{}", g.next_block_seq);
+    let sess = if g.divert {
+        "session:other".into()
+    } else {
+        sess
+    };
     let spawn_osc_state = g.spawn_osc_state.clone().unwrap_or_else(|| "idle".into());
     g.block_order.push(block_id.clone());
     g.blocks.insert(
@@ -595,7 +661,7 @@ fn handle_block_method(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> Dis
     }
 }
 
-fn handle_block_event(
+fn handle_input(
     payload: &Value,
     inner: &Arc<Mutex<FakeRexInner>>,
     attached: &HashSet<String>,
@@ -605,44 +671,40 @@ fn handle_block_event(
         .unwrap_or_default()
         .to_string();
     let blk = payload["block_id"].as_str().unwrap_or_default().to_string();
-    let ev_type = payload["event"]["type"].as_str().unwrap_or_default();
-    let delay_ms = {
-        let g = inner.lock().expect("lock");
-        g.blocks.get(&blk).map_or(0, |b| b.delay_ms)
-    };
-    if delay_ms > 0 && ev_type == "key" {
-        thread::sleep(Duration::from_millis(delay_ms));
+    let parts = payload["args"]["parts"].as_array().expect("input parts");
+    let delay = inner
+        .lock()
+        .unwrap()
+        .blocks
+        .get(&blk)
+        .map_or(0, |b| b.delay_ms);
+    if delay > 0 && parts.iter().any(|p| p.get("key").is_some()) {
+        thread::sleep(Duration::from_millis(delay));
     }
-    let mut g = inner.lock().expect("lock");
-    let Some(b) = g.blocks.get_mut(&blk) else {
+    let mut g = inner.lock().unwrap();
+    g.input_parts.push(json!(parts));
+    let Some(b) = g.blocks.get_mut(&blk).filter(|b| b.session_id == sess) else {
         return DispatchOutcome::err("not_found", 404, format!("no block {blk}"));
     };
     let mut post_event = None;
-    match ev_type {
-        "paste" => {
-            let text = payload["event"]["payload"]["text"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            b.pastes.push(text);
-        }
-        "key" => {
-            let key = payload["event"]["payload"]["key"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            b.keys.push(key.clone());
+    let mut bytes = 0;
+    for part in parts {
+        if let Some(text) = part["paste"].as_str() {
+            bytes += text.len();
+            b.pastes.push(text.into());
+        } else if let Some(key) = part["key"].as_str() {
+            bytes += 1;
+            b.keys.push(key.into());
             if key == "enter" && b.auto_work_on_enter && attached.contains(&sess) {
                 b.osc_state = "working".into();
-                post_event = Some((sess, blk));
+                post_event = Some((sess.clone(), blk.clone()));
             }
-        }
-        other => {
-            return DispatchOutcome::err("bad_request", 400, format!("unsupported event {other}"));
+        } else {
+            panic!("unexpected input part")
         }
     }
     DispatchOutcome {
-        payload: Ok(json!({})),
+        payload: Ok(json!({"bytes_written":bytes})),
         post_event,
     }
 }

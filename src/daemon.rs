@@ -317,8 +317,10 @@ struct DaemonState {
     pending_jobs: HashMap<u64, PendingJob>,
     timers: Vec<DaemonTimer>,
     active_deliveries: HashSet<DeliveryId>,
-    active_blocks: HashSet<(String, String)>,
-    queued_block_tasks: HashMap<(String, String), VecDeque<DeliveryTask>>,
+    // A window transfer changes the route, but the same block still owns
+    // pending input and must keep its place in line.
+    active_blocks: HashSet<String>,
+    queued_block_tasks: HashMap<String, VecDeque<DeliveryTask>>,
     parked_clears: HashMap<ClearId, (u64, RpcRequest)>,
     parked_reply_polls: HashMap<u64, ParkedReplyPoll>,
     offered_socket_deliveries: HashMap<u64, HashSet<DeliveryId>>,
@@ -684,7 +686,7 @@ impl DaemonState {
     fn submit_snapshot_job(&mut self, pending: PendingJob) {
         let job_id = self.alloc_job_id();
         self.pending_jobs.insert(job_id, pending);
-        self.exec.submit(RexJob::Snapshot { job_id });
+        self.exec.submit_snapshot(job_id);
     }
 
     fn dispatch_recover(&mut self, client_id: u64, req: RpcRequest, now_ms: i64) {
@@ -708,6 +710,7 @@ impl DaemonState {
                 let session_id = prepared.rex_session_id.clone();
                 let block_id = prepared.rex_block_id.clone();
                 let label = prepared.new_name.clone();
+                let instance = self.service.rex_instance(prepared.incarnation_id);
                 self.pending_jobs.insert(
                     job_id,
                     PendingJob::RenameLabel {
@@ -716,13 +719,16 @@ impl DaemonState {
                         prepared,
                     },
                 );
-                self.exec.submit(RexJob::SetBlockLabel {
-                    job_id,
-                    session_id,
-                    block_id,
-                    label,
-                    with_faults: true,
-                });
+                self.exec.submit_bound(
+                    RexJob::SetBlockLabel {
+                        job_id,
+                        session_id,
+                        block_id,
+                        label,
+                        with_faults: true,
+                    },
+                    instance,
+                );
             }
             Err(err) => self.send_client_result(client_id, &req, Err(err)),
         }
@@ -872,12 +878,15 @@ impl DaemonState {
                         public_name,
                     },
                 );
-                self.exec.submit(RexJob::CloseBlock {
-                    job_id,
-                    guard,
-                    session_id: rex_session_id,
-                    block_id: rex_block_id,
-                });
+                self.exec.submit_bound(
+                    RexJob::CloseBlock {
+                        job_id,
+                        guard,
+                        session_id: rex_session_id,
+                        block_id: rex_block_id,
+                    },
+                    self.service.rex_instance(incarnation_id),
+                );
             }
             Err(err) => self.send_client_result(client_id, &req, Err(err)),
         }
@@ -898,13 +907,16 @@ impl DaemonState {
             let job_id = self.alloc_job_id();
             self.pending_jobs
                 .insert(job_id, PendingJob::BackgroundLabelRepair);
-            self.exec.submit(RexJob::SetBlockLabel {
-                job_id,
-                session_id,
-                block_id,
-                label,
-                with_faults: false,
-            });
+            self.exec.submit_bound(
+                RexJob::SetBlockLabel {
+                    job_id,
+                    session_id,
+                    block_id,
+                    label,
+                    with_faults: false,
+                },
+                Ok(snapshot.instance_id.clone()),
+            );
         }
         Ok(())
     }
@@ -924,10 +936,7 @@ impl DaemonState {
         if !self.active_deliveries.insert(task.item.delivery_id) {
             return;
         }
-        let block_key = (
-            task.item.rex_session_id.clone(),
-            task.item.rex_block_id.clone(),
-        );
+        let block_key = task.item.rex_block_id.clone();
         if self.active_blocks.contains(&block_key) {
             self.queued_block_tasks
                 .entry(block_key)
@@ -938,16 +947,21 @@ impl DaemonState {
         self.start_delivery_task(block_key, task);
     }
 
-    fn start_delivery_task(&mut self, block_key: (String, String), task: DeliveryTask) {
+    fn start_delivery_task(&mut self, block_key: String, task: DeliveryTask) {
+        let session_id = task.item.rex_session_id.clone();
+        let instance = self.service.rex_instance(task.item.target_incarnation_id);
         self.active_blocks.insert(block_key.clone());
         let job_id = self.alloc_job_id();
         self.pending_jobs
             .insert(job_id, PendingJob::DeliveryCheckStatus { task });
-        self.exec.submit(RexJob::CheckBlockStatus {
-            job_id,
-            session_id: block_key.0,
-            block_id: block_key.1,
-        });
+        self.exec.submit_bound(
+            RexJob::CheckBlockStatus {
+                job_id,
+                session_id,
+                block_id: block_key,
+            },
+            instance,
+        );
     }
 
     fn complete_delivery_task(
@@ -960,10 +974,7 @@ impl DaemonState {
         now_ms: i64,
     ) {
         self.active_deliveries.remove(&task.item.delivery_id);
-        let block_key = (
-            task.item.rex_session_id.clone(),
-            task.item.rex_block_id.clone(),
-        );
+        let block_key = task.item.rex_block_id.clone();
         self.active_blocks.remove(&block_key);
 
         self.reply_for_delivery_task(task, res);
@@ -1111,12 +1122,15 @@ impl DaemonState {
                 let path = self.rex_socket_path.clone();
                 let database = self.database_path.clone();
                 let sessions = self.auto_adopt_sessions.clone();
+                let error = ev.result.as_ref().err().map(ToString::to_string);
                 self.on_read_snapshot(client_id, &req, ev.result, |svc, _, snap| {
                     let mut report = svc.finish_report(active, snap, now_ms)?;
                     if snap.is_some() {
                         report["rex_socket_path"] = serde_json::json!(path.to_str());
                         report["database_path"] = serde_json::json!(database.to_str());
                         report["auto_adopt_sessions"] = serde_json::json!(sessions);
+                    } else if let Some(reason) = error {
+                        report["rex_error"] = serde_json::json!(reason);
                     }
                     Ok(report)
                 });
@@ -1299,13 +1313,16 @@ impl DaemonState {
                                 backend_kind,
                             },
                         );
-                        self.exec.submit(RexJob::SetBlockLabel {
-                            job_id,
-                            session_id,
-                            block_id,
-                            label: public_name,
-                            with_faults: false,
-                        });
+                        self.exec.submit_bound(
+                            RexJob::SetBlockLabel {
+                                job_id,
+                                session_id,
+                                block_id,
+                                label: public_name,
+                                with_faults: false,
+                            },
+                            self.service.rex_instance(launch.incarnation_id),
+                        );
                     }
                     Err(err) => self.send_client_result(client_id, &req, Err(err)),
                 }
@@ -1349,12 +1366,8 @@ impl DaemonState {
                 match prep {
                     Ok(prepared) => {
                         let job_id = self.alloc_job_id();
-                        let session_id = prepared.session_id.clone();
-                        let placement = prepared.placement.clone();
-                        let has_placed_blocks = prepared.has_placed_blocks;
-                        let label = prepared.public_name.clone();
-                        let cwd = prepared.cwd.clone();
-                        let command = prepared.command.clone();
+                        let launch = prepared.terminal.clone();
+                        let instance = self.service.rex_instance(prepared.launch.incarnation_id);
                         self.pending_jobs.insert(
                             job_id,
                             PendingJob::StartSpawn {
@@ -1363,15 +1376,8 @@ impl DaemonState {
                                 prepared,
                             },
                         );
-                        self.exec.submit(RexJob::SpawnTerminal {
-                            job_id,
-                            session_id,
-                            placement,
-                            has_placed_blocks,
-                            label,
-                            cwd,
-                            command,
-                        });
+                        self.exec
+                            .submit_bound(RexJob::SpawnTerminal { job_id, launch }, instance);
                     }
                     Err(err) => self.send_client_result(client_id, &req, Err(err)),
                 }
@@ -1402,7 +1408,8 @@ impl DaemonState {
                         eprintln!("crestd: could not record starting block {block_id}: {err}");
                     }
                     let deadline = Instant::now() + timeout;
-                    let session_id = prepared.session_id.clone();
+                    let session_id = prepared.terminal.session_id.clone();
+                    let instance = self.service.rex_instance(prepared.launch.incarnation_id);
                     let job_id = self.alloc_job_id();
                     self.pending_jobs.insert(
                         job_id,
@@ -1415,11 +1422,14 @@ impl DaemonState {
                             timeout,
                         },
                     );
-                    self.exec.submit(RexJob::WaitReadyStep {
-                        job_id,
-                        session_id,
-                        block_id,
-                    });
+                    self.exec.submit_bound(
+                        RexJob::WaitReadyStep {
+                            job_id,
+                            session_id,
+                            block_id,
+                        },
+                        instance,
+                    );
                 } else {
                     self.commit_start_and_maybe_settle(
                         client_id, req, &prepared, &block_id, now_ms,
@@ -1590,27 +1600,33 @@ impl DaemonState {
                     self.complete_delivery_task(task, res, true, Some(reason), None, now_ms);
                     return;
                 }
-                if let Err(err) = self
+                let session_id = match self
                     .service
                     .begin_delivery_inject(task.item.delivery_id, now_ms)
                 {
-                    self.complete_delivery_task(task, Err(err), false, None, None, now_ms);
-                    return;
-                }
+                    Ok(session) => session,
+                    Err(err) => {
+                        self.complete_delivery_task(task, Err(err), false, None, None, now_ms);
+                        return;
+                    }
+                };
                 let job_id = self.alloc_job_id();
-                let session_id = task.item.rex_session_id.clone();
                 let block_id = task.item.rex_block_id.clone();
                 let text = task.item.envelope_text.clone();
+                let instance = self.service.rex_instance(task.item.target_incarnation_id);
                 let observe_timeout = self.service.observe_timeout();
                 self.pending_jobs
                     .insert(job_id, PendingJob::DeliveryInject { task });
-                self.exec.submit(RexJob::InjectPrompt {
-                    job_id,
-                    session_id,
-                    block_id,
-                    text,
-                    observe_timeout,
-                });
+                self.exec.submit_bound(
+                    RexJob::InjectPrompt {
+                        job_id,
+                        session_id,
+                        block_id,
+                        text,
+                        observe_timeout,
+                    },
+                    instance,
+                );
             }
         }
     }
@@ -1662,7 +1678,8 @@ impl DaemonState {
                     timeout,
                 } => {
                     if at <= now {
-                        let session_id = prepared.session_id.clone();
+                        let session_id = prepared.terminal.session_id.clone();
+                        let instance = self.service.rex_instance(prepared.launch.incarnation_id);
                         let job_id = self.alloc_job_id();
                         self.pending_jobs.insert(
                             job_id,
@@ -1675,11 +1692,14 @@ impl DaemonState {
                                 timeout,
                             },
                         );
-                        self.exec.submit(RexJob::WaitReadyStep {
-                            job_id,
-                            session_id,
-                            block_id,
-                        });
+                        self.exec.submit_bound(
+                            RexJob::WaitReadyStep {
+                                job_id,
+                                session_id,
+                                block_id,
+                            },
+                            instance,
+                        );
                     } else {
                         remaining.push(DaemonTimer::ReadyPoll {
                             at,
@@ -1865,12 +1885,15 @@ impl DaemonState {
                 clear: clear.clone(),
             },
         );
-        self.exec.submit(RexJob::ClearBlock {
-            job_id,
-            session_id,
-            block_id,
-            command,
-        });
+        self.exec.submit_bound(
+            RexJob::ClearBlock {
+                job_id,
+                session_id,
+                block_id,
+                command,
+            },
+            self.service.rex_instance(clear.incarnation_id),
+        );
     }
 
     fn on_clear_block(
@@ -1951,33 +1974,41 @@ impl DaemonState {
     fn dispatch_due_renew_work(&mut self, now_ms: i64) {
         if let Ok(Some(work)) = self.service.claim_next_renew_clear(now_ms) {
             let job_id = self.alloc_job_id();
+            let instance = self.service.rex_instance(work.incarnation_id);
             let session_id = work.rex_session_id.clone();
             let block_id = work.rex_block_id.clone();
             let command = work.command.clone();
             self.pending_jobs
                 .insert(job_id, PendingJob::RenewClear { work });
-            self.exec.submit(RexJob::ClearBlock {
-                job_id,
-                session_id,
-                block_id,
-                command,
-            });
+            self.exec.submit_bound(
+                RexJob::ClearBlock {
+                    job_id,
+                    session_id,
+                    block_id,
+                    command,
+                },
+                instance,
+            );
         }
         if let Ok(Some(work)) = self.service.claim_next_renew_inject(now_ms) {
             let job_id = self.alloc_job_id();
+            let instance = self.service.rex_instance(work.incarnation_id);
             let session_id = work.rex_session_id.clone();
             let block_id = work.rex_block_id.clone();
             let text = work.envelope_text.clone();
             let observe_timeout = self.service.observe_timeout();
             self.pending_jobs
                 .insert(job_id, PendingJob::RenewInject { work });
-            self.exec.submit(RexJob::InjectPrompt {
-                job_id,
-                session_id,
-                block_id,
-                text,
-                observe_timeout,
-            });
+            self.exec.submit_bound(
+                RexJob::InjectPrompt {
+                    job_id,
+                    session_id,
+                    block_id,
+                    text,
+                    observe_timeout,
+                },
+                instance,
+            );
         }
     }
 
@@ -2091,9 +2122,8 @@ impl DaemonState {
     fn drain_queued_deliveries(&mut self, now_ms: i64) {
         if let Ok(queued) = self.service.list_queued_deliveries(now_ms) {
             for item in queued {
-                let block_key = (item.rex_session_id.clone(), item.rex_block_id.clone());
                 if self.active_deliveries.contains(&item.delivery_id)
-                    || self.active_blocks.contains(&block_key)
+                    || self.active_blocks.contains(&item.rex_block_id)
                 {
                     continue;
                 }
@@ -2433,6 +2463,8 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     listener.set_nonblocking(true)?;
     test_fault::pause("daemon_bound");
 
+    let mut watch =
+        crate::rex::watch::Watch::start(rex.clone(), config.auto_adopt_sessions.clone());
     let exec = RexExec::spawn(rex);
     let mut state = DaemonState::new(service, exec, config);
     if !config.auto_adopt_sessions.is_empty() {
@@ -2451,6 +2483,16 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
         }
 
         state.process_due_timers();
+        if !state.tick_snapshot_in_flight
+            && let Some(refresh) = watch.take_refresh()
+        {
+            match refresh {
+                crate::rex::watch::Refresh::Inventory => state.request_tick_snapshot(),
+                crate::rex::watch::Refresh::Deliveries => {
+                    state.drain_queued_deliveries(Store::now_ms());
+                }
+            }
+        }
 
         if last_tick.elapsed() >= config.tick_interval {
             state.tick();

@@ -4,9 +4,9 @@
 
 > **Structured messaging semantics for agents running in Rex.**
 
-**Crest is alpha.** The CLI, the wire protocol, and the database schema can change between releases, and it targets `rex.control.v1` API revisions `18..=24` (tested against `rex 0.1.0-preview.25`).
+**Crest is alpha.** The CLI, wire protocol and database schema can change between releases. The Rex transport requires `rex.control.v1` API revision **37**, tested with Rex Server `1.0.2-preview.2`.
 
-Superlogical's **Rex** terminal multiplexer gives humans and coding agents persistent terminal sessions, immutable block seats (`$REX_BLOCK`), a control WebSocket API (`/api/control`), and the **OSC 7501** Program Status Protocol (`idle`, `working`, `blocked`, `done`, `error`). Crest turns raw terminal input into recognizable peer messages with explicit senders, intent, and reply correlation — with pending answers, progress updates, reminders, modal-prompt safety, and crash recovery that survive restarts of Crest, Rex, or the agent.
+Superlogical's **Rex** terminal multiplexer gives humans and coding agents persistent terminal sessions, block IDs (`$REX_BLOCK`) that survive a window move, a control WebSocket API (`/api/control`), and the **OSC 7501** Program Status Protocol (`idle`, `working`, `blocked`, `done`, `error`). Crest turns raw terminal input into recognizable peer messages with explicit senders, intent, and reply correlation — with pending answers, progress updates, reminders, modal-prompt safety, and crash recovery that survive restarts of Crest, Rex, or the agent.
 
 *Named after the hollow cranial crest of Parasaurolophus, which resonated acoustic calls across the herd.*
 
@@ -36,11 +36,11 @@ The change handles restarts correctly.
 </crest>
 ```
 
-An ask is always delivered now — nobody is ever owed work they cannot see. If the target TUI is `blocked` on a permission, trust, or auth prompt (via OSC 7501), Crest holds the delivery `queued` (`hold_reason = "interactive_blocked"`) and drains it once the block leaves `blocked` instead of dumping text into a live prompt. A tell can be scheduled once with `--due-in` / `--due-at`, or repeatedly on the wall clock with `--every`. A repeating tell follows the logical agent across runtime changes without starting or reviving one, coalesces missed intervals instead of bursting, and is listed via `crest schedules`. A reminder nudges an agent that has not replied yet. A cancelled ask records who cancelled and why. A delivery that crosses an uncertain write boundary is recorded `unknown` and never resent blindly.
+An ask requests immediate delivery. Crest records the obligation and tracks delivery separately. If the target TUI is `blocked` on a permission, trust, or auth prompt (via OSC 7501), Crest holds the delivery `queued` (`hold_reason = "interactive_blocked"`) and rechecks the terminal when Rex reports that the dialog closed. Periodic checks cover missed events. A tell can be scheduled once with `--due-in` / `--due-at`, or repeatedly on the wall clock with `--every`. A repeating tell follows the logical agent across runtime changes without starting or reviving one, coalesces missed intervals instead of bursting, and is listed via `crest schedules`. A reminder nudges an agent that has not replied yet. A cancelled ask records who cancelled and why. A delivery that crosses an uncertain write boundary is recorded `unknown` and never resent blindly.
 
 ## Install
 
-Crest is a layer on top of **Rex** and does nothing without it. Set up Rex first and verify its server is running. Crest negotiates `rex.control.v1` API revisions `18..=24` and refuses incompatible servers before mutating state.
+Check the running server with `rex --autostart=false api call server.version`. Its API must support revision 37. `rex version` identifies the CLI, which can be newer. Before upgrading a running setup, [record the conversations you need to restore](docs/operations.md#before-a-rex-or-crest-upgrade). A restored terminal can contain a fresh shell. **Upgrading from 0.1 to 0.2** requires a database backup and explicit re-adoption of verified running agents. Earlier bindings lack the server instance ID.
 
 **1. Install Crest from a checkout.**
 
@@ -118,7 +118,7 @@ Check live bindings and open obligations at any time with `crest who`, `crest pe
 
 `crest start` assigns an ID for any backend. For a session where you launch agents directly, start `crestd --auto-adopt-session SID` with the exact session ID from `rex ls`. Then `rex run --session SID --label reviewer --shell=none -- my-agent` makes the client addressable as `reviewer`. The client can use `crest whoami` immediately. No per-client hook is needed.
 
-This opt-in convention treats custom labels as agent names. Use it in a dedicated session. The [automatic registration guide](skills/crest/references/lifecycle.md#automatic-registration) covers shell launches, reuse and native session IDs.
+Crest subscribes to Rex events in the background. A label, launch or process change triggers a fresh check. This opt-in convention treats custom labels as agent names. Use it in a dedicated session. The [automatic registration guide](skills/crest/references/lifecycle.md#automatic-registration) covers shell launches, reuse and native session IDs.
 
 ### Reach an agent that is already running
 
@@ -166,9 +166,10 @@ When `--every` is set, the repeat clock advances only while the agent is activel
 | Rex | Crest |
 | --- | --- |
 | Runs sessions, layouts, and terminal blocks | Identifies logical senders and receivers |
-| Delivers raw terminal input | Wraps input in escaped, attributed `<crest …>` envelopes |
+| Submits paste and Enter in one terminal write | Wraps input in escaped, attributed `<crest …>` envelopes |
 | Reports OSC 7501 program status | Holds deliveries during `blocked` prompts and gates reminders |
 | Executes block control RPCs | Persists intent-before-effect and honest `unknown` outcomes |
+| Reports window transfers and the current server instance | Keeps the agent ID through moves and refuses delivery into an unverified restored terminal |
 | Stores live block labels | Correlates asks, progress, replies, and cancellations across restarts |
 | Reuses block layouts and names freely | Never mistakes a reused name for a different logical agent |
 | Hosts the terminal TUI | Drives checkpoint-clear-resume (`renew`) with session-rotation proof |

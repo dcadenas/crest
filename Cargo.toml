@@ -1,6 +1,6 @@
 [package]
 name = "crest"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Durable inter-agent coordination over Rex"
 license = "MIT"
@@ -13,6 +13,7 @@ include = [
     "hooks/*",
     "Cargo.toml",
     "Cargo.lock",
+    "clippy.toml",
     "LICENSE",
     "README.md",
     "SPEC.md",

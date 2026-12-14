@@ -33,6 +33,9 @@ fn check_supervisor_output(daemon: &DaemonProcess, coord_env: &[(&str, &str)], r
         0
     );
     assert_eq!(live["result"]["rex_observed"], true);
+    assert_eq!(live["result"]["rex_api_revision"], 37);
+    assert_eq!(live["result"]["rex_instance_id"], "fake-0");
+    assert!(live["result"].get("rex_error").is_none());
     assert_eq!(
         live["result"]["database_path"],
         daemon.db_path.to_str().unwrap()
@@ -59,7 +62,11 @@ fn check_supervisor_output(daemon: &DaemonProcess, coord_env: &[(&str, &str)], r
     let seat = &agent["incarnations"][0]["live_block"];
     assert_eq!(seat["block_id"], rev_block);
     assert_eq!(seat["session_id"], "session:main");
-    assert_eq!(run_json(daemon, &[], &["report"])["rex_observed"], false);
+    let saved = run_json(daemon, &[], &["report"]);
+    assert_eq!(saved["rex_observed"], false);
+    assert!(saved.get("rex_api_revision").is_none());
+    assert!(saved.get("rex_instance_id").is_none());
+    assert!(saved.get("rex_error").is_none());
     let (ok, out, _) = run_crest(daemon, &[], &["--rpc-json", "whoami"]);
     assert!(!ok);
     let error: Value = serde_json::from_str(&out).unwrap();
@@ -82,7 +89,7 @@ fn check_supervisor_output(daemon: &DaemonProcess, coord_env: &[(&str, &str)], r
         serde_json::from_str::<Value>(&out).unwrap()["error"]["code"],
         "invalid_environment"
     );
-    for path in ["relative/client", "/tmp/bad=assignment"] {
+    for path in ["relative/client", ""] {
         let (ok, out, _) = run_crest(
             daemon,
             coord_env,
@@ -146,7 +153,7 @@ fn lifecycle_ask_and_reply_roundtrip() {
             "--name",
             "reviewer",
             "--cwd",
-            "/tmp/repo",
+            "/tmp",
             "--backend",
             "codex",
             "--wait-ready",
@@ -484,7 +491,7 @@ fn start_initial_ask_attribution_handoff_rename_and_soft_retire() {
             "--name",
             "worker",
             "--cwd",
-            "/tmp/repo",
+            "/tmp",
             "--backend",
             "codex",
             "--placement",
@@ -547,7 +554,7 @@ fn start_initial_ask_attribution_handoff_rename_and_soft_retire() {
             "--replace",
             "worker-v2",
             "--cwd",
-            "/tmp/repo",
+            "/tmp",
             "--backend",
             "claude",
         ],
@@ -2198,7 +2205,7 @@ fn start_waiting_for(initial: &str) {
                 "--name",
                 "worker",
                 "--cwd",
-                "/tmp/repo",
+                "/tmp",
                 "--backend",
                 "claude",
                 "--wait-ready",
@@ -2290,7 +2297,7 @@ fn retire_close_block_cleans_up_superseded_handoff_block() {
             "--replace",
             "worker",
             "--cwd",
-            "/tmp/repo",
+            "/tmp",
             "--backend",
             "claude",
         ],
@@ -2441,6 +2448,8 @@ fn unreadable_process_neither_proves_liveness_nor_loses_the_owner() {
         rex.set_reply("b", "process", reply);
         let unknown = report();
         assert_eq!(unknown["rex_observed"], false);
+        assert!(unknown["rex_error"].is_string());
+        assert!(unknown.get("rex_instance_id").is_none());
         let inc = &unknown["agents"][0]["incarnations"][0];
         assert_eq!(inc["state"], "ready");
         assert!(inc["live_block"].is_null());
@@ -2536,7 +2545,7 @@ fn old_snapshot_cannot_lose_new_incarnation() {
                     "--backend",
                     "claude",
                     "--cwd",
-                    "/tmp/repo",
+                    "/tmp",
                 ],
             )
         });

@@ -103,7 +103,7 @@ fn kill_before_write_delivers_queued_message_once_after_restart() {
 }
 
 #[test]
-fn kill_after_paste_before_enter_marks_unknown_and_never_resends() {
+fn kill_after_atomic_input_before_response_marks_unknown_and_never_resends() {
     let dir = tempdir().expect("tempdir");
     let rex_sock = dir.path().join("rex.sock");
     let rex = FakeRexServer::start(&rex_sock);
@@ -121,7 +121,7 @@ fn kill_after_paste_before_enter_marks_unknown_and_never_resends() {
         &rex_sock,
         40,
         200,
-        Some("daemon_bound,deliver_after_paste_before_enter"),
+        Some("daemon_bound,deliver_after_write_before_response"),
         Some(&fault_sock),
     );
     release_fault(accept_fault(&fault_listener, "daemon_bound"));
@@ -135,15 +135,25 @@ fn kill_after_paste_before_enter_marks_unknown_and_never_resends() {
             .env("CREST_RECEIPT_PATH", &receipt_copy)
             .env("REX_SESSION", "session:main")
             .env("REX_BLOCK", "block:coord")
-            .args(["tell", "worker", "--body", "partial injection"])
+            .args(["tell", "worker", "--body", "atomic submission"])
             .output()
             .expect("run crest");
         out.status.success()
     });
 
-    let _paused = accept_fault(&fault_listener, "deliver_after_paste_before_enter");
+    let _paused = accept_fault(&fault_listener, "deliver_after_write_before_response");
+    for _ in 0..100 {
+        if !rex.input_parts().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(rex.pastes("block:worker").len(), 1);
-    assert_eq!(rex.keys("block:worker").len(), 0);
+    assert_eq!(rex.keys("block:worker"), ["enter"]);
+    let inputs = rex.input_parts();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0][0]["paste"], rex.pastes("block:worker")[0]);
+    assert_eq!(inputs[0][1]["key"], "enter");
     daemon.child.kill().expect("sigkill crestd");
     let _ = daemon.child.wait();
     assert!(!cli_thread.join().expect("join cli"));
@@ -205,7 +215,7 @@ fn kill_after_start_write_marks_unknown_and_never_respawns() {
                 "--name",
                 "worker",
                 "--cwd",
-                "/tmp/repo",
+                "/tmp",
                 "--backend",
                 "codex",
             ])
@@ -523,6 +533,29 @@ fn kill_after_renew_clear_write_finishes_resume_once_after_rotation() {
 
 #[test]
 fn kill_after_standalone_clear_refuses_until_rotation() {
+    uncertain_clear("clear_after_write_before_response");
+}
+
+#[test]
+fn kill_after_clear_paste_cannot_retry_the_partial_command() {
+    uncertain_clear("clear_after_paste_before_response");
+}
+
+fn report_clear_session(d: &DaemonProcess, env: &[(&str, &str)], session: &str) {
+    run_crest_ok(
+        d,
+        env,
+        &[
+            "session-report",
+            "--session-id",
+            session,
+            "--backend",
+            "claude",
+        ],
+    );
+}
+
+fn uncertain_clear(point: &str) {
     let dir = tempdir().expect("tempdir");
     let rex_sock = dir.path().join("rex.sock");
     let rex = FakeRexServer::start(&rex_sock);
@@ -540,17 +573,7 @@ fn kill_after_standalone_clear_refuses_until_rotation() {
         &worker_env,
         &["adopt", "--name", "worker", "--backend", "claude"],
     );
-    run_crest_ok(
-        &init,
-        &worker_env,
-        &[
-            "session-report",
-            "--session-id",
-            "s1",
-            "--backend",
-            "claude",
-        ],
-    );
+    report_clear_session(&init, &worker_env, "s1");
     drop(init);
 
     let fault_sock = dir.path().join("fault.sock");
@@ -560,14 +583,21 @@ fn kill_after_standalone_clear_refuses_until_rotation() {
         &rex_sock,
         35,
         100,
-        Some("daemon_bound,clear_after_write_before_response"),
+        Some(&format!("daemon_bound,{point}")),
         Some(&fault_sock),
         &["--clear-settle-ms", "20"],
     );
     release_fault(accept_fault(&fault_listener, "daemon_bound"));
 
     let first_clear = spawn_clear_bg(&daemon, "worker");
-    let _paused = accept_fault(&fault_listener, "clear_after_write_before_response");
+    let _paused = accept_fault(&fault_listener, point);
+    wait_until_fault(
+        || !rex.pastes("block:worker").is_empty(),
+        "paste reached Rex",
+    );
+    if point == "clear_after_paste_before_response" {
+        assert!(rex.keys("block:worker").is_empty());
+    }
     daemon.child.kill().expect("sigkill clear");
     let _ = daemon.child.wait();
     assert!(!first_clear.join().expect("join"));
@@ -588,17 +618,7 @@ fn kill_after_standalone_clear_refuses_until_rotation() {
         "expected clear_unproven refusal: {err}"
     );
 
-    run_crest_ok(
-        &daemon2,
-        &worker_env,
-        &[
-            "session-report",
-            "--session-id",
-            "s2",
-            "--backend",
-            "claude",
-        ],
-    );
+    report_clear_session(&daemon2, &worker_env, "s2");
     let second_clear = spawn_clear_bg(&daemon2, "worker");
     wait_until_fault(
         || {
@@ -610,17 +630,7 @@ fn kill_after_standalone_clear_refuses_until_rotation() {
         },
         "second /clear should reach rex",
     );
-    run_crest_ok(
-        &daemon2,
-        &worker_env,
-        &[
-            "session-report",
-            "--session-id",
-            "s3",
-            "--backend",
-            "claude",
-        ],
-    );
+    report_clear_session(&daemon2, &worker_env, "s3");
     assert!(
         second_clear.join().expect("join clear2"),
         "clear after rotation should succeed"
@@ -849,7 +859,7 @@ fn kill_during_start(point: &str) -> (tempfile::TempDir, FakeRexServer, DaemonPr
             "--name",
             "worker",
             "--cwd",
-            "/tmp/repo",
+            "/tmp",
             "--backend",
             "codex",
         ],

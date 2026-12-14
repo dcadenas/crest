@@ -9,7 +9,15 @@ A committed fix changes nothing until the installed `crest` binary and running `
 
 Restarting `crestd.service` is an external effect. Confirm before restarting unless the user already requested that deploy or restart.
 
-## Discover what is running
+Before crossing migration 008 on any platform, check `rex --autostart=false api call server.version` for control API 37. Save `crest who --all`, `crest pending` and the native conversation IDs privately. Existing terminal bindings have no Rex instance ID and will become lost at the first successful observation. Plan to verify and re-adopt surviving programs using [the recovery guide](../crest/references/lifecycle.md#after-a-rex-restart).
+
+## Match the running setup
+
+Use `crest --rpc-json report --live` to find the database, sockets and selected sessions. Compare them with the running `crestd` process and check `which -a crest crestd`. Upgrade the matching installation only. Preserve separate application bundles and daemons.
+
+For a foreground daemon on macOS, check the exact process, block and launch arguments. Back up the binaries and database privately. Test `crestd --migrate-only --db COPY` on a separate SQLite backup. Stop only the verified daemon with `SIGTERM`, wait for its exit and take a final backup. Replace binaries by atomic rename on the same filesystem. Start one daemon with the original sockets, database and session selection. Leave the Rex server and agent processes running. Verify the migration, rebind verified programs as needed and compare the logical IDs, native threads and pending work.
+
+## Discover a systemd user service
 
 Read the unit file instead of guessing paths:
 

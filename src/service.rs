@@ -15,7 +15,9 @@ use crate::domain::{
 };
 use crate::envelope;
 use crate::name::{aligned_live_name, is_default_rex_label, valid_crest_name};
-use crate::rex::{BlockObservation, PromptInjectionResult, RexError, RexSnapshot, SpawnPlacement};
+use crate::rex::{
+    BlockObservation, PromptInjectionResult, RexError, RexSnapshot, SpawnPlacement, TerminalLaunch,
+};
 use crate::store::{
     AgentRecord, DEFAULT_REMIND_INTERVAL_MS, DeclaredLaunch, IdempotencyCheck, LaunchSpec,
     NewMessageSpec, ObligationRecord, QueuedDelivery, RecoveryReport, Store, StoreError,
@@ -141,6 +143,7 @@ impl ServiceError {
             Self::Rex(RexError::Unavailable(_)) => "rex_unavailable",
             Self::Rex(RexError::Incompatible(_)) => "incompatible_runtime",
             Self::Rex(RexError::Rejected { .. }) => "rex_rejected",
+            Self::Rex(RexError::UnverifiedLaunch { .. }) => "unverified_launch",
             Self::Rex(RexError::Malformed(_)) => "rex_malformed",
         }
     }
@@ -162,13 +165,8 @@ pub struct InitialMessageIntent {
 #[derive(Debug, Clone)]
 pub struct PreparedStart {
     pub launch: DeclaredLaunch,
-    pub session_id: String,
-    pub placement: SpawnPlacement,
-    pub has_placed_blocks: bool,
-    pub public_name: String,
-    pub cwd: String,
+    pub terminal: TerminalLaunch,
     pub backend: String,
-    pub command: Vec<String>,
     pub wait_ready: Option<Duration>,
     pub initial_message: Option<InitialMessageIntent>,
 }
@@ -714,6 +712,13 @@ pub struct CrestService {
 }
 
 impl CrestService {
+    pub(crate) fn rex_instance(&self, id: IncarnationId) -> Result<String, RexError> {
+        self.store.rex_instance(id)
+            .map_err(|e| RexError::Unavailable(format!("could not read Rex binding {id}: {e}")))?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RexError::Unavailable(format!("incarnation {id} has no verified Rex instance. Refresh and re-adopt the running program.")))
+    }
+
     /// Create a service instance owning `store`.
     #[must_use]
     pub const fn new(store: Store, observe_timeout: Duration) -> Self {
@@ -1089,6 +1094,8 @@ impl CrestService {
         value["rex_observed"] = json!(snapshot.is_some());
         // Unclaimed seats matter after a crash. Report identifiers and labels only.
         if let Some(snapshot) = snapshot {
+            value["rex_api_revision"] = json!(crate::rex::REX_API_REVISION);
+            value["rex_instance_id"] = json!(snapshot.instance_id);
             value["rex_sessions"] = json!(snapshot.sessions);
             value["rex_seats"] = json!(
                 snapshot
@@ -1235,6 +1242,7 @@ impl CrestService {
             parentless: p.parentless,
             logical_id: p.logical_id,
             supersedes_incarnation_id: supersedes,
+            rex_instance_id: &snapshot.instance_id,
             rex_session_id: &session_id,
             rex_block_id: &pending_placeholder,
             backend_kind: p.backend.kind(),
@@ -1248,24 +1256,28 @@ impl CrestService {
             .mark_operation_submitted(launch.operation_id, now_ms)?;
 
         let mut command = Vec::with_capacity(1 + effective_args.len());
-        // Rex rejects an env property on shell options. Use argv, never shell interpolation.
-        // Keep launch environment out of the durable backend arguments and attribution.
-        if !p.environment.is_empty() {
-            command.push("/usr/bin/env".into());
-            command.extend(p.environment);
-        }
+        let environment = p
+            .environment
+            .iter()
+            .filter_map(|s| s.split_once('='))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
         command.push(p.backend.program().to_owned());
         command.extend(effective_args);
 
         Ok(PreparedStart {
             launch,
-            session_id,
-            placement,
-            has_placed_blocks,
-            public_name,
-            cwd: p.cwd,
+            terminal: TerminalLaunch {
+                session_id,
+                placement,
+                has_placed_blocks,
+                label: public_name,
+                cwd: p.cwd,
+                command,
+                environment,
+                key: launch.rex_key,
+            },
             backend: p.backend.kind().to_owned(),
-            command,
             wait_ready: p
                 .wait_ready
                 .then(|| Duration::from_millis(p.readiness_timeout_ms)),
@@ -1370,7 +1382,10 @@ impl CrestService {
                 prepared.launch,
                 OperationOutcome::Unknown,
                 IncarnationState::Unknown,
-                None,
+                match &err {
+                    RexError::UnverifiedLaunch { block_id, .. } => Some(block_id.as_str()),
+                    _ => None,
+                },
                 &err.to_string(),
                 now_ms,
             );
@@ -1388,7 +1403,7 @@ impl CrestService {
     ) -> ServiceError {
         let message = format!(
             "Rex block ({}, {block_id}) remained `blocked` at the readiness deadline. Resolve it in Rex, then run `crest adopt --logical-id {} --rex-session {} --rex-block {block_id}`",
-            prepared.session_id, prepared.launch.agent_id, prepared.session_id
+            prepared.terminal.session_id, prepared.launch.agent_id, prepared.terminal.session_id
         );
         let _ = self.store.commit_launch_outcome(
             prepared.launch,
@@ -1414,8 +1429,8 @@ impl CrestService {
         now_ms: i64,
     ) -> ServiceError {
         let message = format!(
-            "Rex block ({}, {block_id}) did not report OSC 7501 readiness within {timeout:?}",
-            prepared.session_id
+            "Rex block ({}, {block_id}) did not report OSC 7501 readiness within {timeout:?}. Inspect the existing terminal for a startup prompt or hook review before adopting it. Do not launch a duplicate.",
+            prepared.terminal.session_id
         );
         let _ = self.store.commit_launch_outcome(
             prepared.launch,
@@ -1478,9 +1493,9 @@ impl CrestService {
             "agent_id": prepared.launch.agent_id,
             "incarnation_id": prepared.launch.incarnation_id,
             "operation_id": prepared.launch.operation_id,
-            "public_name": prepared.public_name,
-            "home_cwd": prepared.cwd,
-            "rex_session_id": prepared.session_id,
+            "public_name": prepared.terminal.label,
+            "home_cwd": prepared.terminal.cwd,
+            "rex_session_id": prepared.terminal.session_id,
             "rex_block_id": block_id,
             "backend_kind": prepared.backend,
             "state": IncarnationState::Ready,
@@ -1537,11 +1552,12 @@ impl CrestService {
                 "Rex block ({session_id}, {block_id}) not found"
             )))
         })?;
-        self.adopt_block(block, p, now_ms)
+        self.adopt_block(&snapshot.instance_id, block, p, now_ms)
     }
 
     fn adopt_block(
         &mut self,
+        instance_id: &str,
         block: &BlockObservation,
         p: AdoptParams,
         now_ms: i64,
@@ -1589,6 +1605,7 @@ impl CrestService {
             parentless: p.parentless,
             logical_id,
             supersedes_incarnation_id: supersedes,
+            rex_instance_id: instance_id,
             rex_session_id: &session_id,
             rex_block_id: &block_id,
             backend_kind: &backend_kind,
@@ -2457,10 +2474,9 @@ impl CrestService {
         &mut self,
         delivery_id: DeliveryId,
         now_ms: i64,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<String, ServiceError> {
         test_fault::pause("deliver_before_write");
-        self.store.mark_delivery_submitted(delivery_id, now_ms)?;
-        Ok(())
+        Ok(self.store.mark_delivery_submitted(delivery_id, now_ms)?)
     }
 
     /// Commit the outcome of [`RexConnection::inject_prompt`] and return a [`DeliveryReceipt`].
@@ -3581,14 +3597,12 @@ fn reply_source(caller: &CallerContext) -> &'static str {
 fn validate_launch_params(p: &StartParams) -> Result<(), ServiceError> {
     if let LaunchBackend::Pinned { kind, executable } = &p.backend
         && (!std::path::Path::new(executable).is_absolute()
-            || executable.contains(['=', '\0'])
+            || executable.contains('\0')
             || kind.trim().is_empty())
     {
         return Err(ServiceError::Invalid {
             code: "invalid_executable",
-            message:
-                "--executable requires an absolute program path without '=' and a backend name"
-                    .into(),
+            message: "--executable requires an absolute program path and a backend name".into(),
         });
     }
     for assignment in &p.environment {
@@ -3600,17 +3614,18 @@ fn validate_launch_params(p: &StartParams) -> Result<(), ServiceError> {
                     b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
                 })
         });
-        if !valid || p.backend.program().starts_with('-') || p.backend.program().contains('=') {
+        if !valid {
             return Err(ServiceError::Invalid {
                 code: "invalid_environment",
-                message: "expected --env KEY=VALUE with a portable name outside REX_ and an executable backend".into(),
+                message: "expected --env KEY=VALUE with a portable name outside REX_".into(),
             });
         }
     }
-    if p.cwd.trim().is_empty() {
+    let directory = std::path::Path::new(&p.cwd);
+    if !directory.is_absolute() || !directory.join(".").is_dir() {
         return Err(ServiceError::Invalid {
             code: "invalid_cwd",
-            message: "--cwd must not be empty".into(),
+            message: "--cwd must be an existing, accessible directory on the Rex host".into(),
         });
     }
     if p.parentless && p.parent_id.is_some() {

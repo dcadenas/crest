@@ -18,7 +18,7 @@ cargo test --all-targets
 | Envelope tag escaping (`&`, `<`, `>`) | `src/envelope.rs` unit tests | Forged `</crest>` body stays escaped |
 | Path precedence & Rex `unix://` stripping | `src/paths.rs` unit tests | Env resolution unit checks |
 | Idempotent `recover()` on stranded `submitted` rows | `src/store.rs` unit tests | Repeated `recover()` yields `0` changes on second call |
-| `rex.control.v1` rev-18 handshake & RPCs | `tests/lifecycle_and_messaging.rs` | `FakeRexServer` enforcing WebSocket subprotocol & schemas |
+| `rex.control.v1` revision 37 handshake & RPCs | `tests/lifecycle_and_messaging.rs` | `FakeRexServer` enforcing WebSocket subprotocol & schemas |
 | External adoption and opt-in session registration | `tests/auto_adopt.rs`, `tests/real_rex.rs` | Direct launch, shell `exec`, native hook before the next tick, no hook, retired and duplicate labels, startup without an RPC |
 | Seat adopt, start, `session-report`, `whoami --session` | `tests/lifecycle_and_messaging.rs` | Real `crestd` + `crest` subprocesses |
 | `ask` → `pending` → `progress` → `final` | `tests/lifecycle_and_messaging.rs` | Obligation state transitions & envelope receipts |
@@ -26,8 +26,14 @@ cargo test --all-targets
 | `stalled` prompt creates notice without resend | `tests/lifecycle_and_messaging.rs` | `Stall` mode -> `submission_evidence == "stalled"` & `1` paste |
 | Due reminders, snooze, and cancellation | `tests/lifecycle_and_messaging.rs` | Short reminder interval + `reminder-snooze` + `cancel` |
 | Receipt persistence at `CREST_RECEIPT_PATH` | `tests/lifecycle_and_messaging.rs` | File contents match CLI JSON output |
+| Native environment, unique keys, failed directory checks, stale launch ID | `tests/rex_contract.rs` | Inspect the wire payload and database outcome, including absence of a first message |
+| Restored server reusing both IDs | `tests/rex_contract.rs` | No input even before the next snapshot, explicit adoption preserves the agent and changes its incarnation |
+| Restart after a disconnect | `tests/real_rex.rs` | Restart a temporary server on the same socket with a 60-second timer. Read SQLite directly to check the reconnect. |
+| Migration from 007 | `tests/rex_contract.rs` | Unverified terminals require explicit adoption, preserving the original logical ID |
+| Transfer or retirement during a status check | `tests/rex_contract.rs` | Two sends retain their order across a move. A retired program receives no late input. |
+| Event registration and window movement | `tests/real_rex.rs` | Delay periodic checks and inspect the database directly. Relabel, move, deliver, close |
 | Kill at `deliver_before_write` | `tests/process_kill_faults.rs` | `SIGKILL` at rendezvous -> restart delivers once (`1` paste) |
-| Kill at `deliver_after_paste_before_enter` | `tests/process_kill_faults.rs` | `SIGKILL` -> `unknown` + notice, **never resent**, idempotent recover |
+| Kill at `deliver_after_write_before_response` | `tests/process_kill_faults.rs` | `SIGKILL` -> `unknown` + notice, **never resent**, idempotent recover |
 | Kill at `start_after_write_before_response` | `tests/process_kill_faults.rs` | `SIGKILL` -> `unknown` + notice, no duplicate block spawned |
 | Kill at `start_before_write` | `tests/process_kill_faults.rs` | `SIGKILL` -> nothing spawned; next snapshot settles the `unknown` incarnation to `lost` once, never respawns |
 | Kill at `start_after_response_before_commit` | `tests/process_kill_faults.rs` | `SIGKILL` -> `unknown` left alone while the orphan block carries the name; `adopt` continues the same agent without spawning |
@@ -36,7 +42,8 @@ cargo test --all-targets
 | Kill at `retire_before_write` | `tests/process_kill_faults.rs` | `SIGKILL` -> `operation_unknown`, block stays live and `ready`; explicit retire succeeds |
 | Kill at `retire_after_write_before_response` | `tests/process_kill_faults.rs` | `SIGKILL` -> `operation_unknown`, never re-closed; closed block reconciles to `lost` |
 | Kill at `clear_before_write` | `tests/process_kill_faults.rs` | `SIGKILL` -> `clear_unknown`, no `/clear` written or retried, `clear_unproven` until rotation |
+| Kill after clear paste, before the response | `tests/process_kill_faults.rs` | No Enter, no automatic retry until a proven rotation |
 | Kill at `clear_after_write_before_response` (standalone and renew) | `tests/process_kill_faults.rs` | One `/clear` only; renew resume injects once after reported rotation |
 | Embedded skill parity | `tests/skill_package.rs` | `crest --skill` and each `crest --skill TOPIC` byte-identical to the packaged Markdown |
-| Live `rex 0.1.0-preview.25` adopt/start/ask/reply/retire | `tests/real_rex.rs` | Isolated `rex server run` + `rex capture` screen verification |
-| Live `rex` OSC 7501 `blocked` modal gating & drain | `tests/real_rex.rs` | Real PTY `ESC ] 7501` -> `interactive_blocked` -> `idle` -> drains |
+| Live `rex 1.0.2-preview.2` adopt/start/ask/reply/retire | `tests/real_rex.rs` | Isolated `rex server run` + `rex capture` screen verification |
+| Live `rex` OSC 7501 `blocked` modal gating & drain | `tests/real_rex.rs` | Real PTY `ESC ] 7501` -> `interactive_blocked` -> `idle` -> drains before a 60-second timer can fire |
