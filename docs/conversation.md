@@ -32,7 +32,7 @@ The app is fictional. The briefs specified who should check with whom, how to re
 
 ## Follow the two questions
 
-Run `crest who` to see the registered agents. These three names came from [automatic registration](../skills/crest/references/lifecycle.md#automatic-registration). You can also [name or register an existing pane](../skills/crest/references/lifecycle.md#method-details).
+We gave the panes and directories matching names. Crest [registered the agents automatically](../skills/crest/references/lifecycle.md#automatic-registration). Run `crest who` to see the names or [choose your own](../skills/crest/references/lifecycle.md#method-details).
 
 **Two questions.** Codex asks agy (question 152). Then agy asks OpenCode (question 153). OpenCode receives this message.
 
@@ -59,7 +59,9 @@ We support Android 8.3 through March.
 </crest>
 ```
 
-**A wrong ID.** OpenCode tried twice to answer its own progress message (154), once before the date arrived and once after. Crest rejected both attempts and kept question 153 open. OpenCode corrected the ID on its own. The edit skips those failed attempts and a request to list all agents that the demo profile blocked.
+**A wrong ID.** OpenCode twice tried to answer its own progress update (`msg=154 re=153`). Crest rejected both attempts and kept question 153 open. OpenCode corrected the ID on its own. The edit skips those attempts and a request to list all agents that the demo profile blocked.
+
+That mistake led to a [better error message](https://github.com/dcadenas/crest/commit/69026adf7062d078f66c36f2f706aa34a2a848ac). If an agent tries to answer its own progress update while it still owes the reply, Crest now points it to the original question. The agent decides what to send.
 
 **Two answers.** OpenCode’s final reply to agy closes question 153. Then agy answers Codex, closing question 152.
 
