@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use super::{
     OscState, RexClient, RexConnection, RexEvent, parse_event_frame, read_next_json_allow_timeout,
 };
+use crate::service::AutoAdoptPolicy;
 
 const COALESCE: Duration = Duration::from_millis(150);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
@@ -32,7 +33,7 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
-    pub(crate) fn start(client: RexClient, selected: Vec<String>) -> Self {
+    pub(crate) fn start(client: RexClient, policy: AutoAdoptPolicy) -> Self {
         let dirty = Arc::new(Signals::default());
         let stop = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&dirty);
@@ -44,7 +45,7 @@ impl Watch {
                     // There is no replay cursor across connections. Cover the
                     // subscription gap even if Rex is now completely quiet.
                     signal.inventory.store(true, Ordering::Relaxed);
-                    if listen(&mut stream, &selected, &signal, &done) {
+                    if listen(&mut stream, &policy, &signal, &done) {
                         delay = COALESCE;
                     }
                 }
@@ -92,7 +93,7 @@ impl Drop for Watch {
 
 fn listen(
     conn: &mut RexConnection,
-    selected: &[String],
+    policy: &AutoAdoptPolicy,
     dirty: &Signals,
     stop: &AtomicBool,
 ) -> bool {
@@ -123,7 +124,7 @@ fn listen(
         };
         if event.seq > through {
             through = event.seq;
-            if should_refresh(&event, selected) {
+            if should_refresh(&event, policy) {
                 dirty.inventory.store(true, Ordering::Relaxed);
             } else if matches!(
                 event.root_status(),
@@ -138,7 +139,7 @@ fn listen(
     started.elapsed() >= RECONNECT_MAX
 }
 
-fn should_refresh(event: &RexEvent, selected: &[String]) -> bool {
+fn should_refresh(event: &RexEvent, policy: &AutoAdoptPolicy) -> bool {
     if event.topology_changed() {
         return true;
     }
@@ -151,12 +152,12 @@ fn should_refresh(event: &RexEvent, selected: &[String]) -> bool {
     }
     // Ordinary session traffic (including this daemon's own client events)
     // never feeds back into the reader. A process change can reveal a newly
-    // exec'd agent in a session the operator selected.
+    // launched or exec'd agent in an auto-adopted session.
     match inner["payload"]["name"].as_str() {
         Some("child_exited") => true,
-        Some("process_changed" | "pwd_changed") => {
-            selected.iter().any(|id| event.payload["session_id"] == *id)
-        }
+        Some("process_changed" | "pwd_changed") => event.payload["session_id"]
+            .as_str()
+            .is_some_and(|sid| policy.allows_known_agents(sid)),
         _ => false,
     }
 }
@@ -168,26 +169,48 @@ mod tests {
 
     #[test]
     fn only_lifecycle_edges_trigger_a_rescan() {
-        let check = |kind: &str, name: &str| {
+        let policy = AutoAdoptPolicy {
+            sessions: vec!["agents".into()],
+            known_agents: false,
+            excluded_sessions: Vec::new(),
+        };
+        let empty = AutoAdoptPolicy::default();
+        let known = AutoAdoptPolicy {
+            sessions: Vec::new(),
+            known_agents: true,
+            excluded_sessions: vec!["pilot".into()],
+        };
+        let check_sid = |sid: &str, kind: &str, name: &str| {
             let e = RexEvent {
                 seq: 4,
                 event_type: "session_event".into(),
                 payload: json!({
-                    "session_id":"agents","event":{"type":kind,"payload":{"name":name}}
+                    "session_id": sid, "event": {"type": kind, "payload": {"name": name}}
                 }),
             };
             (
-                should_refresh(&e, &["agents".into()]),
-                should_refresh(&e, &[]),
+                should_refresh(&e, &policy),
+                should_refresh(&e, &empty),
+                should_refresh(&e, &known),
             )
         };
         for kind in ["block_created", "block_closed", "session_view_changed"] {
-            assert_eq!(check(kind, ""), (true, true));
+            assert_eq!(check_sid("agents", kind, ""), (true, true, true));
         }
-        assert_eq!(check("block_event", "child_exited"), (true, true));
-        assert_eq!(check("block_event", "process_changed"), (true, false));
+        assert_eq!(
+            check_sid("agents", "block_event", "child_exited"),
+            (true, true, true)
+        );
+        assert_eq!(
+            check_sid("agents", "block_event", "process_changed"),
+            (true, false, true)
+        );
+        assert_eq!(
+            check_sid("pilot", "block_event", "process_changed"),
+            (false, false, false)
+        );
         for kind in ["client_connected", "client_disconnected", "client_joined"] {
-            assert_eq!(check(kind, ""), (false, false));
+            assert_eq!(check_sid("agents", kind, ""), (false, false, false));
         }
         for name in [
             "title_changed",
@@ -195,7 +218,10 @@ mod tests {
             "program_status_changed",
             "selection_copied",
         ] {
-            assert_eq!(check("block_event", name), (false, false));
+            assert_eq!(
+                check_sid("agents", "block_event", name),
+                (false, false, false)
+            );
         }
     }
 }

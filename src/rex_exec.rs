@@ -7,7 +7,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::rex::{
-    OscStatusObservation, PromptInjectionResult, RexClient, RexError, RexSnapshot, TerminalLaunch,
+    ForegroundProcessCheck, OscStatusObservation, PromptInjectionResult, RexClient, RexError,
+    RexSnapshot, TerminalLaunch,
 };
 
 /// Default worker threads serving Rex lanes concurrently.
@@ -35,11 +36,12 @@ pub enum RexJob {
         session_id: String,
         block_id: String,
     },
-    /// Query `program_status` on a block before committing prompt submission.
+    /// Query `program_status` (and shell-hosted bound PID when set) before committing prompt submission.
     CheckBlockStatus {
         job_id: u64,
         session_id: String,
         block_id: String,
+        expected_foreground_pid: Option<i64>,
     },
     /// Poll `program_status` once for non-blocking `start --wait-ready`.
     WaitReadyStep {
@@ -54,6 +56,7 @@ pub enum RexJob {
         block_id: String,
         text: String,
         observe_timeout: Duration,
+        expected_foreground_pid: Option<i64>,
     },
     /// Submit a backend clear command with time for the slash menu to settle.
     ClearBlock {
@@ -61,6 +64,7 @@ pub enum RexJob {
         session_id: String,
         block_id: String,
         command: String,
+        expected_foreground_pid: Option<i64>,
     },
 }
 
@@ -70,6 +74,8 @@ pub enum RexJobResult {
     Snapshot(RexSnapshot),
     Spawned { block_id: String },
     ProgramStatus(Option<OscStatusObservation>),
+    ForegroundBusy,
+    TargetProcessExited { pid: i64 },
     Prompt(PromptInjectionResult),
     Unit,
 }
@@ -349,39 +355,72 @@ fn execute_job(client: &RexClient, work: Work) -> Result<RexJobResult, RexError>
         RexJob::CheckBlockStatus {
             session_id,
             block_id,
+            expected_foreground_pid,
             ..
-        }
-        | RexJob::WaitReadyStep {
+        } => execute_check_block_status(&mut conn, &session_id, &block_id, expected_foreground_pid),
+        RexJob::WaitReadyStep {
             session_id,
             block_id,
             ..
-        } => {
-            let val = conn.block_method(&session_id, &block_id, "program_status")?;
-            if !val["records"].is_array() {
-                return Err(RexError::Malformed("program_status missing records".into()));
-            }
-            Ok(RexJobResult::ProgramStatus(
-                crate::rex::parse_root_program_status(&val),
-            ))
-        }
+        } => execute_program_status(&mut conn, &session_id, &block_id),
         RexJob::InjectPrompt {
             session_id,
             block_id,
             text,
             observe_timeout,
+            expected_foreground_pid,
             ..
         } => conn
-            .inject_prompt(&session_id, &block_id, &text, observe_timeout)
+            .inject_prompt(
+                &session_id,
+                &block_id,
+                &text,
+                observe_timeout,
+                expected_foreground_pid,
+            )
             .map(RexJobResult::Prompt),
         RexJob::ClearBlock {
             session_id,
             block_id,
             command,
+            expected_foreground_pid,
             ..
         } => conn
-            .clear_block(&session_id, &block_id, &command)
+            .clear_block(&session_id, &block_id, &command, expected_foreground_pid)
             .map(RexJobResult::Prompt),
     }
+}
+
+fn execute_check_block_status(
+    conn: &mut crate::rex::RexConnection,
+    session_id: &str,
+    block_id: &str,
+    expected_foreground_pid: Option<i64>,
+) -> Result<RexJobResult, RexError> {
+    if let Some(pid) = expected_foreground_pid {
+        match conn.check_foreground_process(session_id, block_id, pid)? {
+            ForegroundProcessCheck::Active => {}
+            ForegroundProcessCheck::BusyChild => return Ok(RexJobResult::ForegroundBusy),
+            ForegroundProcessCheck::Exited => {
+                return Ok(RexJobResult::TargetProcessExited { pid });
+            }
+        }
+    }
+    execute_program_status(conn, session_id, block_id)
+}
+
+fn execute_program_status(
+    conn: &mut crate::rex::RexConnection,
+    session_id: &str,
+    block_id: &str,
+) -> Result<RexJobResult, RexError> {
+    let val = conn.block_method(session_id, block_id, "program_status")?;
+    if !val["records"].is_array() {
+        return Err(RexError::Malformed("program_status missing records".into()));
+    }
+    Ok(RexJobResult::ProgramStatus(
+        crate::rex::parse_root_program_status(&val),
+    ))
 }
 
 #[cfg(test)]

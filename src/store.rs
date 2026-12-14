@@ -29,6 +29,7 @@ const MIGRATION_002: &str = include_str!("../migrations/002_lifecycle_and_inspec
 const MIGRATION_003: &str = include_str!("../migrations/003_schedules.sql");
 const MIGRATION_004: &str = include_str!("../migrations/004_clear_and_renew.sql");
 const MIGRATION_008: &str = include_str!("../migrations/008_rex_instance.sql");
+const MIGRATION_009: &str = include_str!("../migrations/009_bound_foreground_pid.sql");
 const MIGRATION_007: &str = include_str!("../migrations/007_persistent_waiters.sql");
 const MIGRATION_006: &str = include_str!("../migrations/006_reply_provenance.sql");
 const MIGRATION_005: &str = include_str!("../migrations/005_waiters_and_pull.sql");
@@ -114,6 +115,8 @@ pub struct AgentRecord {
     pub incarnation_state: Option<IncarnationState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rex_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_foreground_pid: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rex_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +232,8 @@ pub struct ReportIncarnation {
     pub backend_kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rex_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_foreground_pid: Option<i64>,
     pub rex_session_id: String,
     pub rex_block_id: String,
     pub requested: RequestedAttribution,
@@ -310,6 +315,7 @@ pub struct QueuedDelivery {
     pub rex_session_id: String,
     pub rex_block_id: String,
     pub envelope_text: String,
+    pub bound_foreground_pid: Option<i64>,
 }
 
 /// Durable operator notice entry.
@@ -361,6 +367,7 @@ pub struct LaunchSpec<'a> {
     pub requested_model: Option<&'a str>,
     pub requested_provider: Option<&'a str>,
     pub requested_effort: Option<&'a str>,
+    pub bound_foreground_pid: Option<i64>,
     pub now_ms: i64,
 }
 
@@ -725,6 +732,68 @@ impl Store {
         )?)
     }
 
+    /// Return the bound foreground process PID for a shell-hosted incarnation, if any.
+    pub(crate) fn bound_foreground_pid(
+        &self,
+        incarnation: IncarnationId,
+    ) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT bound_foreground_pid FROM incarnations WHERE id=?1",
+            [incarnation],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Mark a `Ready` incarnation `lost` after its bound shell-hosted process exited.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite error.
+    pub fn mark_incarnation_lost_process_exited(
+        &mut self,
+        incarnation_id: IncarnationId,
+        pid: i64,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(AgentId, String, String, String)> = tx
+            .query_row(
+                "SELECT i.agent_id, a.public_name, i.rex_session_id, i.rex_block_id
+                 FROM incarnations i
+                 JOIN agents a ON a.id = i.agent_id
+                 WHERE i.id = ?1 AND i.state = 'ready'",
+                params![incarnation_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((agent_id, public_name, sess, blk)) = row else {
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE incarnations
+             SET state = 'lost', ended_at_ms = ?1, pending_rename_name = NULL
+             WHERE id = ?2 AND state = 'ready'",
+            params![now_ms, incarnation_id],
+        )?;
+        terminate_renews_for_incarnation_tx(
+            &tx,
+            incarnation_id,
+            "bound foreground process exited",
+            now_ms,
+        )?;
+        let summary = format!(
+            "agent `{public_name}` (incarnation {incarnation_id}) lost live Rex seat ({sess}, {blk}). \
+             bound foreground process (pid {pid}) exited back to shell"
+        );
+        tx.execute(
+            "INSERT INTO operator_notices (kind, agent_id, incarnation_id, summary, created_at_ms)
+             VALUES ('incarnation_lost', ?1, ?2, ?3, ?4)",
+            params![agent_id, incarnation_id, summary, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Reconcile `Ready` incarnations against Rex's live snapshot.
     ///
     /// Settles pending renames against live block labels, marks absent/exited
@@ -752,7 +821,11 @@ impl Store {
             };
             let same_server = rec.rex_instance_id.as_deref() == Some(&snapshot.instance_id);
             let matched = snapshot.blocks.iter().find(|b| b.block_id == blk);
-            let Some(obs) = matched.filter(|b| same_server && !b.exited) else {
+            let process_alive = matched.is_some_and(|obs| {
+                rec.bound_foreground_pid
+                    .is_none_or(|pid| obs.bound_process_alive(pid))
+            });
+            let Some(obs) = matched.filter(|b| same_server && !b.exited && process_alive) else {
                 tx.execute(
                     "UPDATE incarnations
                      SET state = 'lost', ended_at_ms = ?1, pending_rename_name = NULL
@@ -765,10 +838,14 @@ impl Store {
                     "incarnation lost Rex seat",
                     now_ms,
                 )?;
-                let reason = if same_server {
-                    "block absent or exited"
+                let reason = if !same_server {
+                    "Rex restarted or the previous binding has no instance ID. Verify the program before adopting it again".to_string()
+                } else if matched.is_some_and(|b| !b.exited)
+                    && let Some(pid) = rec.bound_foreground_pid
+                {
+                    format!("bound foreground process (pid {pid}) exited back to shell")
                 } else {
-                    "Rex restarted or the previous binding has no instance ID. Verify the program before adopting it again"
+                    "block absent or exited".to_string()
                 };
                 let summary = format!(
                     "agent `{}` (incarnation {inc_id}) lost live Rex seat ({sess}, {blk}). {reason}",
@@ -866,6 +943,42 @@ impl Store {
         )?)
     }
 
+    /// Return whether a Rex block ID has never been bound in `incarnations`.
+    pub(crate) fn block_unclaimed(&self, block_id: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM incarnations WHERE rex_block_id = ?1)",
+            params![block_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Collect all active, historical, and pending alias claims so automatic
+    /// name derivation never reuses an existing or prior Crest name.
+    pub(crate) fn all_claimed_names(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT public_name FROM agents
+             UNION
+             SELECT pending_rename_name FROM incarnations WHERE pending_rename_name IS NOT NULL
+             UNION
+             SELECT json_extract(intent_json, '$.public_name') FROM operations
+             WHERE kind IN ('adopt', 'start', 'handoff', 'rename')
+               AND json_valid(intent_json)
+               AND json_extract(intent_json, '$.public_name') IS NOT NULL
+             UNION
+             SELECT json_extract(intent_json, '$.from') FROM operations
+             WHERE kind IN ('adopt', 'start', 'handoff', 'rename')
+               AND json_valid(intent_json)
+               AND json_extract(intent_json, '$.from') IS NOT NULL
+             UNION
+             SELECT json_extract(intent_json, '$.to') FROM operations
+             WHERE kind IN ('adopt', 'start', 'handoff', 'rename')
+               AND json_valid(intent_json)
+               AND json_extract(intent_json, '$.to') IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// The label already matches. No Rex write needs a separate intent commit.
     pub(crate) fn bind_named_block(
         &mut self,
@@ -922,8 +1035,9 @@ impl Store {
             "INSERT INTO incarnations (
                  agent_id, rex_session_id, rex_block_id, backend_kind,
                  backend_args_json, requested_model, requested_provider, requested_effort,
-                 supersedes_incarnation_id, state, started_at_ms, rex_instance_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, ?11)",
+                 supersedes_incarnation_id, state, started_at_ms, rex_instance_id,
+                 bound_foreground_pid
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, ?11, ?12)",
             params![
                 agent_id,
                 spec.rex_session_id,
@@ -935,7 +1049,8 @@ impl Store {
                 spec.requested_effort,
                 spec.supersedes_incarnation_id,
                 spec.now_ms,
-                spec.rex_instance_id
+                spec.rex_instance_id,
+                spec.bound_foreground_pid
             ],
         )?;
         let incarnation_id =
@@ -1588,13 +1703,14 @@ impl Store {
             .conn
             .query_row(
                 "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
-                        a.delivery_transport, a.archived_at_ms,
-                        i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
-                        i.native_session_id, i.pending_rename_name, i.backend_args_json,
-                        i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id
-                 FROM incarnations i
-                 JOIN agents a ON a.id = i.agent_id
-                 WHERE i.id = ?1",
+                    a.delivery_transport, a.archived_at_ms,
+                    i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
+                    i.native_session_id, i.pending_rename_name, i.backend_args_json,
+                    i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id,
+                    i.bound_foreground_pid
+             FROM incarnations i
+             JOIN agents a ON a.id = i.agent_id
+             WHERE i.id = ?1",
                 params![incarnation_id],
                 map_agent_record,
             )
@@ -1620,7 +1736,8 @@ impl Store {
                     a.delivery_transport, a.archived_at_ms,
                     i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
                     i.native_session_id, i.pending_rename_name, i.backend_args_json,
-                    i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id
+                    i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id,
+                    i.bound_foreground_pid
              FROM agents a
              JOIN incarnations i ON i.agent_id = a.id
              WHERE i.rex_block_id = ?1 AND i.state = 'ready'",
@@ -1659,7 +1776,8 @@ impl Store {
                         a.delivery_transport, a.archived_at_ms,
                         i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
                         i.native_session_id, i.pending_rename_name, i.backend_args_json,
-                        i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id
+                        i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id,
+                        i.bound_foreground_pid
                  FROM agents a
                  JOIN incarnations i ON i.agent_id = a.id
                  WHERE i.rex_session_id = ?1 AND i.rex_block_id = ?2 AND i.state = 'ready'",
@@ -1690,7 +1808,8 @@ impl Store {
                         a.delivery_transport, a.archived_at_ms,
                         i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
                         i.native_session_id, i.pending_rename_name, i.backend_args_json,
-                        i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id
+                        i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id,
+                        i.bound_foreground_pid
                  FROM agents a
                  JOIN incarnations i ON i.agent_id = a.id
                  WHERE i.native_session_id = ?1 AND i.state = 'ready'",
@@ -1935,7 +2054,7 @@ impl Store {
             "SELECT i.agent_id, i.id, i.state, i.backend_kind, i.rex_session_id, i.rex_block_id,
                     i.requested_model, i.requested_provider, i.requested_effort,
                     i.backend_args_json, i.native_session_id, i.started_at_ms, i.ended_at_ms,
-                    o.id, o.kind, o.outcome, i.rex_instance_id
+                    o.id, o.kind, o.outcome, i.rex_instance_id, i.bound_foreground_pid
              FROM incarnations i
              LEFT JOIN operations o ON o.id = (
                  SELECT id FROM operations WHERE incarnation_id = i.id ORDER BY id DESC LIMIT 1
@@ -1958,11 +2077,15 @@ impl Store {
             let blk: String = row.get(5)?;
             let state: IncarnationState = row.get(2)?;
             let rex_instance_id: Option<String> = row.get(16)?;
+            let bound_foreground_pid: Option<i64> = row.get(17)?;
             let live_block = live_snapshot
                 .filter(|snap| rex_instance_id.as_deref() == Some(&snap.instance_id))
                 .filter(|_| matches!(state, IncarnationState::Ready | IncarnationState::Starting))
                 .and_then(|snap| snap.find_block(&sess, &blk))
-                .filter(|obs| !obs.exited)
+                .filter(|obs| {
+                    !obs.exited
+                        && bound_foreground_pid.is_none_or(|pid| obs.bound_process_alive(pid))
+                })
                 .cloned();
             let live_osc_state = live_block
                 .as_ref()
@@ -1987,6 +2110,7 @@ impl Store {
                     ended_at_ms: row.get(12)?,
                     latest_operation: op,
                     rex_instance_id,
+                    bound_foreground_pid,
                     live_osc_state,
                     live_block,
                     renew: None,
@@ -2388,7 +2512,8 @@ impl Store {
     pub fn list_queued_deliveries(&self, now_ms: i64) -> Result<Vec<QueuedDelivery>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT d.id, d.message_id, m.kind, m.reply_to_message_id, m.sender_agent_id,
-                    d.target_agent_id, i.id, i.rex_session_id, i.rex_block_id, m.envelope_text
+                    d.target_agent_id, i.id, i.rex_session_id, i.rex_block_id, m.envelope_text,
+                    i.bound_foreground_pid
              FROM deliveries d
              JOIN messages m ON m.id = d.message_id
              JOIN incarnations i ON i.id = d.target_incarnation_id
@@ -2425,7 +2550,8 @@ impl Store {
             .conn
             .query_row(
                 "SELECT d.id, d.message_id, m.kind, m.reply_to_message_id, m.sender_agent_id,
-                        d.target_agent_id, i.id, i.rex_session_id, i.rex_block_id, m.envelope_text
+                        d.target_agent_id, i.id, i.rex_session_id, i.rex_block_id, m.envelope_text,
+                        i.bound_foreground_pid
                  FROM deliveries d
                  JOIN messages m ON m.id = d.message_id
                  JOIN incarnations i ON i.id = d.target_incarnation_id
@@ -4170,6 +4296,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         (6, MIGRATION_006, false),
         (7, MIGRATION_007, false),
         (8, MIGRATION_008, false),
+        (9, MIGRATION_009, false),
     ];
 
     let has_table: bool = conn.query_row(
@@ -4231,7 +4358,8 @@ const AGENT_SELECT_LATEST: &str =
         a.delivery_transport, a.archived_at_ms,
         i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
         i.native_session_id, i.pending_rename_name, i.backend_args_json,
-        i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id
+        i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id,
+        i.bound_foreground_pid
  FROM agents a
  LEFT JOIN incarnations i ON i.id = (
      SELECT id FROM incarnations WHERE agent_id = a.id ORDER BY id DESC LIMIT 1
@@ -4321,6 +4449,7 @@ fn map_agent_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
         requested_provider: row.get(16)?,
         requested_effort: row.get(17)?,
         rex_instance_id: row.get(18)?,
+        bound_foreground_pid: row.get(19)?,
     })
 }
 
@@ -4353,7 +4482,8 @@ pub(crate) fn load_queued_delivery_tx(
     let rec = tx
         .query_row(
             "SELECT d.id, d.message_id, m.kind, m.reply_to_message_id, m.sender_agent_id,
-                    d.target_agent_id, i.id, i.rex_session_id, i.rex_block_id, m.envelope_text
+                    d.target_agent_id, i.id, i.rex_session_id, i.rex_block_id, m.envelope_text,
+                    i.bound_foreground_pid
              FROM deliveries d
              JOIN messages m ON m.id = d.message_id
              JOIN incarnations i ON i.id = d.target_incarnation_id
@@ -4377,6 +4507,7 @@ fn map_queued_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedDelive
         rex_session_id: row.get(7)?,
         rex_block_id: row.get(8)?,
         envelope_text: row.get(9)?,
+        bound_foreground_pid: row.get(10)?,
     })
 }
 
@@ -4411,6 +4542,7 @@ mod tests {
             requested_model: None,
             requested_provider: None,
             requested_effort: None,
+            bound_foreground_pid: None,
             now_ms,
         }
     }
@@ -4442,6 +4574,7 @@ mod tests {
                     child_pid: None,
                     foreground_pid: None,
                     foreground_name: None,
+                    ancestor_pids: Vec::new(),
                     exited: false,
                     osc_status: None,
                 }],
@@ -4566,7 +4699,7 @@ mod tests {
                 r.get(0)
             })
             .expect("max ver");
-        assert_eq!(max_ver, 8);
+        assert_eq!(max_ver, 9);
         let fk_violations = store
             .conn
             .prepare("PRAGMA foreign_key_check")
@@ -4965,6 +5098,7 @@ mod tests {
                 child_pid: None,
                 foreground_pid: None,
                 foreground_name: None,
+                ancestor_pids: Vec::new(),
                 exited: false,
                 osc_status: None,
             }],
@@ -5140,5 +5274,86 @@ mod tests {
                 .seat_has_live_incarnation("s1", "b1")
                 .expect("retired seat")
         );
+    }
+
+    #[test]
+    fn bound_foreground_pid_reconciles_alive_while_ancestor_and_loses_on_shell_fallback() {
+        use crate::rex::BlockObservation;
+        let dir = tempdir().expect("tempdir");
+        let mut store = Store::open(dir.path().join("crest.sqlite3")).expect("open store");
+        let launch = store
+            .declare_launch(LaunchSpec {
+                bound_foreground_pid: Some(500),
+                ..basic_launch(
+                    "adopt",
+                    "divine-agents",
+                    "/code/divine-agents",
+                    "s1",
+                    "b1",
+                    "agy",
+                    100,
+                )
+            })
+            .expect("declare");
+        store.commit_launch_ready(launch, "b1", 101).expect("ready");
+
+        // Running a temporary child command with bound pid 500 in ancestors stays ready.
+        let child_snap = RexSnapshot {
+            instance_id: "test-rex".into(),
+            sessions: Vec::new(),
+            blocks: vec![BlockObservation {
+                session_id: "s1".into(),
+                block_id: "b1".into(),
+                label: "divine-agents".into(),
+                creator_name: "com.superlogical.terminal".into(),
+                placement: "placed".into(),
+                window_id: None,
+                cwd: Some("/code/divine-agents".into()),
+                child_pid: Some(100),
+                foreground_pid: Some(777),
+                foreground_name: Some("cargo".into()),
+                ancestor_pids: vec![101, 500],
+                exited: false,
+                osc_status: None,
+            }],
+        };
+        assert_eq!(
+            store
+                .reconcile_with_snapshot(&child_snap, 200)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Exiting agy back to fish marks the incarnation lost even while block stays alive.
+        let shell_snap = RexSnapshot {
+            instance_id: "test-rex".into(),
+            sessions: Vec::new(),
+            blocks: vec![BlockObservation {
+                session_id: "s1".into(),
+                block_id: "b1".into(),
+                label: "divine-agents".into(),
+                creator_name: "com.superlogical.terminal".into(),
+                placement: "placed".into(),
+                window_id: None,
+                cwd: Some("/code/divine-agents".into()),
+                child_pid: Some(100),
+                foreground_pid: Some(101),
+                foreground_name: Some("fish".into()),
+                ancestor_pids: Vec::new(),
+                exited: false,
+                osc_status: None,
+            }],
+        };
+        assert!(
+            store
+                .reconcile_with_snapshot(&shell_snap, 300)
+                .unwrap()
+                .is_empty()
+        );
+        let rec = store
+            .resolve_by_incarnation_id(launch.incarnation_id)
+            .unwrap();
+        assert_eq!(rec.incarnation_state, Some(IncarnationState::Lost));
     }
 }

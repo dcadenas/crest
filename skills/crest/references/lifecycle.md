@@ -143,10 +143,16 @@ for a matching window title. Global caller flags go before the command.
 
 ## Automatic registration
 
-`crest start` always assigns an ID. If you also launch agents through Rex, dedicate a session to them and select its exact ID when starting the daemon. This works for terminal clients without session hooks or program status reports.
+`crest start` always assigns an ID. Two opt-in daemon modes handle agents launched outside `crest start`:
+
+1. **Known interactive harnesses across sessions:** start `crestd --auto-adopt-known-agents` (and `--exclude-auto-adopt-session SID` for any supervisor-managed session such as Work Pilot). Recognized harnesses (`agy`, `claude`, `codex`, `opencode`, `pi`, `grok`) launched inside ordinary shells or on default `"shell"` labels automatically receive a working-directory alias, update their Rex sidebar label, and bind `bound_foreground_pid` so exiting back to the shell marks the incarnation `lost` and prevents input from landing in the shell prompt.
+2. **Any custom program in a dedicated session:** add `--auto-adopt-session SID` for each exact `session:…` ID from `rex ls` and launch directly with a custom label.
 
 ```sh
-# In the terminal running your daemon
+# Interactive coding agents across sessions, excluding a supervisor session
+crestd --auto-adopt-known-agents --exclude-auto-adopt-session PILOT_SID
+
+# Or dedicate a session to arbitrary custom agents
 crestd --auto-adopt-session SID
 
 # In another terminal, with the same Crest and Rex sockets
@@ -155,9 +161,9 @@ crest --rpc-json report --live
 crest who
 ```
 
-Replace `SID` with the `session:…` ID from `rex ls` and `my-agent` with the executable and arguments. Repeat the daemon flag for additional sessions. Use one daemon per database and select a given session in only one daemon. This option is off by default.
+Use one daemon per database and select a given session in only one daemon. Both options are off by default.
 
-In those sessions a custom block label means “register this program as an agent.” Reserve such labels for agents. The label must be unique across the selected sessions and match `^[a-z][a-z0-9_-]{0,31}$`. Launch the program directly, or in a labelled shell run `exec my-agent` so it replaces the shell. Crest skips ordinary shell prompts and transient child processes. It checks common shells, `$SHELL` and `/etc/shells`. Rex cannot establish the purpose of an arbitrary program. Keep shells and unrelated tools on default labels, especially when using custom shells.
+For custom programs under `--auto-adopt-session SID` (outside the recognized harness list), a custom block label means “register this program as an agent.” Reserve such labels for agents. The label must be unique across the selected sessions and match `^[a-z][a-z0-9_-]{0,31}$`. Launch the program directly, or in a labelled shell run `exec my-agent` so it replaces the shell. Crest skips ordinary shell prompts and transient child processes. It checks common shells, `$SHELL` and `/etc/shells`. Rex cannot establish the purpose of an arbitrary program. Keep shells and unrelated tools on default labels, especially when using custom shells.
 
 Crest checks existing blocks at startup. Rex lifecycle events trigger a fresh inventory, including after a reconnect. Periodic checks cover missed events. `crest who` refreshes the list. First contact with a new alias and the agent's own `crest whoami` can also trigger a check before the next snapshot. A native `session-report` hook can supply the thread ID on launch. Registration records an address. Verify readiness separately before sending a task.
 

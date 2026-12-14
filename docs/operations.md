@@ -132,9 +132,17 @@ Check `/hooks` in agy. Start or resume a conversation in a registered Rex pane, 
 
 The hook ignores calls outside Rex and subagent conversations. It sends only the binding information to Crest and leaves the CLI receipt alone. After `crest clear`, expect the ID to be absent until the next prompt. If an ID is missing, check the hook, pane registration and daemon selection. A common working directory cannot identify a conversation.
 
-## Automatically register named terminals
+## Automatically register named terminals & interactive agents
 
-For a Rex session dedicated to agents, add `--auto-adopt-session SID` to the daemon command. Get the exact session ID from `rex ls` and reserve custom labels for agents. Check `auto_adopt_sessions` in `crest --rpc-json report --live`. See the [launch examples and reuse rules](../skills/crest/references/lifecycle.md#automatic-registration).
+To automatically register agents launched manually inside interactive shells (`agy`, `claude`, `codex`, `opencode`, `pi`, `grok`), enable `--auto-adopt-known-agents` and exclude any supervisor-managed session (such as Work Pilot) with `--exclude-auto-adopt-session SID`:
+
+```sh
+crestd --auto-adopt-known-agents --exclude-auto-adopt-session PILOT_SID
+```
+
+Shell-hosted known harnesses on default `"shell"` labels receive a unique working-directory alias, get their Rex block label updated, and bind `bound_foreground_pid` so quitting back to the shell marks the incarnation `lost` and blocks input to the shell prompt.
+
+For arbitrary custom programs without a recognized harness name, dedicate a Rex session and pass `--auto-adopt-session SID`. Get the exact session ID from `rex ls` and reserve custom labels for agents. Check `auto_adopt_sessions`, `auto_adopt_known_agents`, and `auto_adopt_excluded_sessions` in `crest --rpc-json report --live`. See the [launch examples and reuse rules](../skills/crest/references/lifecycle.md#automatic-registration).
 
 ## Systemd user service (`crestd.service`)
 

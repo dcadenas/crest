@@ -839,3 +839,142 @@ fn real_rex_reconnect_refreshes_a_quiet_server_after_restart() {
     assert_eq!(after["rex_observed"], true);
     assert_ne!(before["rex_instance_id"], after["rex_instance_id"]);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn real_rex_auto_adopts_shell_launched_agent_and_blocks_shell_fallback() {
+    let Some(rex_bin) = find_rex_binary() else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let project_dir = dir.path().join("divine-agents");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_agy = bin_dir.join("agy");
+    std::fs::copy("/bin/cat", &fake_agy).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let signed = Command::new("codesign")
+            .args(["-f", "-s", "-"])
+            .arg(&fake_agy)
+            .output()
+            .expect("ad-hoc codesign fake agy");
+        assert!(
+            signed.status.success(),
+            "codesign fake agy failed: {}",
+            String::from_utf8_lossy(&signed.stderr)
+        );
+    }
+
+    let rex = RealRexServer::start(dir.path(), rex_bin);
+    let (sid, blk) = rex.new_shell_session("scratch");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex.socket_path,
+        50,
+        150,
+        None,
+        None,
+        &["--auto-adopt-known-agents"],
+    );
+    daemon.wait_socket_ready();
+
+    // Initially a plain shell on default label `"shell"` must not auto-adopt.
+    assert_eq!(run_json(&daemon, &[], &["who"])["agents"], json!([]));
+
+    // Manually cd into project_dir and launch `agy` inside the shell (just like interactive use).
+    let launch_cmd = format!("cd '{}' && '{}'", project_dir.display(), fake_agy.display());
+    rex.send_line(&sid, &blk, &launch_cmd);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut whoami = Value::Null;
+    while Instant::now() < deadline {
+        let (ok, out, _) = run_crest(&daemon, &[("REX_BLOCK", &blk)], &["whoami"]);
+        if ok {
+            whoami = serde_json::from_str(&out).unwrap();
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(whoami["public_name"], "divine-agents", "{whoami}");
+    assert_eq!(whoami["backend_kind"], "agy", "{whoami}");
+    assert!(
+        whoami["bound_foreground_pid"]
+            .as_i64()
+            .is_some_and(|p| p > 0),
+        "{whoami}"
+    );
+
+    // Rex block label was updated so it appears by name in the Rex sidebar.
+    let blocks_raw = rex.rex(&["block", "ls", "--session", &sid, "--json"]);
+    let blocks_val: Value = serde_json::from_str(&blocks_raw).unwrap();
+    assert_eq!(blocks_val["blocks"][0]["label"], "divine-agents");
+
+    // Delivery reaches the shell-launched agy process.
+    let sent = run_json(
+        &daemon,
+        &[],
+        &[
+            "tell",
+            "divine-agents",
+            "--from-operator",
+            "--body",
+            "hello shell agy",
+        ],
+    );
+    assert_eq!(sent["outcome"], "accepted");
+    let cap_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < cap_deadline && !rex.capture(&sid, &blk).contains("hello shell agy") {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(rex.capture(&sid, &blk).contains("hello shell agy"));
+
+    // Kill the bound foreground `agy` process so the Rex block falls back to `/bin/sh -i`.
+    let agy_pid = whoami["bound_foreground_pid"].as_i64().unwrap();
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &agy_pid.to_string()])
+        .status()
+        .expect("kill agy");
+    assert!(kill_status.success());
+
+    // Wait for `sh` prompt to regain foreground, then verify Crest refuses delivery and marks lost.
+    thread::sleep(Duration::from_millis(250));
+    let (ok_after, out_after, err_after) = run_crest(
+        &daemon,
+        &[],
+        &[
+            "tell",
+            "divine-agents",
+            "--from-operator",
+            "--body",
+            "MUST_NOT_HIT_SHELL",
+        ],
+    );
+    if ok_after {
+        let receipt: Value = serde_json::from_str(&out_after).unwrap();
+        assert_eq!(
+            receipt["outcome"], "failed",
+            "unexpected tell outcome after shell fallback: {receipt} ({err_after})"
+        );
+    }
+    assert!(
+        !rex.capture(&sid, &blk).contains("MUST_NOT_HIT_SHELL"),
+        "shell received forbidden input!"
+    );
+    let after = run_json(&daemon, &[], &["who", "divine-agents", "--all"]);
+    assert_eq!(after["agents"][0]["incarnation_state"], "lost");
+    let (ok_followup, _, _) = run_crest(
+        &daemon,
+        &[],
+        &[
+            "tell",
+            "divine-agents",
+            "--from-operator",
+            "--body",
+            "MUST_NOT_HIT_SHELL_2",
+        ],
+    );
+    assert!(!ok_followup, "subsequent tell must reject lost target");
+}

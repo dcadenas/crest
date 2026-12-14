@@ -415,3 +415,328 @@ fn failed_initial_lookup_does_not_consume_the_key_or_deliver() {
     assert_eq!(crest(&enabled, None, &args), receipt);
     assert_eq!(rex.pastes("block:new").len(), 1);
 }
+
+fn shell_hosted_agent(fg_pid: i64, fg_name: &str, cwd: &str, app: Option<&str>) -> Value {
+    let mut val = json!({
+        "child": {"pid": 100, "name": "login"},
+        "foreground": {"pid": fg_pid, "name": fg_name, "cwd": cwd},
+        "ancestors": [
+            {"pid": 101, "name": "fish", "cwd": cwd},
+            {"pid": 100, "name": "login"}
+        ],
+        "last_exit": null
+    });
+    if let Some(app_name) = app {
+        val["osc"] = json!(app_name);
+    }
+    val
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn known_agents_auto_adopt_shell_hosted_harnesses_with_cwd_names_and_exclusions() {
+    let dir = tempdir().unwrap();
+    let rex = FakeRexServer::start(&dir.path().join("rex.sock"));
+    let scratch = "session:scratch";
+    let pilot = "session:pilot";
+    rex.add_session(scratch, "scratch");
+    rex.add_session(pilot, "pilot");
+
+    // 1. Default-labeled `agy` inside login -> fish -> agy gets cwd-derived name + Rex label.
+    rex.add_block(
+        scratch,
+        "block:agy1",
+        "shell",
+        "/Users/daniel/code/divine-agents",
+    );
+    rex.set_reply(
+        "block:agy1",
+        "process",
+        Some(shell_hosted_agent(
+            65391,
+            "/Users/daniel/.local/bin/agy",
+            "/Users/daniel/code/divine-agents",
+            None,
+        )),
+    );
+    rex.set_reply(
+        "block:agy1",
+        "program_status",
+        Some(json!({"records":[{"app":"antigravity","state":"idle"}]})),
+    );
+
+    // 2. Second pane in same dir gets a single block-ID suffix.
+    rex.add_block(
+        scratch,
+        "block:agy2",
+        "shell",
+        "/Users/daniel/code/divine-agents",
+    );
+    rex.set_reply(
+        "block:agy2",
+        "process",
+        Some(shell_hosted_agent(
+            65392,
+            "agy",
+            "/Users/daniel/code/divine-agents",
+            None,
+        )),
+    );
+    rex.set_reply("block:agy2", "program_status", Some(json!({"records":[]})));
+
+    // 3. Plain interactive tool (`vim`) or bare `fish` on default label is NOT auto-adopted.
+    rex.add_block(
+        scratch,
+        "block:vim",
+        "shell",
+        "/Users/daniel/code/divine-agents",
+    );
+    rex.set_reply(
+        "block:vim",
+        "process",
+        Some(shell_hosted_agent(
+            65400,
+            "vim",
+            "/Users/daniel/code/divine-agents",
+            None,
+        )),
+    );
+    rex.set_reply("block:vim", "program_status", Some(json!({"records":[]})));
+
+    // 4. Excluded supervisor session (`pilot`) is NOT auto-adopted even if running `codex`.
+    rex.add_block(
+        pilot,
+        "block:pilot",
+        "shell",
+        "/Users/daniel/code/work-pilot",
+    );
+    rex.set_reply(
+        "block:pilot",
+        "process",
+        Some(shell_hosted_agent(
+            65500,
+            "codex",
+            "/Users/daniel/code/work-pilot",
+            None,
+        )),
+    );
+    rex.set_reply("block:pilot", "program_status", Some(json!({"records":[]})));
+
+    let enabled = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &dir.path().join("rex.sock"),
+        50,
+        150,
+        None,
+        None,
+        &[
+            "--auto-adopt-known-agents",
+            "--exclude-auto-adopt-session",
+            pilot,
+        ],
+    );
+    enabled.wait_socket_ready();
+
+    let report = crest(&enabled, None, &["report", "--live"]);
+    assert_eq!(report["auto_adopt_known_agents"], true);
+    assert_eq!(report["auto_adopt_excluded_sessions"], json!([pilot]));
+    assert_eq!(report["agents"].as_array().unwrap().len(), 2, "{report}");
+
+    let first = crest(&enabled, Some("block:agy1"), &["whoami"]);
+    assert_eq!(first["public_name"], "divine-agents");
+    assert_eq!(first["backend_kind"], "agy");
+    assert_eq!(first["bound_foreground_pid"], 65391);
+    assert_eq!(
+        rex.block_label("block:agy1").as_deref(),
+        Some("divine-agents")
+    );
+
+    let second = crest(&enabled, Some("block:agy2"), &["whoami"]);
+    assert_eq!(second["public_name"], "divine-agents-bagy2");
+    assert_eq!(
+        rex.block_label("block:agy2").as_deref(),
+        Some("divine-agents-bagy2")
+    );
+
+    // Turn-1 agy PreInvocation hook binds native_session_id immediately.
+    let uuid = "d5dfcc82-63fe-4c46-9c1f-8edd0e6ce50a";
+    let payload = json!({
+        "hookEventName": "PreInvocation",
+        "invocationNum": 0,
+        "conversationId": uuid,
+        "rootConversationId": uuid,
+    });
+    let (ok, out, err) = {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(env!("CARGO_BIN_EXE_crest"))
+            .arg("--socket")
+            .arg(&enabled.socket_path)
+            .env("CREST_RECEIPT_PATH", &enabled.receipt_path)
+            .env_remove("CREST_EXPECT_DATABASE")
+            .env_remove("CREST_INCARNATION_ID")
+            .env_remove("CREST_AGENT_ID")
+            .env_remove("REX_SESSION")
+            .env("REX_BLOCK", "block:agy1")
+            .args(["session-report", "--hook", "agy"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hook");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert!(ok, "agy hook failed: {err}");
+    assert_eq!(out.trim(), "{}");
+    let after_hook = crest(&enabled, Some("block:agy1"), &["whoami"]);
+    assert_eq!(after_hook["native_session_id"], uuid);
+
+    // Excluded session and plain vim were never touched.
+    assert_eq!(rex.block_label("block:vim").as_deref(), Some("shell"));
+    assert_eq!(rex.block_label("block:pilot").as_deref(), Some("shell"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn shell_hosted_agent_holds_when_child_busy_and_blocks_input_on_shell_fallback() {
+    let dir = tempdir().unwrap();
+    let rex = FakeRexServer::start(&dir.path().join("rex.sock"));
+    rex.add_session(SCOPE, "scratch");
+    rex.add_block(SCOPE, "block:agent", "shell", "/work/app");
+    rex.set_reply(
+        "block:agent",
+        "process",
+        Some(shell_hosted_agent(500, "agy", "/work/app", None)),
+    );
+    rex.set_reply(
+        "block:agent",
+        "program_status",
+        Some(json!({"records":[{"app":"antigravity","state":"idle"}]})),
+    );
+    // Keep a second shell-hosted agent to verify `clear` also refuses after shell fallback.
+    rex.add_block(SCOPE, "block:agent2", "shell", "/work/app2");
+    rex.set_reply(
+        "block:agent2",
+        "process",
+        Some(shell_hosted_agent(501, "agy", "/work/app2", None)),
+    );
+    rex.set_reply(
+        "block:agent2",
+        "program_status",
+        Some(json!({"records":[{"app":"antigravity","state":"idle"}]})),
+    );
+    // Keep a second direct peer to verify clear/tell behavior from outside.
+    terminal(&rex, SCOPE, "block:peer", "peer", direct("codex"));
+
+    let enabled = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &dir.path().join("rex.sock"),
+        50,
+        150,
+        None,
+        None,
+        &["--auto-adopt-known-agents"],
+    );
+    enabled.wait_socket_ready();
+    let agent = crest(&enabled, Some("block:agent"), &["whoami"]);
+    assert_eq!(agent["public_name"], "app");
+    assert_eq!(agent["bound_foreground_pid"], 500);
+
+    // 1. Temporary foreground child (cargo under agy pid 500) holds delivery as foreground_busy.
+    rex.set_reply(
+        "block:agent",
+        "process",
+        Some(json!({
+            "child": {"pid": 100, "name": "login"},
+            "foreground": {"pid": 900, "name": "cargo", "cwd": "/work/app"},
+            "ancestors": [
+                {"pid": 500, "name": "agy", "cwd": "/work/app"},
+                {"pid": 101, "name": "fish", "cwd": "/work/app"},
+                {"pid": 100, "name": "login"}
+            ],
+            "last_exit": null
+        })),
+    );
+    let held = crest(
+        &enabled,
+        Some("block:peer"),
+        &["tell", "app", "--body", "wait for child"],
+    );
+    assert_eq!(held["outcome"], "queued");
+    assert_eq!(held["hold_reason"], "foreground_busy");
+    assert_eq!(rex.pastes("block:agent").len(), 0);
+
+    // 2. When agy regains foreground, the held delivery drains automatically.
+    rex.set_reply(
+        "block:agent",
+        "process",
+        Some(shell_hosted_agent(500, "agy", "/work/app", None)),
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && rex.pastes("block:agent").is_empty() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(rex.pastes("block:agent").len(), 1);
+
+    // 3. Quit agy back to fish (even with stale OSC status!). Pre-delivery guard MUST fail closed
+    //    and mark incarnation lost with ZERO bytes written into fish.
+    rex.set_reply(
+        "block:agent",
+        "process",
+        Some(json!({
+            "child": {"pid": 100, "name": "login"},
+            "foreground": {"pid": 101, "name": "fish", "cwd": "/work/app"},
+            "ancestors": [{"pid": 100, "name": "login"}],
+            "last_exit": null
+        })),
+    );
+    let (ok_tell, out_tell, err_tell) = run_crest(
+        &enabled,
+        &[("REX_BLOCK", "block:peer")],
+        &["tell", "app", "--body", "rm -rf /"],
+    );
+    if ok_tell {
+        let receipt: Value = serde_json::from_str(&out_tell).unwrap();
+        assert_eq!(receipt["outcome"], "failed", "{receipt}");
+    } else {
+        assert!(!err_tell.is_empty());
+    }
+    assert_eq!(rex.pastes("block:agent").len(), 1);
+    let after = crest(&enabled, None, &["who", "app", "--all"]);
+    assert_eq!(after["agents"][0]["incarnation_state"], "lost");
+    let (ok_followup, _, _) = run_crest(
+        &enabled,
+        &[("REX_BLOCK", "block:peer")],
+        &["tell", "app", "--body", "rm -rf / again"],
+    );
+    assert!(!ok_followup, "subsequent tell must reject lost target");
+
+    // 4. `crest clear` must also fail closed with zero pastes after shell fallback.
+    rex.set_reply(
+        "block:agent2",
+        "process",
+        Some(json!({
+            "child": {"pid": 100, "name": "login"},
+            "foreground": {"pid": 101, "name": "fish", "cwd": "/work/app2"},
+            "ancestors": [{"pid": 100, "name": "login"}],
+            "last_exit": null
+        })),
+    );
+    let (ok_clear, _, err_clear) =
+        run_crest(&enabled, &[("REX_BLOCK", "block:peer")], &["clear", "app2"]);
+    assert!(!ok_clear, "must not clear into shell: {err_clear}");
+    assert_eq!(rex.pastes("block:agent2").len(), 0);
+    let after2 = crest(&enabled, None, &["who", "app2", "--all"]);
+    assert_eq!(after2["agents"][0]["incarnation_state"], "lost");
+}

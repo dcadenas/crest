@@ -22,9 +22,9 @@ use crate::domain::{
 use crate::rex::{PromptInjectionResult, RexClient, RexError, RexSnapshot};
 use crate::rex_exec::{RexEvent, RexExec, RexJob, RexJobResult};
 use crate::service::{
-    CrestService, DeliveryReceipt, InboxAckParams, PreparedAdopt, PreparedAsk, PreparedCancel,
-    PreparedClear, PreparedRename, PreparedReply, PreparedRetire, PreparedStart, PreparedTell,
-    RpcRequest, RpcResponse, ServiceError,
+    AutoAdoptPolicy, CrestService, DeliveryReceipt, InboxAckParams, PreparedAdopt, PreparedAsk,
+    PreparedCancel, PreparedClear, PreparedRename, PreparedReply, PreparedRetire, PreparedStart,
+    PreparedTell, RpcRequest, RpcResponse, ServiceError,
 };
 use crate::store::{
     DEFAULT_ARCHIVE_GRACE_MS, DEFAULT_ASK_ORPHAN_GRACE_MS, DeclaredLaunch, QueuedDelivery,
@@ -60,6 +60,10 @@ pub struct DaemonConfig {
     pub rex_socket_path: std::path::PathBuf,
     /// Exact Rex session IDs whose custom-labelled agent terminals may register automatically.
     pub auto_adopt_sessions: Vec<String>,
+    /// Automatically register recognized coding-agent harnesses across non-excluded sessions.
+    pub auto_adopt_known_agents: bool,
+    /// Exact Rex session IDs excluded from `auto_adopt_known_agents`.
+    pub auto_adopt_excluded_sessions: Vec<String>,
     pub tick_interval: Duration,
     pub observe_timeout: Duration,
     pub ask_orphan_grace: Duration,
@@ -83,6 +87,8 @@ impl DaemonConfig {
             db_path,
             rex_socket_path,
             auto_adopt_sessions: Vec::new(),
+            auto_adopt_known_agents: false,
+            auto_adopt_excluded_sessions: Vec::new(),
             tick_interval: Duration::from_millis(100),
             observe_timeout: Duration::from_millis(500),
             ask_orphan_grace: Duration::from_millis(
@@ -103,6 +109,16 @@ impl DaemonConfig {
             waiter_grace: Duration::from_millis(
                 u64::try_from(DEFAULT_WAITER_GRACE_MS).unwrap_or(300_000),
             ),
+        }
+    }
+
+    /// Build the daemon's [`AutoAdoptPolicy`].
+    #[must_use]
+    pub fn auto_adopt_policy(&self) -> AutoAdoptPolicy {
+        AutoAdoptPolicy {
+            sessions: self.auto_adopt_sessions.clone(),
+            known_agents: self.auto_adopt_known_agents,
+            excluded_sessions: self.auto_adopt_excluded_sessions.clone(),
         }
     }
 }
@@ -277,6 +293,30 @@ enum PendingJob {
     },
     TickSnapshot,
     BackgroundLabelRepair,
+    AutoAdoptLabel {
+        launch: DeclaredLaunch,
+        block_id: String,
+    },
+}
+
+enum DeferredAutoAdoptAction {
+    IncomingRequest {
+        client_id: u64,
+        req: RpcRequest,
+    },
+    Registration {
+        client_id: u64,
+        req: RpcRequest,
+    },
+    Who {
+        client_id: u64,
+        req: RpcRequest,
+    },
+    Report {
+        client_id: u64,
+        req: RpcRequest,
+        active: bool,
+    },
 }
 
 enum DaemonTimer {
@@ -325,7 +365,9 @@ struct DaemonState {
     parked_reply_polls: HashMap<u64, ParkedReplyPoll>,
     offered_socket_deliveries: HashMap<u64, HashSet<DeliveryId>>,
     tick_snapshot_in_flight: bool,
-    auto_adopt_sessions: Vec<String>,
+    auto_adopt_policy: AutoAdoptPolicy,
+    in_flight_auto_adopt_labels: usize,
+    deferred_after_auto_adopt: Vec<DeferredAutoAdoptAction>,
     next_snapshot: Instant,
     ask_orphan_grace_ms: i64,
     archive_grace_ms: i64,
@@ -357,7 +399,9 @@ impl DaemonState {
             parked_reply_polls: HashMap::new(),
             offered_socket_deliveries: HashMap::new(),
             tick_snapshot_in_flight: false,
-            auto_adopt_sessions: config.auto_adopt_sessions.clone(),
+            auto_adopt_policy: config.auto_adopt_policy(),
+            in_flight_auto_adopt_labels: 0,
+            deferred_after_auto_adopt: Vec::new(),
             next_snapshot: Instant::now() + Duration::from_secs(5),
             ask_orphan_grace_ms: i64::try_from(config.ask_orphan_grace.as_millis())
                 .unwrap_or(i64::MAX),
@@ -420,6 +464,11 @@ impl DaemonState {
             self.send_client_response(client_id, &Self::database_mismatch());
             return;
         }
+        if self.in_flight_auto_adopt_labels > 0 {
+            self.deferred_after_auto_adopt
+                .push(DeferredAutoAdoptAction::IncomingRequest { client_id, req });
+            return;
+        }
         // A retry must match the request as supplied, even if the first
         // operation created the block mapping or Rex is now unavailable.
         if let Some(idem_res) = self.service.begin_idempotency(&req, Store::now_ms()) {
@@ -432,7 +481,7 @@ impl DaemonState {
         }
         if self
             .service
-            .needs_registration_scan(&req, &self.auto_adopt_sessions)
+            .needs_registration_scan(&req, &self.auto_adopt_policy)
         {
             self.submit_snapshot_job(PendingJob::Registration { client_id, req });
             return;
@@ -950,6 +999,7 @@ impl DaemonState {
     fn start_delivery_task(&mut self, block_key: String, task: DeliveryTask) {
         let session_id = task.item.rex_session_id.clone();
         let instance = self.service.rex_instance(task.item.target_incarnation_id);
+        let expected_foreground_pid = task.item.bound_foreground_pid;
         self.active_blocks.insert(block_key.clone());
         let job_id = self.alloc_job_id();
         self.pending_jobs
@@ -959,6 +1009,7 @@ impl DaemonState {
                 job_id,
                 session_id,
                 block_id: block_key,
+                expected_foreground_pid,
             },
             instance,
         );
@@ -1051,6 +1102,7 @@ impl DaemonState {
         };
         let now_ms = Store::now_ms();
         let retried = self.retried_snapshots.remove(&ev.job_id);
+        let mut auto_adopt_labels = Vec::new();
         if let Ok(RexJobResult::Snapshot(snapshot)) = &ev.result {
             // Applying a list requested before a concurrent launch finished can
             // turn its new Ready incarnation into Lost. Re-observe once, then
@@ -1072,13 +1124,18 @@ impl DaemonState {
                     | PendingJob::Registration { .. }
                     | PendingJob::Who { .. }
                     | PendingJob::Report { .. }
-            ) && let Err(error) =
-                self.service
-                    .auto_adopt(snapshot, &self.auto_adopt_sessions, now_ms)
-            {
-                ev.result = Err(RexError::Unavailable(format!(
-                    "could not register Rex agents: {error}"
-                )));
+            ) {
+                match self
+                    .service
+                    .auto_adopt(snapshot, &self.auto_adopt_policy, now_ms)
+                {
+                    Ok(labels) => auto_adopt_labels = labels,
+                    Err(error) => {
+                        ev.result = Err(RexError::Unavailable(format!(
+                            "could not register Rex agents: {error}"
+                        )));
+                    }
+                }
             }
         }
         if matches!(
@@ -1092,8 +1149,30 @@ impl DaemonState {
         }
         match pending {
             PendingJob::BackgroundLabelRepair => {}
+            PendingJob::AutoAdoptLabel { launch, block_id } => {
+                let _ = self.service.commit_auto_adopt_label(
+                    launch,
+                    &block_id,
+                    ev.result.map(|_| ()),
+                    now_ms,
+                );
+                self.in_flight_auto_adopt_labels =
+                    self.in_flight_auto_adopt_labels.saturating_sub(1);
+                if self.in_flight_auto_adopt_labels == 0 {
+                    self.snapshot_floor = self.next_job_id;
+                    self.drain_deferred_after_auto_adopt();
+                }
+            }
             PendingJob::Registration { client_id, req } => match ev.result {
-                Ok(RexJobResult::Snapshot(_)) => self.handle_registered_request(client_id, req),
+                Ok(RexJobResult::Snapshot(_)) => {
+                    self.submit_auto_adopt_labels(auto_adopt_labels);
+                    if self.in_flight_auto_adopt_labels > 0 {
+                        self.deferred_after_auto_adopt
+                            .push(DeferredAutoAdoptAction::Registration { client_id, req });
+                    } else {
+                        self.handle_registered_request(client_id, req);
+                    }
+                }
                 Err(error) => {
                     // We reserved the key but have not dispatched the request.
                     self.send_client_result(client_id, &req, Err(ServiceError::Invalid {
@@ -1103,11 +1182,22 @@ impl DaemonState {
                 }
                 Ok(_) => unreachable!("registration expects a snapshot"),
             },
-            PendingJob::TickSnapshot => self.on_tick_snapshot(&ev.result, now_ms),
+            PendingJob::TickSnapshot => {
+                self.submit_auto_adopt_labels(auto_adopt_labels);
+                self.on_tick_snapshot(&ev.result, now_ms);
+            }
             PendingJob::Who { client_id, req } => {
-                self.on_read_snapshot(client_id, &req, ev.result, |svc, req, _| {
-                    svc.finish_who(&req.params)
-                });
+                if ev.result.is_ok() {
+                    self.submit_auto_adopt_labels(auto_adopt_labels);
+                }
+                if self.in_flight_auto_adopt_labels > 0 && ev.result.is_ok() {
+                    self.deferred_after_auto_adopt
+                        .push(DeferredAutoAdoptAction::Who { client_id, req });
+                } else {
+                    self.on_read_snapshot(client_id, &req, ev.result, |svc, req, _| {
+                        svc.finish_who(&req.params)
+                    });
+                }
             }
             PendingJob::Attribution { client_id, req } => {
                 self.on_read_snapshot(client_id, &req, ev.result, |svc, req, _| {
@@ -1119,21 +1209,27 @@ impl DaemonState {
                 req,
                 active,
             } => {
-                let path = self.rex_socket_path.clone();
-                let database = self.database_path.clone();
-                let sessions = self.auto_adopt_sessions.clone();
-                let error = ev.result.as_ref().err().map(ToString::to_string);
-                self.on_read_snapshot(client_id, &req, ev.result, |svc, _, snap| {
-                    let mut report = svc.finish_report(active, snap, now_ms)?;
-                    if snap.is_some() {
-                        report["rex_socket_path"] = serde_json::json!(path.to_str());
-                        report["database_path"] = serde_json::json!(database.to_str());
-                        report["auto_adopt_sessions"] = serde_json::json!(sessions);
-                    } else if let Some(reason) = error {
-                        report["rex_error"] = serde_json::json!(reason);
+                if let Ok(RexJobResult::Snapshot(snapshot)) = ev.result {
+                    self.submit_auto_adopt_labels(auto_adopt_labels);
+                    if self.in_flight_auto_adopt_labels > 0 {
+                        self.deferred_after_auto_adopt
+                            .push(DeferredAutoAdoptAction::Report {
+                                client_id,
+                                req,
+                                active,
+                            });
+                    } else {
+                        self.send_report_response(
+                            client_id,
+                            &req,
+                            active,
+                            Ok(RexJobResult::Snapshot(snapshot)),
+                            now_ms,
+                        );
                     }
-                    Ok(report)
-                });
+                } else {
+                    self.send_report_response(client_id, &req, active, ev.result, now_ms);
+                }
             }
             PendingJob::Recover {
                 client_id,
@@ -1233,6 +1329,102 @@ impl DaemonState {
             } => self.on_clear_block(client_id, &req, &clear, ev.result, now_ms),
             PendingJob::RenewClear { work } => self.on_renew_clear(&work, ev.result, now_ms),
             PendingJob::RenewInject { work } => self.on_renew_inject(&work, ev.result, now_ms),
+        }
+    }
+
+    fn send_report_response(
+        &mut self,
+        client_id: u64,
+        req: &RpcRequest,
+        active: bool,
+        result: Result<RexJobResult, RexError>,
+        now_ms: i64,
+    ) {
+        let path = self.rex_socket_path.clone();
+        let database = self.database_path.clone();
+        let policy = self.auto_adopt_policy.clone();
+        let error = result.as_ref().err().map(ToString::to_string);
+        self.on_read_snapshot(client_id, req, result, |svc, _, snap| {
+            let mut report = svc.finish_report(active, snap, now_ms)?;
+            if snap.is_some() {
+                report["rex_socket_path"] = serde_json::json!(path.to_str());
+                report["database_path"] = serde_json::json!(database.to_str());
+                report["auto_adopt_sessions"] = serde_json::json!(policy.sessions);
+                report["auto_adopt_known_agents"] = serde_json::json!(policy.known_agents);
+                report["auto_adopt_excluded_sessions"] =
+                    serde_json::json!(policy.excluded_sessions);
+            } else if let Some(reason) = error {
+                report["rex_error"] = serde_json::json!(reason);
+            }
+            Ok(report)
+        });
+    }
+
+    fn submit_auto_adopt_labels(&mut self, labels: Vec<PreparedAdopt>) {
+        for item in labels {
+            let PreparedAdopt::NeedsLabel {
+                launch,
+                session_id,
+                block_id,
+                public_name,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            self.in_flight_auto_adopt_labels += 1;
+            let job_id = self.alloc_job_id();
+            let instance = self.service.rex_instance(launch.incarnation_id);
+            self.pending_jobs.insert(
+                job_id,
+                PendingJob::AutoAdoptLabel {
+                    launch,
+                    block_id: block_id.clone(),
+                },
+            );
+            self.exec.submit_bound(
+                RexJob::SetBlockLabel {
+                    job_id,
+                    session_id,
+                    block_id,
+                    label: public_name,
+                    with_faults: false,
+                },
+                instance,
+            );
+        }
+    }
+
+    fn drain_deferred_after_auto_adopt(&mut self) {
+        let actions = std::mem::take(&mut self.deferred_after_auto_adopt);
+        for action in actions {
+            match action {
+                DeferredAutoAdoptAction::IncomingRequest { client_id, req } => {
+                    self.handle_parsed_request(client_id, req);
+                }
+                DeferredAutoAdoptAction::Registration { client_id, req } => {
+                    self.handle_registered_request(client_id, req);
+                }
+                DeferredAutoAdoptAction::Who { client_id, req } => {
+                    self.on_read_snapshot(
+                        client_id,
+                        &req,
+                        Ok(RexJobResult::Unit),
+                        |svc, req, _| svc.finish_who(&req.params),
+                    );
+                }
+                DeferredAutoAdoptAction::Report {
+                    client_id,
+                    req,
+                    active,
+                } => {
+                    self.submit_snapshot_job(PendingJob::Report {
+                        client_id,
+                        req,
+                        active,
+                    });
+                }
+            }
         }
     }
 
@@ -1543,6 +1735,23 @@ impl DaemonState {
         }
     }
 
+    fn hold_delivery_task(
+        &mut self,
+        task: DeliveryTask,
+        reason: &str,
+        error: Option<&str>,
+        now_ms: i64,
+    ) {
+        let res = self.service.hold_delivery(
+            &task.item,
+            &task.recipient_name,
+            reason,
+            error.map(str::to_string),
+            now_ms,
+        );
+        self.complete_delivery_task(task, res, true, Some(reason), error, now_ms);
+    }
+
     fn on_delivery_check_status(
         &mut self,
         task: DeliveryTask,
@@ -1551,53 +1760,40 @@ impl DaemonState {
     ) {
         match result {
             Err(err) => {
-                let err_msg = err.to_string();
-                let res = self.service.hold_delivery(
+                self.hold_delivery_task(task, "rex_unavailable", Some(&err.to_string()), now_ms);
+            }
+            Ok(RexJobResult::ForegroundBusy) => {
+                self.hold_delivery_task(task, "foreground_busy", None, now_ms);
+            }
+            Ok(RexJobResult::TargetProcessExited { pid }) => {
+                let res = self.service.fail_delivery_process_exited(
                     &task.item,
                     &task.recipient_name,
-                    "rex_unavailable",
-                    Some(err_msg.clone()),
+                    pid,
                     now_ms,
+                );
+                let msg = format!(
+                    "target `{}` bound foreground process (pid {pid}) exited back to shell",
+                    task.recipient_name
                 );
                 self.complete_delivery_task(
                     task,
                     res,
                     true,
-                    Some("rex_unavailable"),
-                    Some(&err_msg),
+                    Some("target_unavailable"),
+                    Some(&msg),
                     now_ms,
                 );
             }
             Ok(RexJobResult::ProgramStatus(Some(obs))) if obs.state == OscState::Blocked => {
-                let res = self.service.hold_delivery(
-                    &task.item,
-                    &task.recipient_name,
-                    "interactive_blocked",
-                    None,
-                    now_ms,
-                );
-                self.complete_delivery_task(
-                    task,
-                    res,
-                    true,
-                    Some("interactive_blocked"),
-                    None,
-                    now_ms,
-                );
+                self.hold_delivery_task(task, "interactive_blocked", None, now_ms);
             }
             Ok(_) => {
                 if let Ok(Some(reason)) = self
                     .service
                     .incarnation_clear_or_renew_hold(task.item.target_incarnation_id)
                 {
-                    let res = self.service.hold_delivery(
-                        &task.item,
-                        &task.recipient_name,
-                        reason,
-                        None,
-                        now_ms,
-                    );
-                    self.complete_delivery_task(task, res, true, Some(reason), None, now_ms);
+                    self.hold_delivery_task(task, reason, None, now_ms);
                     return;
                 }
                 let session_id = match self
@@ -1615,6 +1811,7 @@ impl DaemonState {
                 let text = task.item.envelope_text.clone();
                 let instance = self.service.rex_instance(task.item.target_incarnation_id);
                 let observe_timeout = self.service.observe_timeout();
+                let expected_foreground_pid = task.item.bound_foreground_pid;
                 self.pending_jobs
                     .insert(job_id, PendingJob::DeliveryInject { task });
                 self.exec.submit_bound(
@@ -1624,6 +1821,7 @@ impl DaemonState {
                         block_id,
                         text,
                         observe_timeout,
+                        expected_foreground_pid,
                     },
                     instance,
                 );
@@ -1877,6 +2075,7 @@ impl DaemonState {
         let session_id = clear.rex_session_id.clone();
         let block_id = clear.rex_block_id.clone();
         let command = clear.command.clone();
+        let expected_foreground_pid = self.service.bound_foreground_pid(clear.incarnation_id);
         self.pending_jobs.insert(
             job_id,
             PendingJob::ClearBlock {
@@ -1891,6 +2090,7 @@ impl DaemonState {
                 session_id,
                 block_id,
                 command,
+                expected_foreground_pid,
             },
             self.service.rex_instance(clear.incarnation_id),
         );
@@ -1922,6 +2122,40 @@ impl DaemonState {
                     req,
                     Err(ServiceError::Invalid {
                         code: "interactive_blocked",
+                        message: reason,
+                    }),
+                );
+            }
+            Ok(RexJobResult::Prompt(PromptInjectionResult::HeldForegroundBusy)) => {
+                let reason = "target bound process has a foreground child running".to_string();
+                let _ = self
+                    .service
+                    .fail_clear(clear.clear_id, true, &reason, now_ms);
+                self.send_client_result(
+                    client_id,
+                    req,
+                    Err(ServiceError::Invalid {
+                        code: "foreground_busy",
+                        message: reason,
+                    }),
+                );
+            }
+            Ok(RexJobResult::Prompt(PromptInjectionResult::TargetProcessExited { pid })) => {
+                self.service.mark_incarnation_lost_process_exited(
+                    clear.incarnation_id,
+                    pid,
+                    now_ms,
+                );
+                let reason =
+                    format!("target bound foreground process (pid {pid}) exited back to shell");
+                let _ = self
+                    .service
+                    .fail_clear(clear.clear_id, true, &reason, now_ms);
+                self.send_client_result(
+                    client_id,
+                    req,
+                    Err(ServiceError::Invalid {
+                        code: "target_unavailable",
                         message: reason,
                     }),
                 );
@@ -1978,6 +2212,7 @@ impl DaemonState {
             let session_id = work.rex_session_id.clone();
             let block_id = work.rex_block_id.clone();
             let command = work.command.clone();
+            let expected_foreground_pid = self.service.bound_foreground_pid(work.incarnation_id);
             self.pending_jobs
                 .insert(job_id, PendingJob::RenewClear { work });
             self.exec.submit_bound(
@@ -1986,6 +2221,7 @@ impl DaemonState {
                     session_id,
                     block_id,
                     command,
+                    expected_foreground_pid,
                 },
                 instance,
             );
@@ -1997,6 +2233,7 @@ impl DaemonState {
             let block_id = work.rex_block_id.clone();
             let text = work.envelope_text.clone();
             let observe_timeout = self.service.observe_timeout();
+            let expected_foreground_pid = self.service.bound_foreground_pid(work.incarnation_id);
             self.pending_jobs
                 .insert(job_id, PendingJob::RenewInject { work });
             self.exec.submit_bound(
@@ -2006,6 +2243,7 @@ impl DaemonState {
                     block_id,
                     text,
                     observe_timeout,
+                    expected_foreground_pid,
                 },
                 instance,
             );
@@ -2019,10 +2257,26 @@ impl DaemonState {
         now_ms: i64,
     ) {
         match result {
-            Ok(RexJobResult::Prompt(PromptInjectionResult::HeldInteractiveBlocked { .. })) => {
+            Ok(RexJobResult::Prompt(
+                PromptInjectionResult::HeldInteractiveBlocked { .. }
+                | PromptInjectionResult::HeldForegroundBusy,
+            )) => {
                 let _ = self
                     .service
                     .revert_renew_clear_blocked(work.renew_id, now_ms);
+            }
+            Ok(RexJobResult::Prompt(PromptInjectionResult::TargetProcessExited { pid })) => {
+                self.service
+                    .mark_incarnation_lost_process_exited(work.incarnation_id, pid, now_ms);
+                let msg = format!("bound foreground process (pid {pid}) exited back to shell");
+                let _ = self.service.commit_renew_clear_result(
+                    work.renew_id,
+                    work.agent_id,
+                    work.incarnation_id,
+                    "rejected",
+                    Some(&msg),
+                    now_ms,
+                );
             }
             Ok(RexJobResult::Prompt(_)) => {
                 let _ = self.service.commit_renew_clear_result(
@@ -2080,6 +2334,25 @@ impl DaemonState {
                     work,
                     DeliveryOutcome::Queued,
                     Some("interactive_blocked"),
+                    now_ms,
+                );
+            }
+            Ok(RexJobResult::Prompt(PromptInjectionResult::HeldForegroundBusy)) => {
+                let _ = self.service.commit_renew_inject_result(
+                    work,
+                    DeliveryOutcome::Queued,
+                    Some("foreground_busy"),
+                    now_ms,
+                );
+            }
+            Ok(RexJobResult::Prompt(PromptInjectionResult::TargetProcessExited { pid })) => {
+                self.service
+                    .mark_incarnation_lost_process_exited(work.incarnation_id, pid, now_ms);
+                let msg = format!("bound foreground process (pid {pid}) exited back to shell");
+                let _ = self.service.commit_renew_inject_result(
+                    work,
+                    DeliveryOutcome::Failed,
+                    Some(&msg),
                     now_ms,
                 );
             }
@@ -2463,11 +2736,11 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     listener.set_nonblocking(true)?;
     test_fault::pause("daemon_bound");
 
-    let mut watch =
-        crate::rex::watch::Watch::start(rex.clone(), config.auto_adopt_sessions.clone());
+    let auto_adopt_policy = config.auto_adopt_policy();
+    let mut watch = crate::rex::watch::Watch::start(rex.clone(), auto_adopt_policy.clone());
     let exec = RexExec::spawn(rex);
     let mut state = DaemonState::new(service, exec, config);
-    if !config.auto_adopt_sessions.is_empty() {
+    if auto_adopt_policy.is_enabled() {
         state.request_tick_snapshot();
     }
     let mut last_tick = Instant::now();

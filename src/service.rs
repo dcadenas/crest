@@ -17,6 +17,7 @@ use crate::envelope;
 use crate::name::{aligned_live_name, is_default_rex_label, valid_crest_name};
 use crate::rex::{
     BlockObservation, PromptInjectionResult, RexError, RexSnapshot, SpawnPlacement, TerminalLaunch,
+    is_shell_program,
 };
 use crate::store::{
     AgentRecord, DEFAULT_REMIND_INTERVAL_MS, DeclaredLaunch, IdempotencyCheck, LaunchSpec,
@@ -31,6 +32,8 @@ use crate::test_fault;
 use crate::workspace_trust;
 
 mod auto_adopt;
+
+pub use auto_adopt::AutoAdoptPolicy;
 
 /// Caller identity hints passed on NDJSON RPC requests.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1250,6 +1253,7 @@ impl CrestService {
             requested_model: p.requested_model.as_deref(),
             requested_provider: p.requested_provider.as_deref(),
             requested_effort: p.requested_effort.as_deref(),
+            bound_foreground_pid: None,
             now_ms,
         })?;
         self.store
@@ -1604,6 +1608,18 @@ impl CrestService {
             .or_else(|| block.foreground_name.clone())
             .unwrap_or_else(|| "unknown".into());
 
+        let bound_foreground_pid = match (block.child_pid, block.foreground_pid) {
+            (Some(child), Some(fg))
+                if child > 0
+                    && fg > 0
+                    && child != fg
+                    && !is_shell_program(block.foreground_name.as_deref()) =>
+            {
+                Some(fg)
+            }
+            _ => None,
+        };
+
         let spec = LaunchSpec {
             kind: "adopt",
             public_name: &public_name,
@@ -1620,6 +1636,7 @@ impl CrestService {
             requested_model: None,
             requested_provider: None,
             requested_effort: None,
+            bound_foreground_pid,
             now_ms,
         };
 
@@ -1691,6 +1708,46 @@ impl CrestService {
             "backend_kind": backend_kind,
             "state": IncarnationState::Ready,
         }))
+    }
+
+    /// Commit or settle an automatic `session.set_block_label` operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite failure.
+    pub fn commit_auto_adopt_label(
+        &mut self,
+        launch: DeclaredLaunch,
+        block_id: &str,
+        res: Result<(), RexError>,
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
+        match res {
+            Ok(()) => {
+                self.store.commit_launch_ready(launch, block_id, now_ms)?;
+            }
+            Err(err @ RexError::Rejected { .. }) => {
+                self.store.commit_launch_outcome(
+                    launch,
+                    OperationOutcome::Failed,
+                    IncarnationState::Failed,
+                    Some(block_id),
+                    &err.to_string(),
+                    now_ms,
+                )?;
+            }
+            Err(err) => {
+                self.store.commit_launch_outcome(
+                    launch,
+                    OperationOutcome::Unknown,
+                    IncarnationState::Unknown,
+                    Some(block_id),
+                    &err.to_string(),
+                    now_ms,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn resolve_adopt_identity(
@@ -2486,6 +2543,92 @@ impl CrestService {
         Ok(self.store.mark_delivery_submitted(delivery_id, now_ms)?)
     }
 
+    /// Return the bound foreground process PID for a shell-hosted incarnation, if any.
+    #[must_use]
+    pub fn bound_foreground_pid(&self, incarnation_id: IncarnationId) -> Option<i64> {
+        self.store
+            .bound_foreground_pid(incarnation_id)
+            .ok()
+            .flatten()
+    }
+
+    /// Mark a `Ready` shell-hosted incarnation `lost` when its bound process exited.
+    pub fn mark_incarnation_lost_process_exited(
+        &mut self,
+        incarnation_id: IncarnationId,
+        pid: i64,
+        now_ms: i64,
+    ) {
+        let _ = self
+            .store
+            .mark_incarnation_lost_process_exited(incarnation_id, pid, now_ms);
+    }
+
+    /// Fail a queued delivery and mark its shell-hosted incarnation `lost` when
+    /// the bound process exited back to a shell before terminal injection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite failure.
+    pub fn fail_delivery_process_exited(
+        &mut self,
+        item: &QueuedDelivery,
+        recipient_name: &str,
+        pid: i64,
+        now_ms: i64,
+    ) -> Result<DeliveryReceipt, ServiceError> {
+        self.store
+            .mark_incarnation_lost_process_exited(item.target_incarnation_id, pid, now_ms)?;
+        let msg = format!(
+            "target `{recipient_name}` bound foreground process (pid {pid}) exited back to shell"
+        );
+        self.store.commit_delivery_outcome(
+            item,
+            DeliveryOutcome::Failed,
+            SubmissionEvidence::Unchecked,
+            Some(&msg),
+            now_ms,
+        )?;
+        Ok(DeliveryReceipt {
+            message_id: item.message_id,
+            delivery_id: item.delivery_id,
+            recipient_agent_id: item.target_agent_id,
+            recipient_name: recipient_name.to_string(),
+            outcome: DeliveryOutcome::Failed,
+            submission_evidence: SubmissionEvidence::Unchecked,
+            hold_reason: None,
+            error: Some(msg),
+        })
+    }
+
+    fn hold_queued_delivery(
+        &mut self,
+        item: &QueuedDelivery,
+        recipient_name: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<DeliveryReceipt, ServiceError> {
+        self.store.commit_delivery_outcome(
+            item,
+            DeliveryOutcome::Queued,
+            SubmissionEvidence::Unchecked,
+            None,
+            now_ms,
+        )?;
+        self.store
+            .mark_delivery_held(item.delivery_id, reason, now_ms)?;
+        Ok(DeliveryReceipt {
+            message_id: item.message_id,
+            delivery_id: item.delivery_id,
+            recipient_agent_id: item.target_agent_id,
+            recipient_name: recipient_name.to_string(),
+            outcome: DeliveryOutcome::Queued,
+            submission_evidence: SubmissionEvidence::Unchecked,
+            hold_reason: Some(reason.to_string()),
+            error: None,
+        })
+    }
+
     /// Commit the outcome of [`RexConnection::inject_prompt`] and return a [`DeliveryReceipt`].
     ///
     /// # Errors
@@ -2500,25 +2643,13 @@ impl CrestService {
     ) -> Result<DeliveryReceipt, ServiceError> {
         match injection {
             Ok(PromptInjectionResult::HeldInteractiveBlocked { .. }) => {
-                self.store.commit_delivery_outcome(
-                    item,
-                    DeliveryOutcome::Queued,
-                    SubmissionEvidence::Unchecked,
-                    None,
-                    now_ms,
-                )?;
-                self.store
-                    .mark_delivery_held(item.delivery_id, "interactive_blocked", now_ms)?;
-                Ok(DeliveryReceipt {
-                    message_id: item.message_id,
-                    delivery_id: item.delivery_id,
-                    recipient_agent_id: item.target_agent_id,
-                    recipient_name: recipient_name.to_string(),
-                    outcome: DeliveryOutcome::Queued,
-                    submission_evidence: SubmissionEvidence::Unchecked,
-                    hold_reason: Some("interactive_blocked".into()),
-                    error: None,
-                })
+                self.hold_queued_delivery(item, recipient_name, "interactive_blocked", now_ms)
+            }
+            Ok(PromptInjectionResult::HeldForegroundBusy) => {
+                self.hold_queued_delivery(item, recipient_name, "foreground_busy", now_ms)
+            }
+            Ok(PromptInjectionResult::TargetProcessExited { pid }) => {
+                self.fail_delivery_process_exited(item, recipient_name, pid, now_ms)
             }
             Ok(PromptInjectionResult::Delivered { evidence }) => {
                 self.store.commit_delivery_outcome(

@@ -814,6 +814,8 @@ pub fn run_crest(
     cmd.arg("--socket").arg(&daemon.socket_path);
     cmd.env("CREST_RECEIPT_PATH", &daemon.receipt_path);
     cmd.env_remove("CREST_EXPECT_DATABASE");
+    cmd.env_remove("CREST_INCARNATION_ID");
+    cmd.env_remove("CREST_AGENT_ID");
     cmd.env_remove("REX_SESSION");
     cmd.env_remove("REX_BLOCK");
     for (k, v) in envs {

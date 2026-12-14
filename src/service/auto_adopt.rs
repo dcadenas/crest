@@ -1,22 +1,57 @@
-//! Automatic registration is scoped to Rex sessions dedicated to agents.
+//! Automatic registration for dedicated agent sessions and known interactive harnesses.
 //! A native harness hook can add a thread ID, but is never required for binding.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::LazyLock;
 
 use super::{
     AdoptParams, CrestService, PreparedAdopt, RpcRequest, ServiceError, SessionReportParams,
     parse_params,
 };
-use crate::name::{is_default_rex_label, valid_crest_name};
-use crate::rex::{BlockObservation, REX_TERMINAL_CREATOR, RexSnapshot};
+use crate::name::{aligned_live_name, is_default_rex_label, valid_crest_name};
+use crate::rex::{BlockObservation, REX_TERMINAL_CREATOR, RexSnapshot, is_shell_program};
+
+/// Daemon-wide policy controlling automatic terminal registration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoAdoptPolicy {
+    /// Exact Rex session IDs allowing custom-labeled direct programs and known harnesses.
+    pub sessions: Vec<String>,
+    /// Automatically adopt known coding-agent harnesses across non-excluded sessions.
+    pub known_agents: bool,
+    /// Exact Rex session IDs excluded when `known_agents` is enabled.
+    pub excluded_sessions: Vec<String>,
+}
+
+impl AutoAdoptPolicy {
+    /// Return whether any automatic registration mode is enabled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        !self.sessions.is_empty() || self.known_agents
+    }
+
+    /// Return whether `session_id` allows direct custom-labeled non-shell programs.
+    #[must_use]
+    pub fn allows_direct_custom(&self, session_id: &str) -> bool {
+        self.sessions.iter().any(|id| id == session_id)
+    }
+
+    /// Return whether `session_id` allows automatic registration of known agent harnesses.
+    #[must_use]
+    pub fn allows_known_agents(&self, session_id: &str) -> bool {
+        self.allows_direct_custom(session_id)
+            || (self.known_agents && !self.excluded_sessions.iter().any(|id| id == session_id))
+    }
+}
 
 impl CrestService {
     /// An agent can invoke its first hook or ask for its ID before the first
     /// periodic observation. Existing bindings stay on the normal fast path.
-    pub(crate) fn needs_registration_scan(&self, req: &RpcRequest, sessions: &[String]) -> bool {
-        if sessions.is_empty() {
+    pub(crate) fn needs_registration_scan(
+        &self,
+        req: &RpcRequest,
+        policy: &AutoAdoptPolicy,
+    ) -> bool {
+        if !policy.is_enabled() {
             return false;
         }
         // A registered sender can address a just-launched peer before the
@@ -58,7 +93,7 @@ impl CrestService {
         target
             .rex_session_id
             .as_ref()
-            .is_none_or(|sid| sessions.contains(sid))
+            .is_none_or(|sid| policy.allows_known_agents(sid))
             && target
                 .rex_block_id
                 .as_ref()
@@ -68,83 +103,175 @@ impl CrestService {
     pub(crate) fn auto_adopt(
         &mut self,
         snapshot: &RexSnapshot,
-        sessions: &[String],
+        policy: &AutoAdoptPolicy,
         now_ms: i64,
-    ) -> Result<(), ServiceError> {
-        if sessions.is_empty() {
-            return Ok(());
+    ) -> Result<Vec<PreparedAdopt>, ServiceError> {
+        if !policy.is_enabled() {
+            return Ok(Vec::new());
         }
+
         let mut counts = HashMap::new();
         for block in &snapshot.blocks {
-            if !block.exited && sessions.contains(&block.session_id) {
+            if !block.exited && policy.allows_known_agents(&block.session_id) {
                 *counts.entry(&block.label).or_insert(0_u32) += 1;
             }
         }
+
+        let mut pending_labels = Vec::new();
+        let mut newly_claimed_custom = Vec::new();
+
+        // Pass 1: custom-labeled blocks (direct programs in opted-in sessions,
+        // or known agent harnesses in any non-excluded known-agent session).
         for block in &snapshot.blocks {
-            if !sessions.contains(&block.session_id)
+            if !policy.allows_known_agents(&block.session_id)
                 || counts.get(&block.label) != Some(&1)
-                || !is_agent_terminal(block)
                 || !self.store.unclaimed(&block.label, Some(&block.block_id))?
             {
                 continue;
             }
-            // No label writes or launches. The same daemon serializes this
-            // check and the binding transaction with manual lifecycle requests.
+            let direct_ok =
+                policy.allows_direct_custom(&block.session_id) && is_agent_terminal(block);
+            let known_backend = known_agent_backend(block);
+            let known_custom_ok = known_backend.is_some()
+                && !is_default_rex_label(&block.label)
+                && valid_crest_name(&block.label);
+            if !direct_ok && !known_custom_ok {
+                continue;
+            }
             let binding = self.adopt_block(
                 &snapshot.instance_id,
                 block,
                 AdoptParams {
                     name: Some(block.label.clone()),
+                    backend: known_backend.map(str::to_string),
                     parentless: true,
                     ..AdoptParams::default()
                 },
                 now_ms,
             )?;
             debug_assert!(matches!(binding, PreparedAdopt::Ready(_)));
+            newly_claimed_custom.push(block.label.clone());
         }
-        Ok(())
+
+        // Pass 2: default-labeled known coding-agent harnesses get a unique
+        // cwd-derived alias and an intent-before-effect Rex block label update.
+        let default_candidates: Vec<&BlockObservation> = snapshot
+            .blocks
+            .iter()
+            .filter(|block| {
+                policy.allows_known_agents(&block.session_id)
+                    && is_default_rex_label(&block.label)
+                    && known_agent_backend(block).is_some()
+            })
+            .collect();
+        if default_candidates.is_empty() {
+            return Ok(pending_labels);
+        }
+
+        let mut taken: HashSet<String> = self.store.all_claimed_names()?.into_iter().collect();
+        taken.extend(newly_claimed_custom);
+        for block in &snapshot.blocks {
+            if !block.exited && !is_default_rex_label(&block.label) {
+                taken.insert(block.label.clone());
+            }
+        }
+
+        for block in default_candidates {
+            if !self.store.block_unclaimed(&block.block_id)? {
+                continue;
+            }
+            let Some(backend) = known_agent_backend(block) else {
+                continue;
+            };
+            let Some(cwd) = block.cwd.as_deref() else {
+                continue;
+            };
+            let Ok(derived) = aligned_live_name(cwd, &block.block_id, &taken) else {
+                continue;
+            };
+            if !self.store.unclaimed(&derived, Some(&block.block_id))? {
+                continue;
+            }
+            let prepared = self.adopt_block(
+                &snapshot.instance_id,
+                block,
+                AdoptParams {
+                    name: Some(derived.clone()),
+                    backend: Some(backend.to_string()),
+                    parentless: true,
+                    ..AdoptParams::default()
+                },
+                now_ms,
+            )?;
+            taken.insert(derived);
+            if matches!(prepared, PreparedAdopt::NeedsLabel { .. }) {
+                pending_labels.push(prepared);
+            }
+        }
+
+        Ok(pending_labels)
     }
 }
 
 fn is_agent_terminal(block: &BlockObservation) -> bool {
+    !block.exited
+        && block.creator_name == REX_TERMINAL_CREATOR
+        && !is_default_rex_label(&block.label)
+        && valid_crest_name(&block.label)
+        && block
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| Path::new(cwd).is_absolute())
+        && block.child_pid.is_some_and(|pid| pid > 0)
+        && block.child_pid == block.foreground_pid
+        && !is_shell_program(block.foreground_name.as_deref())
+}
+
+/// Detect whether `block` currently has a recognized coding-agent harness in the foreground.
+fn known_agent_backend(block: &BlockObservation) -> Option<&'static str> {
     if block.exited
         || block.creator_name != REX_TERMINAL_CREATOR
-        || is_default_rex_label(&block.label)
-        || !valid_crest_name(&block.label)
         || !block
             .cwd
             .as_deref()
             .is_some_and(|cwd| Path::new(cwd).is_absolute())
-        || block.child_pid.is_none_or(|pid| pid <= 0)
-        || block.child_pid != block.foreground_pid
+        || block.foreground_pid.is_none_or(|pid| pid <= 0)
+        || is_shell_program(block.foreground_name.as_deref())
     {
-        return false;
+        return None;
     }
-    // A shell may return to a prompt at any time. Require the agent itself
-    // to own the terminal, as with `rex run --shell=none` or shell `exec`.
-    let Some(program) = block
+
+    if let Some(fg_name) = block
         .foreground_name
         .as_deref()
         .and_then(|name| Path::new(name).file_name())
         .and_then(|name| name.to_str())
-    else {
-        return false;
-    };
-    let name = program.trim_start_matches('-');
-    !matches!(name, "" | "login" | "crestd") && !SHELLS.contains(name)
-}
+    {
+        let normalized = fg_name.trim_start_matches('-').to_ascii_lowercase();
+        if let Some(kind) = match normalized.as_str() {
+            "agy" => Some("agy"),
+            "claude" => Some("claude"),
+            "codex" => Some("codex"),
+            "opencode" => Some("opencode"),
+            "pi" => Some("pi"),
+            "grok" => Some("grok"),
+            _ => None,
+        } {
+            return Some(kind);
+        }
+    }
 
-// Custom labels in a selected session are the operator's declaration of
-// intent. Also avoid registering a prompt while waiting for a shell exec.
-// Use whole program names: an arbitrary client can itself end in "sh".
-static SHELLS: LazyLock<HashSet<String>> = LazyLock::new(|| {
-    let system = std::fs::read_to_string("/etc/shells").unwrap_or_default();
-    let user = std::env::var("SHELL").unwrap_or_default();
-    let common = "sh bash zsh fish ash dash csh tcsh ksh ksh93 mksh pdksh yash osh xonsh elvish nu pwsh powershell";
-    common
-        .split_whitespace()
-        .chain(system.lines().map(str::trim).filter(|s| s.starts_with('/')))
-        .chain([user.as_str()])
-        .filter_map(|s| Path::new(s).file_name()?.to_str().map(str::to_owned))
-        .collect()
-});
+    block
+        .osc_status
+        .as_ref()
+        .and_then(|status| status.app.as_deref())
+        .and_then(|app| match app.trim().to_ascii_lowercase().as_str() {
+            "antigravity" | "agy" => Some("agy"),
+            "claude" | "claude-code" => Some("claude"),
+            "codex" => Some("codex"),
+            "opencode" => Some("opencode"),
+            "pi" => Some("pi"),
+            "grok" => Some("grok"),
+            _ => None,
+        })
+}

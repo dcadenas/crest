@@ -4,6 +4,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -140,12 +141,49 @@ pub struct BlockObservation {
     /// Foreground executable name if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground_name: Option<String>,
+    /// Ancestor PIDs between the terminal child and the foreground process.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestor_pids: Vec<i64>,
     /// Whether Rex reported `last_exit` for the terminal's program.
     pub exited: bool,
     /// Latest root OSC 7501 record when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub osc_status: Option<OscStatusObservation>,
 }
+
+impl BlockObservation {
+    /// Return whether a shell-hosted bound process `pid` is still alive in this block.
+    #[must_use]
+    pub fn bound_process_alive(&self, pid: i64) -> bool {
+        (self.foreground_pid == Some(pid) && !is_shell_program(self.foreground_name.as_deref()))
+            || self.ancestor_pids.contains(&pid)
+    }
+}
+
+/// Return whether `program` is absent, a system login/daemon stub, or a known shell.
+#[must_use]
+pub fn is_shell_program(raw: Option<&str>) -> bool {
+    let Some(program) = raw
+        .and_then(|name| Path::new(name).file_name())
+        .and_then(|name| name.to_str())
+    else {
+        return true;
+    };
+    let name = program.trim_start_matches('-');
+    matches!(name, "" | "login" | "crestd") || SHELLS.contains(name)
+}
+
+static SHELLS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    let system = std::fs::read_to_string("/etc/shells").unwrap_or_default();
+    let user = std::env::var("SHELL").unwrap_or_default();
+    let common = "sh bash zsh fish ash dash csh tcsh ksh ksh93 mksh pdksh yash osh xonsh elvish nu pwsh powershell";
+    common
+        .split_whitespace()
+        .chain(system.lines().map(str::trim).filter(|s| s.starts_with('/')))
+        .chain([user.as_str()])
+        .filter_map(|s| Path::new(s).file_name()?.to_str().map(str::to_owned))
+        .collect()
+});
 
 /// Summary of one Rex session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +215,17 @@ impl RexSnapshot {
     }
 }
 
+/// Result of checking a shell-hosted bound foreground process before writing terminal input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundProcessCheck {
+    /// Bound process directly owns the foreground terminal and is not a shell.
+    Active,
+    /// Bound process is an ancestor of a temporary foreground child (for example a tool subcommand).
+    BusyChild,
+    /// Bound process is no longer present; terminal exited or returned to its shell.
+    Exited,
+}
+
 /// Result of attempting to inject a prompt into a live Rex block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptInjectionResult {
@@ -185,6 +234,10 @@ pub enum PromptInjectionResult {
         /// Reason the human/TUI is blocked (`permission`, `question`, `auth`), if reported.
         kind: Option<OscBlockedKind>,
     },
+    /// Bound shell-hosted agent currently has a child process in the foreground; no bytes written.
+    HeldForegroundBusy,
+    /// Bound shell-hosted agent process exited (for example back to a shell prompt); no bytes written.
+    TargetProcessExited { pid: i64 },
     /// Paste + Enter were accepted by Rex; carries post-Enter observation evidence.
     Delivered {
         /// Whether Rex emitted `program_status_changed` (`working` or `blocked`) within window.
@@ -558,6 +611,7 @@ impl RexConnection {
                         child_pid: None,
                         foreground_pid: None,
                         foreground_name: None,
+                        ancestor_pids: Vec::new(),
                         exited: false,
                         osc_status: None,
                     };
@@ -592,6 +646,12 @@ impl RexConnection {
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             obs.cwd = fg.get("cwd").and_then(Value::as_str).map(normalize_cwd);
+        }
+        if let Some(ancestors) = proc_val.get("ancestors").and_then(Value::as_array) {
+            obs.ancestor_pids = ancestors
+                .iter()
+                .filter_map(|item| item.get("pid").and_then(Value::as_i64))
+                .collect();
         }
         if obs.cwd.is_none()
             && let Some(child) = proc_val.get("child").and_then(Value::as_object)
@@ -891,9 +951,21 @@ impl RexConnection {
         block_id: &str,
         text: &str,
         observe_timeout: Duration,
+        expected_foreground_pid: Option<i64>,
     ) -> Result<PromptInjectionResult, RexError> {
         if let Some(held) = self.check_blocked_modal(session_id, block_id)? {
             return Ok(held);
+        }
+        if let Some(pid) = expected_foreground_pid {
+            match self.check_foreground_process(session_id, block_id, pid)? {
+                ForegroundProcessCheck::Active => {}
+                ForegroundProcessCheck::BusyChild => {
+                    return Ok(PromptInjectionResult::HeldForegroundBusy);
+                }
+                ForegroundProcessCheck::Exited => {
+                    return Ok(PromptInjectionResult::TargetProcessExited { pid });
+                }
+            }
         }
 
         // A status event can race the response to input. Preserve events after the
@@ -927,9 +999,21 @@ impl RexConnection {
         session_id: &str,
         block_id: &str,
         command: &str,
+        expected_foreground_pid: Option<i64>,
     ) -> Result<PromptInjectionResult, RexError> {
         if let Some(held) = self.check_blocked_modal(session_id, block_id)? {
             return Ok(held);
+        }
+        if let Some(pid) = expected_foreground_pid {
+            match self.check_foreground_process(session_id, block_id, pid)? {
+                ForegroundProcessCheck::Active => {}
+                ForegroundProcessCheck::BusyChild => {
+                    return Ok(PromptInjectionResult::HeldForegroundBusy);
+                }
+                ForegroundProcessCheck::Exited => {
+                    return Ok(PromptInjectionResult::TargetProcessExited { pid });
+                }
+            }
         }
         test_fault::pause("clear_before_write");
         // Slash-command menus need time to settle on some TUIs.
@@ -964,6 +1048,46 @@ impl RexConnection {
         Ok(PromptInjectionResult::Delivered {
             evidence: SubmissionEvidence::Unchecked,
         })
+    }
+
+    /// Verify that a shell-hosted bound agent `expected_pid` still owns `block_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RexError`] on transport drop or malformed Rex `process` payload.
+    pub fn check_foreground_process(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        expected_pid: i64,
+    ) -> Result<ForegroundProcessCheck, RexError> {
+        let proc_val = self.block_method(session_id, block_id, "process")?;
+        if terminal_exited(&proc_val)? {
+            return Ok(ForegroundProcessCheck::Exited);
+        }
+        let fg_pid = proc_val
+            .get("foreground")
+            .and_then(|fg| fg.get("pid"))
+            .and_then(Value::as_i64);
+        let fg_name = proc_val
+            .get("foreground")
+            .and_then(|fg| fg.get("name"))
+            .and_then(Value::as_str);
+        if fg_pid == Some(expected_pid) && !is_shell_program(fg_name) {
+            return Ok(ForegroundProcessCheck::Active);
+        }
+        let ancestor_has_pid = proc_val
+            .get("ancestors")
+            .and_then(Value::as_array)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|item| item.get("pid").and_then(Value::as_i64) == Some(expected_pid))
+            });
+        if ancestor_has_pid {
+            Ok(ForegroundProcessCheck::BusyChild)
+        } else {
+            Ok(ForegroundProcessCheck::Exited)
+        }
     }
 
     fn check_blocked_modal(

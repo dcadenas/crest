@@ -73,17 +73,16 @@ fn parse_cli(
                 );
             }
             "--auto-adopt-session" => {
-                let sid = iter
-                    .next()
-                    .filter(|s| {
-                        s.strip_prefix("session:")
-                            .is_some_and(|id| !id.is_empty() && !id.contains(char::is_whitespace))
-                    })
-                    .ok_or_else(|| {
-                        "--auto-adopt-session needs an exact session:ID from rex ls".to_string()
-                    })?;
+                let sid = parse_session_id(&mut iter, "--auto-adopt-session")?;
                 if !config.auto_adopt_sessions.contains(&sid) {
                     config.auto_adopt_sessions.push(sid);
+                }
+            }
+            "--auto-adopt-known-agents" => config.auto_adopt_known_agents = true,
+            "--exclude-auto-adopt-session" => {
+                let sid = parse_session_id(&mut iter, "--exclude-auto-adopt-session")?;
+                if !config.auto_adopt_excluded_sessions.contains(&sid) {
+                    config.auto_adopt_excluded_sessions.push(sid);
                 }
             }
             "--tick-ms" => {
@@ -122,11 +121,30 @@ fn parse_cli(
         }
     }
 
+    if let Some(overlap) = config
+        .auto_adopt_sessions
+        .iter()
+        .find(|sid| config.auto_adopt_excluded_sessions.contains(sid))
+    {
+        return Err(format!(
+            "session `{overlap}` cannot be both included via --auto-adopt-session and excluded via --exclude-auto-adopt-session"
+        ));
+    }
+
     Ok(ParsedAction::Run {
         config: Box::new(config),
         migrate_only,
         rex_wait_ms,
     })
+}
+
+fn parse_session_id(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    iter.next()
+        .filter(|s| {
+            s.strip_prefix("session:")
+                .is_some_and(|id| !id.is_empty() && !id.contains(char::is_whitespace))
+        })
+        .ok_or_else(|| format!("{flag} needs an exact session:ID from rex ls"))
 }
 
 fn parse_ms_flag(
@@ -195,10 +213,12 @@ fn main() -> ExitCode {
         }
         ParsedAction::Help => {
             println!(
-                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--auto-adopt-session SID] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--ask-orphan-grace-ms MS] [--archive-grace-ms MS] [--clear-settle-ms MS] [--renew-silence-ms MS] [--renew-abandon-ms MS] [--waiter-grace-ms MS] [--migrate-only]\n\n\
+                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--auto-adopt-session SID] [--auto-adopt-known-agents] [--exclude-auto-adopt-session SID] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--ask-orphan-grace-ms MS] [--archive-grace-ms MS] [--clear-settle-ms MS] [--renew-silence-ms MS] [--renew-abandon-ms MS] [--waiter-grace-ms MS] [--migrate-only]\n\n\
                  Live operations require Rex control API {}. Check with rex api call server.version.\n\
-                 --auto-adopt-session SID  Register new, named agents launched directly in a dedicated Rex session.\n\
-                 Pass an exact session:ID from rex ls. Repeat for more sessions. Off by default.",
+                 --auto-adopt-session SID          Register new, named agents launched directly in a dedicated Rex session.\n\
+                 --auto-adopt-known-agents         Register known harnesses (agy, claude, codex, opencode, pi, grok) across sessions.\n\
+                 --exclude-auto-adopt-session SID  Exclude an exact session:ID from --auto-adopt-known-agents.\n\
+                 Pass an exact session:ID from rex ls. Repeat session flags as needed. All auto-adoption is off by default.",
                 crest::rex::REX_API_REVISION
             );
             return ExitCode::SUCCESS;
@@ -317,5 +337,33 @@ mod tests {
         }
 
         assert!(parse_cli(["--rex-wait-ms".into(), "-1".into()], test_paths()).is_err());
+    }
+
+    #[test]
+    fn parses_known_agent_auto_adopt_and_exclusion_flags() {
+        let parse = |args: &[&str]| parse_cli(args.iter().map(|s| (*s).to_string()), test_paths());
+        assert!(parse(&["--exclude-auto-adopt-session", "bad"]).is_err());
+        assert!(
+            parse(&[
+                "--auto-adopt-session",
+                "session:s1",
+                "--exclude-auto-adopt-session",
+                "session:s1",
+            ])
+            .is_err()
+        );
+
+        let ParsedAction::Run { config, .. } = parse(&[
+            "--auto-adopt-known-agents",
+            "--exclude-auto-adopt-session",
+            "session:pilot",
+            "--exclude-auto-adopt-session",
+            "session:pilot",
+        ])
+        .expect("parse") else {
+            panic!("expected Run");
+        };
+        assert!(config.auto_adopt_known_agents);
+        assert_eq!(config.auto_adopt_excluded_sessions, ["session:pilot"]);
     }
 }
