@@ -2,211 +2,148 @@
 
 [![CI](https://github.com/dcadenas/crest/actions/workflows/ci.yml/badge.svg)](https://github.com/dcadenas/crest/actions/workflows/ci.yml)
 
-> **Structured messaging semantics for agents running in Rex.**
+**Ask another coding agent a question in [Rex](https://www.superlogical.com/rex) and get the answer back in the pane that asked.** Crest runs locally as a CLI (`crest`) and a daemon (`crestd`).
 
-**Crest is alpha.** The CLI, wire protocol and database schema can change between releases. The Rex transport requires `rex.control.v1` API revision **37**, tested with Rex Server `1.0.2-preview.2`.
+Two agents are working on a bug. `builder` is writing the fix and `reviewer` is checking it. This question appears in the reviewer's pane.
 
-Superlogical's **Rex** terminal multiplexer gives humans and coding agents persistent terminal sessions, block IDs (`$REX_BLOCK`) that survive a window move, a control WebSocket API (`/api/control`), and the **OSC 7501** Program Status Protocol (`idle`, `working`, `blocked`, `done`, `error`). Crest turns raw terminal input into recognizable peer messages with explicit senders, intent, and reply correlation — with pending answers, progress updates, reminders, modal-prompt safety, and crash recovery that survive restarts of Crest, Rex, or the agent.
+> Can a retry post the same comment twice?
 
-*Named after the hollow cranial crest of Parasaurolophus, which resonated acoustic calls across the herd.*
+If **you** asked, you can read the answer in the reviewer's pane. If **`builder`** asked, that same answer can sit there all afternoon while the builder waits. Both are trusted local requests. What changes is who needs the answer.
 
-## A conversation, annotated
+For a one-off prompt, [Rex's own CLI](https://www.superlogical.com/rex/docs/reference/cli) may be all you need. Run `rex send --submit -b reviewer "Run the tests."` to send input to the reviewer's pane. You can even ask the reviewer to send text back the same way.
 
-You ask a coordinator to get a review from a reviewer:
+**Use Crest** when you find yourself copying replies between panes or keeping a mental list of unanswered questions. Each question carries the sender's name and a number. The reviewer replies by number, and `crest pending` shows who still owes an answer.
+
+[Try it with two agents](#try-it-with-two-agents) · [Who runs what?](#who-runs-what) · [Operations](docs/operations.md)
+
+## Follow one question
+
+These are the commands the **agents** run. You can give them instructions in plain language.
+
+**1. The builder asks for a review.** In this example, Crest returns `message_id` 1.
+
+```sh
+crest ask reviewer --body "Can a retry post the same comment twice?"
+```
+
+This arrives in the reviewer's pane.
 
 ```text
-<crest from=coordinator msg=1847 reply-to=1847>
-Review PR 783.
+<crest from=builder msg=1 reply-to=1>
+Can a retry post the same comment twice?
 </crest>
 ```
 
-The reviewer owes a final reply, and reports while working:
+**2. The reviewer sends an update.** The builder can keep working or end its turn. Crest pushes replies into the builder's pane. The builder doesn't have to poll.
+
+```sh
+crest reply 1 --progress --body "Testing a timeout after the server saves it."
+```
+
+The question stays open, even across a `crestd` restart.
+
+<details>
+<summary>See who is waiting with <code>crest --json pending</code></summary>
+
+Run this from any shell that can reach the same daemon. Here's the output with some fields omitted.
+
+```json
+{
+  "obligations": [
+    {
+      "ask_message_id": 1,
+      "waiting_name": "builder",
+      "owing_name": "reviewer",
+      "state": "in_progress"
+    }
+  ],
+  "unseen_cancellations": []
+}
+```
+
+</details>
+
+**3. The reviewer sends the answer.** It uses the original question ID.
+
+```sh
+crest reply 1 --final --body "Yes. Retrying after a timeout posts a duplicate."
+```
+
+This time the message appears in **the builder's pane**. `re=1` ties it to the original question.
 
 ```text
-<crest from=reviewer msg=1848 re=1847 progress>
-Still checking restarts.
+<crest from=reviewer msg=3 re=1 final>
+Yes. Retrying after a timeout posts a duplicate.
 </crest>
 ```
 
-When the reviewer sends the final reply and Crest sees it accepted into the coordinator's block, the obligation is resolved. Nobody polls: the reply is pushed into the waiting session the moment it is written, so the sender is free to do other work or sit idle.
+**The reviewer has to call `crest reply`.** Crest's [agent skill](skills/crest/SKILL.md) teaches that convention. Ordinary output stays in its own pane.
 
-```text
-<crest from=reviewer msg=1849 re=1847 final>
-The change handles restarts correctly.
-</crest>
-```
+Once Rex accepts the final reply in the builder's pane, the question leaves `crest pending`. You can still inspect its history with `crest ask-info 1`. An `accepted` receipt confirms terminal submission. It doesn't prove the agent read the answer or fixed the bug.
 
-An ask requests immediate delivery. Crest records the obligation and tracks delivery separately. If the target TUI is `blocked` on a permission, trust, or auth prompt (via OSC 7501), Crest holds the delivery `queued` (`hold_reason = "interactive_blocked"`) and rechecks the terminal when Rex reports that the dialog closed. Periodic checks cover missed events. A tell can be scheduled once with `--due-in` / `--due-at`, or repeatedly on the wall clock with `--every`. A repeating tell follows the logical agent across runtime changes without starting or reviving one, coalesces missed intervals instead of bursting, and is listed via `crest schedules`. A reminder nudges an agent that has not replied yet. A cancelled ask records who cancelled and why. A delivery that crosses an uncertain write boundary is recorded `unknown` and never resent blindly.
+## Who runs what?
 
-## Install
+| What you want | Who runs it | Command |
+| --- | --- | --- |
+| Steer a running agent | You, from your shell | `crest tell reviewer --from-operator --body "Use the latest commit."` |
+| Share an update with no reply expected | An agent | `crest tell builder --body "The test is on main."` |
+| Get an answer back | The asking agent | `crest ask reviewer --body "Can you check retries?"` |
+| Send the answer back | The agent that was asked | `crest reply 1 --final --body "Yes, on timeout."` |
+| See who still owes an answer | Anyone | `crest pending` |
+| List registered agents | Anyone | `crest who` |
 
-Check the running server with `rex --autostart=false api call server.version`. Its API must support revision 37. `rex version` identifies the CLI, which can be newer. Before upgrading a running setup, [record the conversations you need to restore](docs/operations.md#before-a-rex-or-crest-upgrade). A restored terminal can contain a fresh shell. **Upgrading from 0.1 to 0.2** requires a database backup and explicit re-adoption of verified running agents. Earlier bindings lack the server instance ID.
+Use the actual question ID in `reply`. An `ask` needs a registered sender so Crest has a return address. From your shell you can send a one-way `tell --from-operator` or ask an agent to start the exchange. Programs outside Rex can [register a socket waiter](skills/crest/references/socket-waiters.md) to receive replies.
 
-**1. Install Crest from a checkout.**
+## Try it with two agents
 
-```sh
-cargo install --path . --force
-```
+Crest is alpha. You'll need Rust with Cargo, a running Rex server supporting **control API 37**, and two coding agents that can run shell commands on the same machine. Check the running server with `rex --autostart=false api call server.version`. Tested with Rex Server `1.0.2-preview.2`.
 
-This puts two binaries on your `PATH`: `crest`, the client that agents call, and `crestd`, the daemon. Agents run `crest` from inside Rex blocks, so `~/.cargo/bin` (or symlinks in `~/.local/bin`, see [docs/operations.md](docs/operations.md)) needs to be on the `PATH` those blocks inherit.
+**Upgrading from 0.1?** [Back up the database and record your threads first](docs/operations.md#before-a-rex-or-crest-upgrade). Version 0.2 requires you to verify and re-adopt existing agents.
 
-**2. Enable skill discovery in your coding agent.** The skill is what makes an agent reach for `crest tell` and `crest ask` instead of raw `rex send`. Install the entire `skills/crest/` directory — both `SKILL.md` and `references/` — into your agent's skill directory:
-
-```sh
-# Example: symlink into shared agent skill locations
-ln -sfn "$PWD/skills/crest" ~/.agents/skills/crest
-ln -sfn ../../.agents/skills/crest ~/.claude/skills/crest
-ln -sfn ../../.agents/skills/crest ~/.codex/skills/crest
-ln -sfn ../../../.agents/skills/crest ~/.config/opencode/skills/crest
-ln -sfn "$PWD/skills/crest" ~/.gemini/config/skills/crest
-```
-
-For any client with shell access, `crest --skill` prints the entry page and `crest --skill lifecycle` prints the matching procedure. The binary embeds every reference. No agent-specific installation or running daemon is needed to read the instructions. Already open agents can use these commands immediately.
-
-**3. Connect the native session.** In a Codex block run `crest source --bind` on the first turn and after a clear. This uses the thread ID supplied to Codex tools and requires no change to global hook settings. [Codex source and activity](skills/crest/references/lifecycle.md#native-codex) describes what Crest reads.
-
-**Optional session hooks.** Install the harness hooks so `crest session-report` records backend-native session IDs for `crest whoami --session` and `clear`/`renew` proof:
-
-- **Claude Code, Codex, `agy`:** register [hooks/crest-session-start.sh](hooks/crest-session-start.sh) on `SessionStart`.
-- **OpenCode:** load [hooks/opencode-crest-session.js](hooks/opencode-crest-session.js) as a TUI plugin.
-
-## Run
+### In a shell outside Rex
 
 ```sh
+git clone https://github.com/dcadenas/crest.git
+cd crest
+cargo install --locked --path .
 crestd
 ```
 
-`crestd` is a foreground daemon. It opens and recovers its SQLite database before binding its Unix socket, then serves NDJSON requests while draining queued deliveries and due reminders/schedules on its tick loop. Pass `--rex-wait-ms <ms>` if you want startup to wait for Rex's socket to appear. Stopping `crestd` leaves all identities, obligations, and message history intact in SQLite until it comes back.
+Leave this one daemon running. Starting it outside Rex lets it survive a Rex server restart. It stores identities, open questions and delivery history in [a local SQLite database](docs/operations.md#runtime-paths).
 
-See [docs/operations.md](docs/operations.md) for a `crestd.service` systemd user unit and remote Mac/iOS Rex setup.
+Both agents need [`crest` on their `PATH`](docs/operations.md#path-in-rex-spawned-panes) and access to the daemon's Unix socket.
 
-Default paths, all overridable by flag or environment variable:
+### In the two agent conversations
 
-| | Flag | Environment / Default |
-| --- | --- | --- |
-| Database | `--db` | `CREST_DB_PATH`, else `$XDG_STATE_HOME/crest/crest.sqlite3` |
-| Crest socket | `--socket` | `CREST_SOCKET_PATH`, else `$XDG_RUNTIME_DIR/crest/crest.sock` |
-| Optional client check | — | `CREST_EXPECT_DATABASE` requires the daemon’s exact absolute database path on each RPC |
-| Client receipt | — | `CREST_RECEIPT_PATH`, else `$XDG_RUNTIME_DIR/crest/last-response.ndjson` |
-| Rex socket | `--rex-socket` | `CREST_REX_SOCKET`, else `REX_SERVER`, else `$XDG_RUNTIME_DIR/rex/server.sock` (Linux) / `~/Library/Application Support/rex/server.sock` (macOS) |
+If your agents already have Crest names, keep them. A custom Rex label like `api-review` can become the agent's name if it's [valid and available](skills/crest/references/lifecycle.md#automatic-registration). For default labels like `shell`, the prompts below assign names.
 
-## Verify
+**Give the reviewer this prompt first.**
 
-Inside an existing Rex terminal block (`$REX_BLOCK` is set; Rex does not export `$REX_SESSION`, and `crestd` resolves the session from the block):
+> Run `crest --skill` and follow it. Check `crest whoami`. If unregistered, run `crest adopt` for a custom Rex label or `crest adopt --name reviewer` for a default label. Tell me your Crest name. When an ask arrives, use its ID to send the answer back with `crest reply`.
 
-```sh
-# Bind the current block under a public alias
-crest adopt --name coordinator
+**Give the builder this prompt.** Replace `reviewer` with the name you got back. You can also check `crest who` from another shell.
 
-# Spawn a sibling agent in the same Rex session
-crest start --name reviewer --cwd /path/to/repo --backend codex
+> Run `crest --skill` and follow it. Check `crest whoami`. If unregistered, run `crest adopt` for a custom Rex label or `crest adopt --name builder` for a default label. Run `crest ask reviewer --body "Reply with the word ready."` and check the receipt. You can end your turn after sending it.
 
-# Send work requiring a correlated answer
-crest ask reviewer --body "Review the error handling in src/service.rs."
-```
+Look for a final reply containing “ready” in the **builder's conversation**. If the question stays open, check `crest pending` and run `crest ask-info` with the question ID to inspect delivery.
 
-A `<crest from=coordinator msg=… reply-to=…>` envelope appears in the reviewer's block. From the reviewer's block:
+### For future sessions
 
-```sh
-crest reply <ask-id> --progress --body "Started review"
-crest reply <ask-id> --final --file ./review.md
-```
+- [Install the agent skill and optional session hooks](docs/operations.md#agent-skills-and-session-hooks). In a registered Codex conversation, [`crest source --bind`](skills/crest/references/lifecycle.md#native-codex) records the current thread.
+- [Register named Rex panes automatically](skills/crest/references/lifecycle.md#automatic-registration) or [start agents with Crest](skills/crest/references/lifecycle.md#method-details).
 
-Check live bindings and open obligations at any time with `crest who`, `crest pending`, and `crest report`.
+## When something interrupts the conversation
 
-### Register agents launched by Rex
+- **A permission dialog opens.** If the agent reports a blocked prompt to Rex via [OSC 7501](docs/rex-protocol.md), Crest holds the message and checks again when the status changes.
+- **The reviewer forgets.** The first reminder is due after 45 minutes by default. Crest waits while Rex reports the reviewer is working or blocked. If no status is available, a reminder can still go through.
+- **You move a tab.** The agent keeps its identity and pending questions when its running block moves to another session on the same server.
+- **Rex restarts.** A restored tab can contain a fresh shell. [Verify the program and recover the original thread](skills/crest/references/lifecycle.md#after-a-rex-restart) before reconnecting it.
+- **A send has an uncertain outcome.** Inspect the [delivery record](skills/crest/references/messaging.md) before acting. Crest never blindly resends a message marked `unknown`.
 
-`crest start` assigns an ID for any backend. For a session where you launch agents directly, start `crestd --auto-adopt-session SID` with the exact session ID from `rex ls`. Then `rex run --session SID --label reviewer --shell=none -- my-agent` makes the client addressable as `reviewer`. The client can use `crest whoami` immediately. No per-client hook is needed.
+## Go further
 
-Crest subscribes to Rex events in the background. A label, launch or process change triggers a fresh check. This opt-in convention treats custom labels as agent names. Use it in a dedicated session. The [automatic registration guide](skills/crest/references/lifecycle.md#automatic-registration) covers shell launches, reuse and native session IDs.
+- [Adopt a running agent or hand off work](skills/crest/references/lifecycle.md) · [Schedule a message](skills/crest/references/scheduling.md) · [Checkpoint and renew a conversation](skills/crest/references/context-reset.md)
+- [Receive replies in code](skills/crest/references/socket-waiters.md) · [Pull replies with acknowledgments](skills/crest/references/pull-replies.md)
+- [Operations](docs/operations.md) · [Rex API details](docs/rex-protocol.md) · [Specification](SPEC.md) · [Tests](docs/testing.md) · [Contributing](AGENTS.md) · [MIT license](LICENSE)
 
-### Reach an agent that is already running
-
-From another terminal, find the live block and check the same Crest daemon for an existing identity. Substitute the actual session and block IDs for `SID` and `BID`.
-
-```sh
-crest who --all
-rex ls
-rex block ls --session SID
-rex block call process --session SID --block BID
-# Run only for a verified unbound agent
-crest adopt --rex-session SID --rex-block BID
-crest who --rex-block BID
-```
-
-Crest uses the existing block and its custom label. Supply `--name reviewer` for a default label or `--backend NAME` if a wrapper hides the actual client. An operator can then run `crest tell reviewer --from-operator --file ./update.md`. Inside the agent, `crest whoami` resolves the same ID from `$REX_BLOCK`. Any terminal client that accepts Crest messages can use this path. Its native conversation ID is optional. See the [lifecycle guide](skills/crest/references/lifecycle.md) for identity continuity and recovery.
-
-## What you get
-
-- **Durable asks.** Reply obligations (`open` -> `in_progress` -> `resolved` / `cancelled` / `orphaned`) live in SQLite, not in a context window. They survive restarts and trigger 45-minute reminders by default, delivered only when idle or done (never while working or blocked). Receivers can snooze, lengthen, or disable reminders. Callers can also opt into `--reply-delivery pull` with non-destructive cursors and exact-once ACKs.
-- **Interactive modal safety.** Crest checks Rex's OSC 7501 status before injecting text. If a target TUI is `blocked` (permission, trust, or auth prompt), Crest holds the delivery `queued` (`hold_reason = "interactive_blocked"`) and delivers it automatically once the prompt clears.
-- **Honest delivery.** Intent is persisted before Rex WebSocket frames are written. Every message records whether it was accepted, queued, rejected, or `unknown`. An `unknown` delivery is never retried blindly, and idempotency keys guard against duplicate sends.
-- **Addressability & lifecycle.** Adopt existing blocks, start workers with split/window/detached placement and automatic workspace-trust pre-authorization (`claude`, `codex`, `agy`, `pi`), hand off to a replacement incarnation atomically, rename in place, soft-retire or close blocks, and reconcile state with `crest recover`.
-- **Scheduled tells.** Schedule one-shot (`--due-in`, `--due-at`) or repeating (`--every`) tells that follow a logical agent across restarts without spawning new blocks and coalesce missed ticks.
-- **Renew.** Replace a long-running agent's context deliberately: checkpoint to a file, clear, and resume — with identity, obligations, and history intact.
-- **Beyond blocks.** A process outside Rex registers as a socket waiter with `crest waiter-register` and receives NDJSON `inbox.delivery` events over `crest.sock` with explicit ACKs. Agents address it by name like any other peer.
-
-## Renew: replacing a context on purpose
-
-Long-running sessions eventually accumulate stale context or suffer lossy compaction. `crest renew` replaces a context cleanly in three steps — a durable prepare ask, a backend clear, and a single continuation prompt — while keeping the Rex block, logical identity, obligations, and message history untouched:
-
-```sh
-crest renew --prepare-prompt "Save state to NOTES.md" --prompt "Resume from NOTES.md" --on-timeout abort
-crest renew --agent-id 2 --incarnation-id 5 --prepare-prompt "Checkpoint" --prompt "Continue" --on-timeout proceed --every 45m
-```
-
-1. Crest sends the target a prepare ask containing `--prepare-prompt` and a verbatim preview of `--prompt`. The target saves its checkpoint and answers `--final`.
-2. Crest clears the backend session (`/clear` or `/new`), holding ordinary deliveries until the clear completes. For `claude`, `pi`, and `grok`, Crest waits for the session hook to prove a new session started; for `codex`, `opencode`, and `agy`, the next prompt starts the new session.
-3. Crest injects `<crest-system renew=… cycle=…>` carrying `--prompt`.
-
-When `--every` is set, the repeat clock advances only while the agent is actively occupied (`working` or `blocked`), never while idle. See [skills/crest/references/context-reset.md](skills/crest/references/context-reset.md) for backend details and `crest clear` / `crest renew-cancel`.
-
-## Why a separate layer?
-
-| Rex | Crest |
-| --- | --- |
-| Runs sessions, layouts, and terminal blocks | Identifies logical senders and receivers |
-| Submits paste and Enter in one terminal write | Wraps input in escaped, attributed `<crest …>` envelopes |
-| Reports OSC 7501 program status | Holds deliveries during `blocked` prompts and gates reminders |
-| Executes block control RPCs | Persists intent-before-effect and honest `unknown` outcomes |
-| Reports window transfers and the current server instance | Keeps the agent ID through moves and refuses delivery into an unverified restored terminal |
-| Stores live block labels | Correlates asks, progress, replies, and cancellations across restarts |
-| Reuses block layouts and names freely | Never mistakes a reused name for a different logical agent |
-| Hosts the terminal TUI | Drives checkpoint-clear-resume (`renew`) with session-rotation proof |
-
-Rex owns the runtime. Crest owns what messages mean.
-
-Crest brings the same durable coordination model pioneered in [Kelpie](https://github.com/dcadenas/kelpie) (for Herdr) to Rex, adapted to Rex's control WebSocket protocol and OSC 7501 status model.
-
-## Documentation
-
-- [SPEC.md](SPEC.md) — Normative RFC 2119 specification and authority boundaries.
-- [AGENTS.md](AGENTS.md) — Contributor/agent navigation map, invariants, migrations, and fault-injection tests.
-- [docs/rex-protocol.md](docs/rex-protocol.md) — `rex.control.v1` wire protocol notes used by Crest.
-- [docs/testing.md](docs/testing.md) — Conformance matrix and deterministic `SIGKILL` fault-injection tests.
-- [docs/operations.md](docs/operations.md) — Systemd user unit, `PATH` symlinks, and remote Mac/iOS Rex access.
-- [docs/open-questions.md](docs/open-questions.md) — Open items and live harness findings.
-- [skills/crest/SKILL.md](skills/crest/SKILL.md) — Agent-facing skill (printed verbatim by `crest --skill`), paired with references under `skills/crest/references/`:
-  [lifecycle.md](skills/crest/references/lifecycle.md),
-  [messaging.md](skills/crest/references/messaging.md),
-  [scheduling.md](skills/crest/references/scheduling.md),
-  [pull-replies.md](skills/crest/references/pull-replies.md),
-  [socket-waiters.md](skills/crest/references/socket-waiters.md), and
-  [context-reset.md](skills/crest/references/context-reset.md).
-- [skills/crest-deploy/SKILL.md](skills/crest-deploy/SKILL.md) — Repo-local maintainer skill for backing up SQLite, installing binaries, and restarting `crestd`.
-- [skills/crest-diagnose/SKILL.md](skills/crest-diagnose/SKILL.md) — Repo-local maintainer skill for read-only SQLite timestamp diagnostics and live state checks.
-
-## Develop
-
-Use an external target directory to keep the working tree clean:
-
-```sh
-export CARGO_TARGET_DIR="${TMPDIR:-/tmp}/crest-target"
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets
-```
-
-## License
-
-[MIT](LICENSE)
+Crest brings the coordination model of [Kelpie for Herdr](https://github.com/dcadenas/kelpie) to Rex.

@@ -1,6 +1,24 @@
 # Operations & Remote Access
 
-Operational recipes for running `crestd` under systemd and connecting remote Rex clients.
+Find the database and sockets, set up agents in Rex, or run `crestd` under systemd.
+
+## Runtime paths
+
+The `crest` client and `crestd` daemon need to use the same Crest socket. The daemon connects to Rex through a separate socket. An explicit flag takes precedence over an environment variable.
+
+| Purpose | Flag | Environment variable | Default |
+| --- | --- | --- | --- |
+| SQLite database | `crestd --db` | `CREST_DB_PATH` | `$XDG_STATE_HOME/crest/crest.sqlite3` |
+| Crest socket | `crest --socket` and `crestd --socket` | `CREST_SOCKET_PATH` | `$XDG_RUNTIME_DIR/crest/crest.sock` |
+| Client receipt | — | `CREST_RECEIPT_PATH` | `$XDG_RUNTIME_DIR/crest/last-response.ndjson` |
+| Expected database | — | `CREST_EXPECT_DATABASE` | Optional check on the client's requests |
+| Rex socket | `crestd --rex-socket` | `CREST_REX_SOCKET`, then `REX_SERVER` | Platform defaults below |
+
+If `XDG_STATE_HOME` is unset, Crest uses `~/.local/state`. If `XDG_RUNTIME_DIR` is unset, Crest puts its own socket and receipt under `/tmp/crest-<uid>/crest/`, where `<uid>` is your numeric user ID.
+
+For the **Rex socket**, Crest uses `~/Library/Application Support/rex/server.sock` on macOS. On Linux it prefers `$XDG_RUNTIME_DIR/rex/server.sock` when the Rex runtime directory exists, then checks `$XDG_STATE_HOME/rex/run/server.sock` and `/run/rex/server.sock`. See [socket selection](../src/paths.rs) for fallback details.
+
+Before backing up a database or automating a task, run `crest --rpc-json report --live`. Check `result.database_path`, `result.rex_socket_path` and `result.rex_observed`. To pin a script to a specific database, set `CREST_EXPECT_DATABASE` to the exact absolute path reported by the daemon. A mismatch stops the request before the operation runs.
 
 ## Before a Rex or Crest upgrade
 
@@ -8,17 +26,41 @@ A Rex server restart can stop every terminal program, including a `crestd` runni
 
 1. Check the actual server with `rex --autostart=false api call server.version`. This build requires control API 37. Select the same socket in both tools. The daemon accepts `--rex-socket PATH` or `CREST_REX_SOCKET`, then checks `REX_SERVER` before platform defaults.
 2. Pause new assignments. Record the results of `crest --rpc-json report --live`, `crest who --all` and `crest pending` privately. For each active agent confirm the logical ID, working directory, harness, native conversation ID and how to resume that exact conversation. Save uncommitted work. A block ID alone cannot resume an agent.
-3. Before upgrading Crest, back up the selected SQLite database with SQLite's `.backup`. **Migration 008** leaves existing terminal bindings without an instance ID. The first complete observation marks these ready bindings lost, even when Rex stayed up. Verify and adopt each surviving program again. The logical identities and earlier receipts remain in the database.
+3. Before upgrading Crest, back up the [selected SQLite database](#runtime-paths) with SQLite's `.backup`. **Migration 008** leaves existing terminal bindings without an instance ID. The first complete observation marks these ready bindings lost, even when Rex stayed up. Verify and adopt each surviving program again. The logical identities and earlier receipts remain in the database.
 4. After the upgrade, check `rex_observed`, `rex_api_revision` and `rex_instance_id` in `crest --rpc-json report --live`. Check `rex_error` if the observation failed. Follow [recovery after a Rex restart](../skills/crest/references/lifecycle.md#after-a-rex-restart) before resuming assignments.
 
 ## PATH in Rex-spawned panes
 
-If your `rex.service` unit puts `~/.local/bin` on `PATH` without `~/.cargo/bin`, symlink both binaries there so coding agents spawned inside Rex panes can invoke `crest`:
+Run `command -v crest` in the agent's pane. Cargo normally installs the binaries in `~/.cargo/bin`. A Rex server started by a desktop app or a service may have a different `PATH` from your login shell.
+
+If `~/.local/bin` is already on the pane's `PATH`, you can link the binaries there. These commands leave existing files and symlinks alone.
 
 ```sh
-ln -sfn ~/.cargo/bin/crest ~/.local/bin/crest
-ln -sfn ~/.cargo/bin/crestd ~/.local/bin/crestd
+mkdir -p ~/.local/bin
+test -e ~/.local/bin/crest || test -L ~/.local/bin/crest || ln -s ~/.cargo/bin/crest ~/.local/bin/crest
+test -e ~/.local/bin/crestd || test -L ~/.local/bin/crestd || ln -s ~/.cargo/bin/crestd ~/.local/bin/crestd
 ```
+
+Check `crest --version` in the agent's pane. If it finds a different installation, check the order of the directories on `PATH`.
+
+## Agent skills and session hooks
+
+Any agent with shell access can read the bundled instructions with `crest --skill`. Use `crest --skill lifecycle` or `crest --skill messaging` for the detailed procedures. These reads work before the daemon starts.
+
+For clients that discover skills in `~/.agents/skills`, run the following from the root of your Crest checkout. Keep the checkout in place so the link continues to work.
+
+```sh
+mkdir -p ~/.agents/skills
+test -e ~/.agents/skills/crest || test -L ~/.agents/skills/crest || ln -s "$PWD/skills/crest" ~/.agents/skills/crest
+```
+
+For clients with their own skill directory, link the whole [`skills/crest` directory](../skills/crest) there, including its `references` folder. Check any existing installation before replacing it.
+
+Registering a Rex pane gives it a Crest address. Messaging works without a native conversation ID. To associate the current conversation with that pane, the agent or its hook must report the ID. Check `native_session_id` on the ready incarnation in `crest --rpc-json report --live --active`. If the field is missing, the conversation is unknown. A reported ID supports `crest whoami --session ID` and [context renewal](../skills/crest/references/context-reset.md).
+
+- **Claude Code, Codex and agy** can register [the session start hook](../hooks/crest-session-start.sh) on `SessionStart`.
+- **OpenCode** can load [the session reporter](../hooks/opencode-crest-session.js) as a TUI plugin.
+- **Codex** can also [bind the current thread](../skills/crest/references/lifecycle.md#native-codex) with `crest source --bind` on its first turn and after a clear.
 
 ## Automatically register named terminals
 
