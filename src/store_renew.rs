@@ -1301,10 +1301,15 @@ fn try_claim_inject_candidate_tx(
             return Ok(None);
         }
     }
+    let rotation_proved = rotation_observed(
+        cand.pre_clear_native_session_id.as_deref(),
+        cand.current_native_session_id.as_deref(),
+    );
     let envelope_text = envelope::render_renew_resume(
         &cand.renew_id.to_string(),
         &cand.cycle.to_string(),
         &cand.resume_prompt,
+        rotation_proved,
     )
     .map_err(|e| StoreError::Conflict {
         code: "envelope_error",

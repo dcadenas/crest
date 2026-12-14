@@ -1331,15 +1331,13 @@ fn renew_lifecycle_delivery_hold_and_report() {
             .is_some_and(|incs| incs.iter().any(|i| i["renew"]["renew_id"].is_i64()))
     }));
 
-    let _ = run_json(
+    let reply_out = run_json(
         &daemon,
         &worker_env,
         &["reply", &prep_ask_id, "--final", "--body", "ready"],
     );
-    wait_until(
-        || rex.pastes("block:worker").iter().any(|p| p == "/clear"),
-        "/clear sent",
-    );
+    assert_eq!(reply_res_outcome(&reply_out), ("accepted", "resolved"));
+    reply_wait_turn_gated_clear(&rex, "block:worker", &prep_ask_id, "idle", false);
 
     let _ = run_json(
         &daemon,
@@ -1359,24 +1357,15 @@ fn renew_lifecycle_delivery_hold_and_report() {
             .any(|p| p.contains("held during clear"))
     );
 
-    let _ = run_json(
-        &daemon,
-        &worker_env,
-        &[
-            "session-report",
-            "--session-id",
-            "s2",
-            "--backend",
-            "claude",
-        ],
-    );
+    report_session(&daemon, &worker_env, "claude", "s2");
     wait_until(
         || {
             let pastes = rex.pastes("block:worker");
-            pastes
-                .iter()
-                .any(|p| p.contains("continue task verbatim") && p.contains("<crest-system renew="))
-                && pastes.iter().any(|p| p.contains("held during clear"))
+            pastes.iter().any(|p| {
+                p.contains("continue task verbatim")
+                    && p.contains("<crest-system renew=")
+                    && p.contains("Your backend-native context was rotated")
+            }) && pastes.iter().any(|p| p.contains("held during clear"))
         },
         "resume continuation and held tell after rotation",
     );
@@ -1487,6 +1476,15 @@ fn renew_prepare_proceed_timeout() {
         ],
     );
     wait_until(
+        || {
+            rex.pastes("block:worker")
+                .iter()
+                .any(|p| p.contains("save 2"))
+        },
+        "prepare 2 pasted",
+    );
+    rex.set_osc_status("block:worker", "idle", None, false);
+    wait_until(
         || rex.pastes("block:worker").iter().any(|p| p == "/clear"),
         "proceed timeout triggers clear",
     );
@@ -1591,6 +1589,288 @@ fn renew_every_active_occupancy_only_advances_when_working() {
         &["renew-cancel", &renew_id, "--reason", "test done"],
     );
     assert_eq!(aborted["phase"], "aborted");
+}
+
+fn reply_res_outcome(reply: &Value) -> (&str, &str) {
+    (
+        reply["receipt"]["outcome"].as_str().expect("outcome"),
+        reply["obligation_state"]
+            .as_str()
+            .expect("obligation_state"),
+    )
+}
+
+fn wait_paste_contains(rex: &FakeRexServer, block_id: &str, needle: &str, msg: &str) {
+    wait_until(
+        || rex.pastes(block_id).iter().any(|p| p.contains(needle)),
+        msg,
+    );
+}
+
+fn report_session(daemon: &DaemonProcess, env: &[(&str, &str)], backend: &str, session_id: &str) {
+    let _ = run_json(
+        daemon,
+        env,
+        &[
+            "session-report",
+            "--session-id",
+            session_id,
+            "--backend",
+            backend,
+        ],
+    );
+}
+
+fn reply_wait_turn_gated_clear(
+    rex: &FakeRexServer,
+    worker_block: &str,
+    prep_ask_id: &str,
+    completion_osc_state: &str,
+    emit_event: bool,
+) {
+    thread::sleep(Duration::from_millis(120));
+    let during_turn = rex.pastes(worker_block);
+    assert!(
+        !during_turn
+            .iter()
+            .any(|p| p.contains(&format!("re={prep_ask_id}"))),
+        "renew prepare reply must not inject into {worker_block}: {during_turn:?}"
+    );
+    assert!(
+        !during_turn.iter().any(|p| p == "/clear"),
+        "/clear must wait while {worker_block} turn is active: {during_turn:?}"
+    );
+    rex.set_osc_status(worker_block, completion_osc_state, None, emit_event);
+    wait_until(
+        || {
+            rex.pastes(worker_block)
+                .iter()
+                .filter(|p| *p == "/clear")
+                .count()
+                == 1
+        },
+        "/clear sent after turn completion",
+    );
+}
+
+fn verify_codex_resume_and_rotation(
+    rex: &FakeRexServer,
+    daemon: &DaemonProcess,
+    worker_env: &[(&str, &str)],
+    renew_id: i64,
+    resume_needle: &str,
+    ids: (&str, &str),
+) {
+    let worker_block = worker_env
+        .iter()
+        .find(|(k, _)| *k == "REX_BLOCK")
+        .expect("REX_BLOCK")
+        .1;
+    let (same_id, next_id) = ids;
+    wait_until(
+        || {
+            rex.pastes(worker_block)
+                .iter()
+                .any(|p| p.contains("<crest-system renew=") && p.contains(resume_needle))
+        },
+        "resume continuation pasted after /clear",
+    );
+    let pastes = rex.pastes(worker_block);
+    assert_eq!(pastes.iter().filter(|p| *p == "/clear").count(), 1);
+    let resume = pastes
+        .iter()
+        .find(|p| p.contains("<crest-system renew=") && p.contains(resume_needle))
+        .expect("resume envelope");
+    assert!(
+        resume.contains("rotation is confirmed once a new native session ID is reported"),
+        "expected unproved rotation phrasing: {resume}"
+    );
+    assert!(
+        !resume.contains("Your backend-native context was rotated"),
+        "OnNextPrompt resume must not claim rotation already occurred: {resume}"
+    );
+
+    let db = rusqlite::Connection::open(&daemon.db_path).expect("open db");
+    let query_phase = || -> String {
+        db.query_row("SELECT phase FROM renews WHERE id = ?1", [renew_id], |r| {
+            r.get(0)
+        })
+        .expect("renew phase")
+    };
+    wait_until(
+        || query_phase() == "injected",
+        "renew transitions to injected once daemon commits inject result",
+    );
+    report_session(daemon, worker_env, "codex", same_id);
+    assert_eq!(query_phase(), "injected");
+    report_session(daemon, worker_env, "codex", next_id);
+    assert_eq!(query_phase(), "done");
+}
+
+#[test]
+fn self_renew_codex_waits_for_turn_completion_and_proves_rotation() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:codex", "", "/tmp/repo");
+    rex.add_block("session:main", "block:busy", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        None,
+        None,
+        &["--clear-settle-ms", "40"],
+    );
+    daemon.wait_socket_ready();
+
+    let codex_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:codex"),
+    ];
+    let busy_env = [("REX_SESSION", "session:main"), ("REX_BLOCK", "block:busy")];
+    let _ = run_json(
+        &daemon,
+        &codex_env,
+        &["adopt", "--name", "codexworker", "--backend", "codex"],
+    );
+    report_session(&daemon, &codex_env, "codex", "codex-t1");
+    let _ = run_json(
+        &daemon,
+        &busy_env,
+        &["adopt", "--name", "busy", "--backend", "codex"],
+    );
+    rex.set_osc_status("block:busy", "working", None, false);
+    let (ok, _, err) = run_crest(&daemon, &[], &["clear", "busy"]);
+    assert!(!ok && err.contains("turn_active"), "{err}");
+    assert!(rex.pastes("block:busy").is_empty());
+
+    let renew = run_json(
+        &daemon,
+        &codex_env,
+        &[
+            "renew",
+            "--prepare-prompt",
+            "save checkpoint",
+            "--prompt",
+            "resume from checkpoint",
+            "--on-timeout",
+            "abort",
+            "--prepare-timeout",
+            "30s",
+        ],
+    );
+    let renew_id = renew["renew_id"].as_i64().expect("renew_id");
+    let prep_id = wait_first_pending_ask_id(&daemon, &codex_env);
+    wait_paste_contains(&rex, "block:codex", "save checkpoint", "self-renew prepare");
+
+    let reply_out = run_json(
+        &daemon,
+        &codex_env,
+        &["reply", &prep_id, "--final", "--body", "checkpoint saved"],
+    );
+    assert_eq!(reply_res_outcome(&reply_out), ("accepted", "resolved"));
+    reply_wait_turn_gated_clear(&rex, "block:codex", &prep_id, "done", true);
+    verify_codex_resume_and_rotation(
+        &rex,
+        &daemon,
+        &codex_env,
+        renew_id,
+        "resume from checkpoint",
+        ("codex-t1", "codex-t2"),
+    );
+}
+
+#[test]
+fn external_renew_codex_waits_for_turn_completion_and_proves_rotation() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        None,
+        None,
+        &["--clear-settle-ms", "40"],
+    );
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coord"]);
+    let worker = run_json(
+        &daemon,
+        &worker_env,
+        &["adopt", "--name", "codexworker", "--backend", "codex"],
+    );
+    report_session(&daemon, &worker_env, "codex", "codex-e1");
+    let wid = worker["agent_id"].as_i64().expect("wid").to_string();
+    let winc = worker["incarnation_id"].as_i64().expect("winc").to_string();
+
+    let renew = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "renew",
+            "--agent-id",
+            &wid,
+            "--incarnation-id",
+            &winc,
+            "--prepare-prompt",
+            "checkpoint external",
+            "--prompt",
+            "continue external",
+            "--on-timeout",
+            "abort",
+            "--prepare-timeout",
+            "30s",
+        ],
+    );
+    let renew_id = renew["renew_id"].as_i64().expect("renew_id");
+    let prep_id = wait_first_pending_ask_id(&daemon, &worker_env);
+    wait_paste_contains(
+        &rex,
+        "block:worker",
+        "checkpoint external",
+        "external prepare",
+    );
+
+    let reply_out = run_json(
+        &daemon,
+        &worker_env,
+        &["reply", &prep_id, "--final", "--body", "ready external"],
+    );
+    assert_eq!(reply_res_outcome(&reply_out), ("accepted", "resolved"));
+    reply_wait_turn_gated_clear(&rex, "block:worker", &prep_id, "done", true);
+    assert!(
+        !rex.pastes("block:coord")
+            .iter()
+            .any(|p| p.contains(&format!("re={prep_id}"))),
+        "prepare reply must not inject into coordinator pane"
+    );
+    verify_codex_resume_and_rotation(
+        &rex,
+        &daemon,
+        &worker_env,
+        renew_id,
+        "continue external",
+        ("codex-e1", "codex-e2"),
+    );
 }
 
 fn spawn_replies_in_bg(

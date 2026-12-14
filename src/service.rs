@@ -256,6 +256,9 @@ pub enum PreparedAsk {
 #[derive(Debug)]
 pub enum PreparedReply {
     RexInject(QueuedDelivery, String, MessageId),
+    InternalRenew {
+        response_json: Value,
+    },
     SocketInbox {
         agent_id: AgentId,
         response_json: Value,
@@ -2140,31 +2143,43 @@ impl CrestService {
         } else {
             MessageKind::ProgressReply
         };
+        let is_internal_renew = self.store.obligation_renew_id(ob.ask_message_id)?.is_some()
+            && ob.waiting_agent_id == sender.agent_id;
+        let spec = NewMessageSpec {
+            kind,
+            sender_agent_id: Some(sender.agent_id),
+            recipient: &recipient,
+            reply_to_message_id: Some(ob.ask_message_id),
+            body: &p.body,
+            remind_interval_ms: None,
+            reply_delivery: ReplyDelivery::Inject,
+            now_ms,
+        };
+        let render = |msg_id: MessageId| {
+            let msg_str = msg_id.to_string();
+            if p.r#final {
+                envelope::render_final(&sender.public_name, &ask_str, &msg_str, &p.body)
+                    .map_err(|e| e.to_string())
+            } else {
+                envelope::render_progress(&sender.public_name, &ask_str, &msg_str, &p.body)
+                    .map_err(|e| e.to_string())
+            }
+        };
 
-        let queued = self.store.create_reply_and_delivery(
-            NewMessageSpec {
-                kind,
-                sender_agent_id: Some(sender.agent_id),
-                recipient: &recipient,
-                reply_to_message_id: Some(ob.ask_message_id),
-                body: &p.body,
-                remind_interval_ms: None,
-                reply_delivery: ReplyDelivery::Inject,
-                now_ms,
-            },
-            &sender,
-            reply_source(caller),
-            |msg_id| {
-                let msg_str = msg_id.to_string();
-                if p.r#final {
-                    envelope::render_final(&sender.public_name, &ask_str, &msg_str, &p.body)
-                        .map_err(|e| e.to_string())
-                } else {
-                    envelope::render_progress(&sender.public_name, &ask_str, &msg_str, &p.body)
-                        .map_err(|e| e.to_string())
-                }
-            },
-        )?;
+        if is_internal_renew {
+            return self.prepare_internal_renew_reply(
+                ob.ask_message_id,
+                spec,
+                &sender,
+                &recipient,
+                reply_source(caller),
+                render,
+            );
+        }
+
+        let queued =
+            self.store
+                .create_reply_and_delivery(spec, &sender, reply_source(caller), render)?;
         if recipient.delivery_transport == DeliveryTransport::SocketInbox {
             let updated = self.store.get_obligation(ob.ask_message_id)?;
             return Ok(PreparedReply::SocketInbox {
@@ -2188,6 +2203,35 @@ impl CrestService {
             recipient.public_name,
             ob.ask_message_id,
         ))
+    }
+
+    fn prepare_internal_renew_reply<F>(
+        &mut self,
+        ask_id: MessageId,
+        spec: NewMessageSpec<'_>,
+        sender: &AgentRecord,
+        recipient: &AgentRecord,
+        source: &str,
+        render: F,
+    ) -> Result<PreparedReply, ServiceError>
+    where
+        F: FnOnce(MessageId) -> Result<String, String>,
+    {
+        let delivered = self
+            .store
+            .create_internal_renew_reply(spec, sender, source, render)?;
+        let receipt = DeliveryReceipt {
+            message_id: delivered.message_id,
+            delivery_id: delivered.delivery_id,
+            recipient_agent_id: recipient.agent_id,
+            recipient_name: recipient.public_name.clone(),
+            outcome: DeliveryOutcome::Accepted,
+            submission_evidence: SubmissionEvidence::Unchecked,
+            hold_reason: None,
+            error: None,
+        };
+        let response_json = self.finish_reply_delivery(ask_id, &receipt)?;
+        Ok(PreparedReply::InternalRenew { response_json })
     }
 
     fn prepare_ask_pull_reply(
@@ -2667,6 +2711,9 @@ impl CrestService {
         match injection {
             Ok(PromptInjectionResult::HeldInteractiveBlocked { .. }) => {
                 self.hold_queued_delivery(item, recipient_name, "interactive_blocked", now_ms)
+            }
+            Ok(PromptInjectionResult::HeldTurnActive) => {
+                self.hold_queued_delivery(item, recipient_name, "turn_active", now_ms)
             }
             Ok(PromptInjectionResult::HeldForegroundBusy) => {
                 self.hold_queued_delivery(item, recipient_name, "foreground_busy", now_ms)

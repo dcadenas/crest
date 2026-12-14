@@ -2402,6 +2402,41 @@ impl Store {
         Ok(queued)
     }
 
+    /// Persist a reply to a target-owed `renew` prepare ask without injecting into Rex.
+    pub(crate) fn create_internal_renew_reply<F>(
+        &mut self,
+        spec: NewMessageSpec<'_>,
+        sender: &AgentRecord,
+        source: &str,
+        render_envelope: F,
+    ) -> Result<QueuedMessage, StoreError>
+    where
+        F: FnOnce(MessageId) -> Result<String, String>,
+    {
+        let tx = self.conn.transaction()?;
+        let queued =
+            insert_message_and_delivery_in_tx(&tx, spec, spec.now_ms, None, None, render_envelope)?;
+        record_reply_sender(&tx, queued.message_id, sender, source)?;
+        tx.execute(
+            "UPDATE deliveries
+             SET outcome = 'accepted',
+                 submission_evidence = 'unchecked',
+                 hold_reason = NULL,
+                 updated_at_ms = ?1
+             WHERE id = ?2",
+            params![spec.now_ms, queued.delivery_id],
+        )?;
+        advance_obligation_on_accepted_ids_tx(
+            &tx,
+            queued.message_id,
+            spec.kind,
+            spec.reply_to_message_id,
+            spec.now_ms,
+        )?;
+        tx.commit()?;
+        Ok(queued)
+    }
+
     /// Persist a delayed one-shot `tell` whose delivery waits until `scheduled_at_ms`.
     ///
     /// # Errors
@@ -2850,6 +2885,22 @@ impl Store {
             )
             .optional()?;
         rec.ok_or_else(|| StoreError::NotFound(format!("ask {ask_message_id} not found")))
+    }
+
+    /// Return the owning `renew_id` if `ask_message_id` is a renew prepare ask.
+    pub(crate) fn obligation_renew_id(
+        &self,
+        ask_message_id: MessageId,
+    ) -> Result<Option<RenewId>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT renew_id FROM obligations WHERE ask_message_id = ?1",
+                params![ask_message_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     /// List active obligations (`open` / `in_progress`), optionally filtered to one agent.
@@ -5524,12 +5575,7 @@ mod tests {
                 osc_status: None,
             }],
         };
-        assert!(
-            store
-                .reconcile_with_snapshot(&shell_snap, 300)
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(store.reconcile_with_snapshot(&shell_snap, 300).unwrap(), []);
         let rec = store
             .resolve_by_incarnation_id(launch.incarnation_id)
             .unwrap();

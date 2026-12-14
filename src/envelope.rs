@@ -196,11 +196,17 @@ pub fn render_renew_resume(
     renew_id: &str,
     cycle: &str,
     resume_prompt: &str,
+    rotation_proved: bool,
 ) -> Result<String, EnvelopeError> {
     let renew_id = validated_attr(renew_id)?;
     let cycle = validated_attr(cycle)?;
+    let rotation_note = if rotation_proved {
+        "Your backend-native context was rotated; your Crest identity and open obligations remain intact."
+    } else {
+        "Crest requested a context reset before this prompt; rotation is confirmed once a new native session ID is reported. Your Crest identity and open obligations remain intact."
+    };
     Ok(format!(
-        "<crest-system renew={renew_id} cycle={cycle}>\nContinuation for renew cycle {cycle}. Your backend-native context was rotated; your Crest identity and open obligations remain intact.\n\n{}\n</crest-system>",
+        "<crest-system renew={renew_id} cycle={cycle}>\nContinuation for renew cycle {cycle}. {rotation_note}\n\n{}\n</crest-system>",
         escape_body(resume_prompt)
     ))
 }
@@ -242,5 +248,17 @@ mod tests {
             render_tell("bad name", "1", "hi"),
             Err(EnvelopeError::UnsafeAttribute(_))
         ));
+    }
+
+    #[test]
+    fn renew_resume_distinguishes_proved_and_unproved_rotation() {
+        let proved = render_renew_resume("7", "1", "continue", true).expect("proved");
+        assert!(proved.contains("Your backend-native context was rotated;"));
+
+        let unproved = render_renew_resume("7", "1", "continue", false).expect("unproved");
+        assert!(!unproved.contains("Your backend-native context was rotated"));
+        assert!(
+            unproved.contains("rotation is confirmed once a new native session ID is reported")
+        );
     }
 }

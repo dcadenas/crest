@@ -395,11 +395,17 @@ fn wait_until_fault(mut pred: impl FnMut() -> bool, msg: &str) {
     assert!(pred(), "{msg}");
 }
 
-fn prepare_worker_for_clear_fault(daemon: &DaemonProcess, worker_env: &[(&str, &str)]) {
+fn prepare_worker_for_clear_fault(
+    rex: &FakeRexServer,
+    daemon: &DaemonProcess,
+    worker_env: &[(&str, &str)],
+    backend: &str,
+    initial_session_id: &str,
+) {
     run_crest_ok(
         daemon,
         worker_env,
-        &["adopt", "--name", "worker", "--backend", "claude"],
+        &["adopt", "--name", "worker", "--backend", backend],
     );
     run_crest_ok(
         daemon,
@@ -407,9 +413,9 @@ fn prepare_worker_for_clear_fault(daemon: &DaemonProcess, worker_env: &[(&str, &
         &[
             "session-report",
             "--session-id",
-            "s1",
+            initial_session_id,
             "--backend",
-            "claude",
+            backend,
         ],
     );
     run_crest_ok(
@@ -425,12 +431,21 @@ fn prepare_worker_for_clear_fault(daemon: &DaemonProcess, worker_env: &[(&str, &
             "abort",
         ],
     );
+    wait_until_fault(
+        || {
+            rex.pastes("block:worker")
+                .iter()
+                .any(|p| p.contains("save"))
+        },
+        "prepare prompt should be pasted before reply",
+    );
     let prep_id = wait_first_pending_ask(daemon, worker_env);
     run_crest_ok(
         daemon,
         worker_env,
         &["reply", &prep_id, "--final", "--body", "go"],
     );
+    rex.set_osc_status("block:worker", "done", None, false);
 }
 
 #[test]
@@ -459,7 +474,7 @@ fn kill_after_renew_clear_write_finishes_resume_once_after_rotation() {
         ("REX_SESSION", "session:main"),
         ("REX_BLOCK", "block:worker"),
     ];
-    prepare_worker_for_clear_fault(&daemon, &worker_env);
+    prepare_worker_for_clear_fault(&rex, &daemon, &worker_env, "claude", "s1");
 
     let _paused = accept_fault(&fault_listener, "clear_after_write_before_response");
     daemon.child.kill().expect("sigkill after clear write");
@@ -1021,4 +1036,92 @@ fn startup_locks_cover_shared_databases_and_preserve_unrelated_files() {
     std::fs::write(&socket, b"keep").unwrap();
     assert!(prepare_socket_path(&socket).is_err());
     assert_eq!(std::fs::read(&socket).unwrap(), b"keep");
+}
+
+#[test]
+fn kill_after_codex_renew_clear_write_keeps_uncertain_clear_unreplayed() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let fault_sock = dir.path().join("fault.sock");
+    let fault_listener = UnixListener::bind(&fault_sock).expect("bind fault sock");
+    let mut daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        Some("daemon_bound,clear_after_write_before_response"),
+        Some(&fault_sock),
+        &["--clear-settle-ms", "30"],
+    );
+    release_fault(accept_fault(&fault_listener, "daemon_bound"));
+    daemon.wait_socket_ready();
+
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    prepare_worker_for_clear_fault(&rex, &daemon, &worker_env, "codex", "codex-t1");
+
+    let _paused = accept_fault(&fault_listener, "clear_after_write_before_response");
+    daemon.child.kill().expect("sigkill after clear write");
+    let _ = daemon.child.wait();
+    assert_eq!(
+        rex.pastes("block:worker")
+            .iter()
+            .filter(|p| *p == "/clear")
+            .count(),
+        1
+    );
+
+    let daemon2 = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        None,
+        None,
+        &["--clear-settle-ms", "30"],
+    );
+    daemon2.wait_socket_ready();
+    run_crest_ok(
+        &daemon2,
+        &worker_env,
+        &[
+            "session-report",
+            "--session-id",
+            "codex-t1",
+            "--backend",
+            "codex",
+        ],
+    );
+    thread::sleep(Duration::from_millis(120));
+
+    assert_eq!(
+        rex.pastes("block:worker")
+            .iter()
+            .filter(|p| *p == "/clear")
+            .count(),
+        1,
+        "uncertain OnNextPrompt clear must never replay /clear"
+    );
+    assert!(
+        !rex.pastes("block:worker")
+            .iter()
+            .any(|p| p.contains("<crest-system renew=")),
+        "uncertain clear must not blindly inject resume continuation"
+    );
+    assert!(notice_kinds(&daemon2).contains(&"renew_attempt_unknown".to_string()));
+    let db = rusqlite::Connection::open(&daemon2.db_path).expect("open db");
+    let outcome: String = db
+        .query_row(
+            "SELECT outcome FROM renew_attempts WHERE step = 'clear' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("clear attempt");
+    assert_eq!(outcome, "unknown");
 }

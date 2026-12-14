@@ -286,6 +286,14 @@ fn agy_renew_forgets_previous_thread_until_the_resume_prompt_reports() {
         ],
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !rex.pastes("block:a").iter().any(|p| p.contains("save")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "renew did not send its prepare prompt"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    rex.set_osc_status("block:a", "idle", None, false);
     while !rex
         .pastes("block:a")
         .iter()
@@ -297,6 +305,15 @@ fn agy_renew_forgets_previous_thread_until_the_resume_prompt_reports() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    let resume_paste = rex
+        .pastes("block:a")
+        .into_iter()
+        .find(|p| p.contains("resume-test") && p.contains("<crest-system renew="))
+        .expect("resume paste");
+    assert!(
+        !resume_paste.contains("Your backend-native context was rotated"),
+        "OnNextPrompt resume must not claim proved rotation prematurely: {resume_paste}"
+    );
     assert!(current(&d, "block:a").is_null());
     hook(&d, "block:a", None, &prompt(NEXT));
     assert_eq!(current(&d, "block:a"), NEXT);

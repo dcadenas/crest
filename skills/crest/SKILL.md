@@ -25,7 +25,7 @@ If the recipient is missing from `crest who`, check `crest who --all` and `rex l
 - **Existing peer** · From another terminal, run `crest adopt --rex-session SID --rex-block BID` on the verified unbound block. A valid custom label becomes its name. No native hook or new process is needed.
 - **After a Rex restart** · [Check the original thread](references/lifecycle.md#after-a-rex-restart) before resuming or adopting. Even the same block ID can now lead to a shell.
 - **Your own block** · Check `crest whoami`. If unbound, `crest adopt` uses `$REX_BLOCK`. Choose `--name NAME` for a default label.
-- **New worker** · `crest start` registers the worker at launch. For agents launched directly by Rex, see [automatic registration](references/lifecycle.md#automatic-registration) with `crestd --auto-adopt-session SID`.
+- **New worker** · `crest start` registers the worker at launch. Known coding harnesses launched directly in Rex register automatically by default; see [automatic registration](references/lifecycle.md#automatic-registration) and reserve `crestd --auto-adopt-session SID` for custom programs in a dedicated session.
 
 Keep your own sender identity when contacting the peer. An operator outside Rex can use `crest tell NAME --from-operator --file ./update.md`. For a durable answer outside Rex use a [socket waiter](references/socket-waiters.md).
 
@@ -84,7 +84,7 @@ Crest IDs (`agent_id`, `incarnation_id`, `message_id`, `delivery_id`, `operation
 - On `<crest-reminder waiting=… reply-to=ID>`, recover context with `crest ask-info ID`, then answer with `--final`, snooze while working, or cancel.
 - On `<crest-system cancellation owing=… cancelled-ask=ID>`, stop working on that ask. No reply is owed.
 - On `<crest-system cancellation waiting=… cancelled-ask=ID>`, stop expecting an answer. Re-ask another owner if still needed.
-- On `<crest-system renew=…>`, resume from the prompt it carries; your context was just cleared.
+- On `<crest-system renew=…>`, resume from the prompt it carries; Crest requested a context reset before it (in native Codex, run `crest source --bind` to confirm the new conversation ID).
 
 ## Read only the procedure being used
 

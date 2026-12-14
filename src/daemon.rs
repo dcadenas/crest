@@ -840,6 +840,10 @@ impl DaemonState {
                         reply_mode: DeliveryReplyMode::Reply { ask_id },
                     });
                 }
+                Ok(PreparedReply::InternalRenew { response_json }) => {
+                    self.send_client_result(client_id, &req, Ok(response_json));
+                    self.dispatch_due_renew_work(now_ms);
+                }
                 Ok(PreparedReply::SocketInbox {
                     agent_id,
                     response_json,
@@ -2111,6 +2115,26 @@ impl DaemonState {
         );
     }
 
+    fn reject_clear_preflight(
+        &mut self,
+        client_id: u64,
+        req: &RpcRequest,
+        clear_id: crate::domain::ClearId,
+        code: &'static str,
+        reason: String,
+        now_ms: i64,
+    ) {
+        let _ = self.service.fail_clear(clear_id, true, &reason, now_ms);
+        self.send_client_result(
+            client_id,
+            req,
+            Err(ServiceError::Invalid {
+                code,
+                message: reason,
+            }),
+        );
+    }
+
     fn on_clear_block(
         &mut self,
         client_id: u64,
@@ -2129,30 +2153,33 @@ impl DaemonState {
                         crate::domain::OscBlockedKind::Auth => "auth",
                     })
                 );
-                let _ = self
-                    .service
-                    .fail_clear(clear.clear_id, true, &reason, now_ms);
-                self.send_client_result(
+                self.reject_clear_preflight(
                     client_id,
                     req,
-                    Err(ServiceError::Invalid {
-                        code: "interactive_blocked",
-                        message: reason,
-                    }),
+                    clear.clear_id,
+                    "interactive_blocked",
+                    reason,
+                    now_ms,
+                );
+            }
+            Ok(RexJobResult::Prompt(PromptInjectionResult::HeldTurnActive)) => {
+                self.reject_clear_preflight(
+                    client_id,
+                    req,
+                    clear.clear_id,
+                    "turn_active",
+                    "target block is currently working on an active turn".to_string(),
+                    now_ms,
                 );
             }
             Ok(RexJobResult::Prompt(PromptInjectionResult::HeldForegroundBusy)) => {
-                let reason = "target bound process has a foreground child running".to_string();
-                let _ = self
-                    .service
-                    .fail_clear(clear.clear_id, true, &reason, now_ms);
-                self.send_client_result(
+                self.reject_clear_preflight(
                     client_id,
                     req,
-                    Err(ServiceError::Invalid {
-                        code: "foreground_busy",
-                        message: reason,
-                    }),
+                    clear.clear_id,
+                    "foreground_busy",
+                    "target bound process has a foreground child running".to_string(),
+                    now_ms,
                 );
             }
             Ok(RexJobResult::Prompt(PromptInjectionResult::TargetProcessExited { pid })) => {
@@ -2163,16 +2190,13 @@ impl DaemonState {
                 );
                 let reason =
                     format!("target bound foreground process (pid {pid}) exited back to shell");
-                let _ = self
-                    .service
-                    .fail_clear(clear.clear_id, true, &reason, now_ms);
-                self.send_client_result(
+                self.reject_clear_preflight(
                     client_id,
                     req,
-                    Err(ServiceError::Invalid {
-                        code: "target_unavailable",
-                        message: reason,
-                    }),
+                    clear.clear_id,
+                    "target_unavailable",
+                    reason,
+                    now_ms,
                 );
             }
             Ok(RexJobResult::Prompt(_)) => {
@@ -2274,6 +2298,7 @@ impl DaemonState {
         match result {
             Ok(RexJobResult::Prompt(
                 PromptInjectionResult::HeldInteractiveBlocked { .. }
+                | PromptInjectionResult::HeldTurnActive
                 | PromptInjectionResult::HeldForegroundBusy,
             )) => {
                 let _ = self
@@ -2349,6 +2374,14 @@ impl DaemonState {
                     work,
                     DeliveryOutcome::Queued,
                     Some("interactive_blocked"),
+                    now_ms,
+                );
+            }
+            Ok(RexJobResult::Prompt(PromptInjectionResult::HeldTurnActive)) => {
+                let _ = self.service.commit_renew_inject_result(
+                    work,
+                    DeliveryOutcome::Queued,
+                    Some("turn_active"),
                     now_ms,
                 );
             }
@@ -2775,7 +2808,9 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
             match refresh {
                 crate::rex::watch::Refresh::Inventory => state.request_tick_snapshot(),
                 crate::rex::watch::Refresh::Deliveries => {
-                    state.drain_queued_deliveries(Store::now_ms());
+                    let now_ms = Store::now_ms();
+                    state.dispatch_due_renew_work(now_ms);
+                    state.drain_queued_deliveries(now_ms);
                 }
             }
         }

@@ -246,6 +246,8 @@ pub enum PromptInjectionResult {
         /// Reason the human/TUI is blocked (`permission`, `question`, `auth`), if reported.
         kind: Option<OscBlockedKind>,
     },
+    /// Target block's OSC 7501 root status is `working`; no bytes were written.
+    HeldTurnActive,
     /// Bound shell-hosted agent currently has a child process in the foreground; no bytes written.
     HeldForegroundBusy,
     /// Bound shell-hosted agent process exited (for example back to a shell prompt); no bytes written.
@@ -1078,7 +1080,7 @@ impl RexConnection {
         Ok(PromptInjectionResult::Delivered { evidence })
     }
 
-    /// Submit a backend clear command (`/clear` or `/new`) to a Rex block after interactive-modal check.
+    /// Submit a backend clear command (`/clear` or `/new`) to a Rex block after preflight checks.
     ///
     /// # Errors
     ///
@@ -1090,7 +1092,7 @@ impl RexConnection {
         command: &str,
         expected_foreground_pid: Option<i64>,
     ) -> Result<PromptInjectionResult, RexError> {
-        if let Some(held) = self.check_blocked_modal(session_id, block_id)? {
+        if let Some(held) = self.check_clear_preflight(session_id, block_id)? {
             return Ok(held);
         }
         if let Some(pid) = expected_foreground_pid {
@@ -1113,19 +1115,26 @@ impl RexConnection {
             Some("clear_after_paste_before_response"),
         )?;
         std::thread::sleep(CLEAR_ENTER_DELAY);
-        // A modal can open while the TUI completes the slash command. Once a
-        // paste has landed, a failure here is partial input, never a safe retry.
+        // A modal or new turn can start while the TUI completes the slash command.
+        // Once a paste has landed, a failure here is partial input, never a safe retry.
         let partial = |error: RexError| {
             RexError::Unavailable(format!("clear command pasted, Enter unconfirmed. {error}"))
         };
-        if self
-            .check_blocked_modal(session_id, block_id)
+        match self
+            .check_clear_preflight(session_id, block_id)
             .map_err(partial)?
-            .is_some()
         {
-            return Err(RexError::Unavailable(
-                "clear command pasted, withheld Enter because a modal opened".into(),
-            ));
+            Some(PromptInjectionResult::HeldInteractiveBlocked { .. }) => {
+                return Err(RexError::Unavailable(
+                    "clear command pasted, withheld Enter because a modal opened".into(),
+                ));
+            }
+            Some(PromptInjectionResult::HeldTurnActive) => {
+                return Err(RexError::Unavailable(
+                    "clear command pasted, withheld Enter because a turn became active".into(),
+                ));
+            }
+            Some(_) | None => {}
         }
         self.terminal_input(
             session_id,
@@ -1193,6 +1202,26 @@ impl RexConnection {
             return Ok(Some(PromptInjectionResult::HeldInteractiveBlocked {
                 kind: OscBlockedKind::from_rex(blocked["kind"].as_str()),
             }));
+        }
+        Ok(None)
+    }
+
+    fn check_clear_preflight(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+    ) -> Result<Option<PromptInjectionResult>, RexError> {
+        let status_val = self.block_method(session_id, block_id, "program_status")?;
+        if !status_val["records"].is_array() {
+            return Err(RexError::Malformed("program_status missing records".into()));
+        }
+        if let Some(blocked) = root_records(&status_val).find(|r| r["state"] == "blocked") {
+            return Ok(Some(PromptInjectionResult::HeldInteractiveBlocked {
+                kind: OscBlockedKind::from_rex(blocked["kind"].as_str()),
+            }));
+        }
+        if root_records(&status_val).any(|r| r["state"] == "working") {
+            return Ok(Some(PromptInjectionResult::HeldTurnActive));
         }
         Ok(None)
     }
