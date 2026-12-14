@@ -60,9 +60,7 @@ pub struct DaemonConfig {
     pub rex_socket_path: std::path::PathBuf,
     /// Exact Rex session IDs whose custom-labelled agent terminals may register automatically.
     pub auto_adopt_sessions: Vec<String>,
-    /// Automatically register recognized coding-agent harnesses across non-excluded sessions.
-    pub auto_adopt_known_agents: bool,
-    /// Exact Rex session IDs excluded from `auto_adopt_known_agents`.
+    /// Exact Rex session IDs excluded from automatic known-agent registration.
     pub auto_adopt_excluded_sessions: Vec<String>,
     pub tick_interval: Duration,
     pub observe_timeout: Duration,
@@ -87,7 +85,6 @@ impl DaemonConfig {
             db_path,
             rex_socket_path,
             auto_adopt_sessions: Vec::new(),
-            auto_adopt_known_agents: false,
             auto_adopt_excluded_sessions: Vec::new(),
             tick_interval: Duration::from_millis(100),
             observe_timeout: Duration::from_millis(500),
@@ -117,7 +114,6 @@ impl DaemonConfig {
     pub fn auto_adopt_policy(&self) -> AutoAdoptPolicy {
         AutoAdoptPolicy {
             sessions: self.auto_adopt_sessions.clone(),
-            known_agents: self.auto_adopt_known_agents,
             excluded_sessions: self.auto_adopt_excluded_sessions.clone(),
         }
     }
@@ -1350,7 +1346,6 @@ impl DaemonState {
                 report["rex_socket_path"] = serde_json::json!(path.to_str());
                 report["database_path"] = serde_json::json!(database.to_str());
                 report["auto_adopt_sessions"] = serde_json::json!(policy.sessions);
-                report["auto_adopt_known_agents"] = serde_json::json!(policy.known_agents);
                 report["auto_adopt_excluded_sessions"] =
                     serde_json::json!(policy.excluded_sessions);
             } else if let Some(reason) = error {
@@ -2737,12 +2732,10 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     test_fault::pause("daemon_bound");
 
     let auto_adopt_policy = config.auto_adopt_policy();
-    let mut watch = crate::rex::watch::Watch::start(rex.clone(), auto_adopt_policy.clone());
+    let mut watch = crate::rex::watch::Watch::start(rex.clone(), auto_adopt_policy);
     let exec = RexExec::spawn(rex);
     let mut state = DaemonState::new(service, exec, config);
-    if auto_adopt_policy.is_enabled() {
-        state.request_tick_snapshot();
-    }
+    state.request_tick_snapshot();
     let mut last_tick = Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {

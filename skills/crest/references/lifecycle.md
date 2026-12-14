@@ -143,14 +143,14 @@ for a matching window title. Global caller flags go before the command.
 
 ## Automatic registration
 
-`crest start` always assigns an ID. Two opt-in daemon modes handle agents launched outside `crest start`:
+`crest start` always assigns an ID. Agents launched outside `crest start` are handled automatically:
 
-1. **Known interactive harnesses across sessions:** start `crestd --auto-adopt-known-agents` (and `--exclude-auto-adopt-session SID` for any supervisor-managed session such as Work Pilot). Recognized harnesses (`agy`, `claude`, `codex`, `opencode`, `pi`, `grok`) launched inside ordinary shells or on default `"shell"` labels automatically receive a working-directory alias, update their Rex sidebar label, and bind `bound_foreground_pid` so exiting back to the shell marks the incarnation `lost` and prevents input from landing in the shell prompt.
-2. **Any custom program in a dedicated session:** add `--auto-adopt-session SID` for each exact `session:…` ID from `rex ls` and launch directly with a custom label.
+1. **Known interactive harnesses across sessions (on by default):** recognized harnesses (`agy`, `claude`, `codex`, `opencode`, `pi`, `grok`) launched inside ordinary shells or on default `"shell"` labels automatically receive a working-directory alias, update their Rex sidebar label, and bind `bound_foreground_pid` so exiting back to the shell marks the incarnation `lost` and prevents input from landing in the shell prompt. Use `--exclude-auto-adopt-session SID` to exclude any supervisor-managed session (such as Work Pilot).
+2. **Any custom program in a dedicated session (opt-in):** pass `--auto-adopt-session SID` for each exact `session:…` ID from `rex ls` and launch directly with a custom label.
 
 ```sh
-# Interactive coding agents across sessions, excluding a supervisor session
-crestd --auto-adopt-known-agents --exclude-auto-adopt-session PILOT_SID
+# Default: known coding agents register automatically; optionally exclude a supervisor session
+crestd --exclude-auto-adopt-session PILOT_SID
 
 # Or dedicate a session to arbitrary custom agents
 crestd --auto-adopt-session SID
@@ -161,7 +161,7 @@ crest --rpc-json report --live
 crest who
 ```
 
-Use one daemon per database and select a given session in only one daemon. Both options are off by default.
+Use one daemon per database and select or exclude a given session in only one daemon. Custom-program adoption (`--auto-adopt-session`) is off by default.
 
 For custom programs under `--auto-adopt-session SID` (outside the recognized harness list), a custom block label means “register this program as an agent.” Reserve such labels for agents. The label must be unique across the selected sessions and match `^[a-z][a-z0-9_-]{0,31}$`. Launch the program directly, or in a labelled shell run `exec my-agent` so it replaces the shell. Crest skips ordinary shell prompts and transient child processes. It checks common shells, `$SHELL` and `/etc/shells`. Rex cannot establish the purpose of an arbitrary program. Keep shells and unrelated tools on default labels, especially when using custom shells.
 

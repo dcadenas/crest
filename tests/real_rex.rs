@@ -870,15 +870,7 @@ fn real_rex_auto_adopts_shell_launched_agent_and_blocks_shell_fallback() {
     let rex = RealRexServer::start(dir.path(), rex_bin);
     let (sid, blk) = rex.new_shell_session("scratch");
 
-    let daemon = DaemonProcess::spawn_with_args(
-        dir.path(),
-        &rex.socket_path,
-        50,
-        150,
-        None,
-        None,
-        &["--auto-adopt-known-agents"],
-    );
+    let daemon = DaemonProcess::spawn(dir.path(), &rex.socket_path, 50, 150, None, None);
     daemon.wait_socket_ready();
 
     // Initially a plain shell on default label `"shell"` must not auto-adopt.

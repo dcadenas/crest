@@ -171,13 +171,11 @@ mod tests {
     fn only_lifecycle_edges_trigger_a_rescan() {
         let policy = AutoAdoptPolicy {
             sessions: vec!["agents".into()],
-            known_agents: false,
             excluded_sessions: Vec::new(),
         };
-        let empty = AutoAdoptPolicy::default();
-        let known = AutoAdoptPolicy {
+        let default_policy = AutoAdoptPolicy::default();
+        let excluded = AutoAdoptPolicy {
             sessions: Vec::new(),
-            known_agents: true,
             excluded_sessions: vec!["pilot".into()],
         };
         let check_sid = |sid: &str, kind: &str, name: &str| {
@@ -190,8 +188,8 @@ mod tests {
             };
             (
                 should_refresh(&e, &policy),
-                should_refresh(&e, &empty),
-                should_refresh(&e, &known),
+                should_refresh(&e, &default_policy),
+                should_refresh(&e, &excluded),
             )
         };
         for kind in ["block_created", "block_closed", "session_view_changed"] {
@@ -203,11 +201,11 @@ mod tests {
         );
         assert_eq!(
             check_sid("agents", "block_event", "process_changed"),
-            (true, false, true)
+            (true, true, true)
         );
         assert_eq!(
             check_sid("pilot", "block_event", "process_changed"),
-            (false, false, false)
+            (true, true, false)
         );
         for kind in ["client_connected", "client_disconnected", "client_joined"] {
             assert_eq!(check_sid("agents", kind, ""), (false, false, false));

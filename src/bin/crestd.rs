@@ -78,7 +78,6 @@ fn parse_cli(
                     config.auto_adopt_sessions.push(sid);
                 }
             }
-            "--auto-adopt-known-agents" => config.auto_adopt_known_agents = true,
             "--exclude-auto-adopt-session" => {
                 let sid = parse_session_id(&mut iter, "--exclude-auto-adopt-session")?;
                 if !config.auto_adopt_excluded_sessions.contains(&sid) {
@@ -213,12 +212,12 @@ fn main() -> ExitCode {
         }
         ParsedAction::Help => {
             println!(
-                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--auto-adopt-session SID] [--auto-adopt-known-agents] [--exclude-auto-adopt-session SID] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--ask-orphan-grace-ms MS] [--archive-grace-ms MS] [--clear-settle-ms MS] [--renew-silence-ms MS] [--renew-abandon-ms MS] [--waiter-grace-ms MS] [--migrate-only]\n\n\
+                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--auto-adopt-session SID] [--exclude-auto-adopt-session SID] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--ask-orphan-grace-ms MS] [--archive-grace-ms MS] [--clear-settle-ms MS] [--renew-silence-ms MS] [--renew-abandon-ms MS] [--waiter-grace-ms MS] [--migrate-only]\n\n\
                  Live operations require Rex control API {}. Check with rex api call server.version.\n\
-                 --auto-adopt-session SID          Register new, named agents launched directly in a dedicated Rex session.\n\
-                 --auto-adopt-known-agents         Register known harnesses (agy, claude, codex, opencode, pi, grok) across sessions.\n\
-                 --exclude-auto-adopt-session SID  Exclude an exact session:ID from --auto-adopt-known-agents.\n\
-                 Pass an exact session:ID from rex ls. Repeat session flags as needed. All auto-adoption is off by default.",
+                 Known coding harnesses (agy, claude, codex, opencode, pi, grok) register automatically by default.\n\
+                 --auto-adopt-session SID          Also register new, custom-labelled arbitrary agents in a dedicated Rex session.\n\
+                 --exclude-auto-adopt-session SID  Exclude an exact session:ID from automatic known-agent registration.\n\
+                 Pass an exact session:ID from rex ls. Repeat session flags as needed.",
                 crest::rex::REX_API_REVISION
             );
             return ExitCode::SUCCESS;
@@ -354,7 +353,6 @@ mod tests {
         );
 
         let ParsedAction::Run { config, .. } = parse(&[
-            "--auto-adopt-known-agents",
             "--exclude-auto-adopt-session",
             "session:pilot",
             "--exclude-auto-adopt-session",
@@ -363,7 +361,6 @@ mod tests {
         .expect("parse") else {
             panic!("expected Run");
         };
-        assert!(config.auto_adopt_known_agents);
         assert_eq!(config.auto_adopt_excluded_sessions, ["session:pilot"]);
     }
 }

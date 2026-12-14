@@ -134,15 +134,15 @@ The hook ignores calls outside Rex and subagent conversations. It sends only the
 
 ## Automatically register named terminals & interactive agents
 
-To automatically register agents launched manually inside interactive shells (`agy`, `claude`, `codex`, `opencode`, `pi`, `grok`), enable `--auto-adopt-known-agents` and exclude any supervisor-managed session (such as Work Pilot) with `--exclude-auto-adopt-session SID`:
+Recognized coding-agent harnesses launched manually inside interactive shells (`agy`, `claude`, `codex`, `opencode`, `pi`, `grok`) are registered automatically by default. Exclude any supervisor-managed session (such as Work Pilot) with `--exclude-auto-adopt-session SID`:
 
 ```sh
-crestd --auto-adopt-known-agents --exclude-auto-adopt-session PILOT_SID
+crestd --exclude-auto-adopt-session PILOT_SID
 ```
 
 Shell-hosted known harnesses on default `"shell"` labels receive a unique working-directory alias, get their Rex block label updated, and bind `bound_foreground_pid` so quitting back to the shell marks the incarnation `lost` and blocks input to the shell prompt.
 
-For arbitrary custom programs without a recognized harness name, dedicate a Rex session and pass `--auto-adopt-session SID`. Get the exact session ID from `rex ls` and reserve custom labels for agents. Check `auto_adopt_sessions`, `auto_adopt_known_agents`, and `auto_adopt_excluded_sessions` in `crest --rpc-json report --live`. See the [launch examples and reuse rules](../skills/crest/references/lifecycle.md#automatic-registration).
+For arbitrary custom programs without a recognized harness name, dedicate a Rex session and pass `--auto-adopt-session SID`. Get the exact session ID from `rex ls` and reserve custom labels for agents. Check `auto_adopt_sessions` and `auto_adopt_excluded_sessions` in `crest --rpc-json report --live`. See the [launch examples and reuse rules](../skills/crest/references/lifecycle.md#automatic-registration).
 
 ## Systemd user service (`crestd.service`)
 

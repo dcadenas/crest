@@ -16,19 +16,11 @@ use crate::rex::{BlockObservation, REX_TERMINAL_CREATOR, RexSnapshot, is_shell_p
 pub struct AutoAdoptPolicy {
     /// Exact Rex session IDs allowing custom-labeled direct programs and known harnesses.
     pub sessions: Vec<String>,
-    /// Automatically adopt known coding-agent harnesses across non-excluded sessions.
-    pub known_agents: bool,
-    /// Exact Rex session IDs excluded when `known_agents` is enabled.
+    /// Exact Rex session IDs excluded from automatic known-agent registration.
     pub excluded_sessions: Vec<String>,
 }
 
 impl AutoAdoptPolicy {
-    /// Return whether any automatic registration mode is enabled.
-    #[must_use]
-    pub fn is_enabled(&self) -> bool {
-        !self.sessions.is_empty() || self.known_agents
-    }
-
     /// Return whether `session_id` allows direct custom-labeled non-shell programs.
     #[must_use]
     pub fn allows_direct_custom(&self, session_id: &str) -> bool {
@@ -39,7 +31,7 @@ impl AutoAdoptPolicy {
     #[must_use]
     pub fn allows_known_agents(&self, session_id: &str) -> bool {
         self.allows_direct_custom(session_id)
-            || (self.known_agents && !self.excluded_sessions.iter().any(|id| id == session_id))
+            || !self.excluded_sessions.iter().any(|id| id == session_id)
     }
 }
 
@@ -51,9 +43,6 @@ impl CrestService {
         req: &RpcRequest,
         policy: &AutoAdoptPolicy,
     ) -> bool {
-        if !policy.is_enabled() {
-            return false;
-        }
         // A registered sender can address a just-launched peer before the
         // next periodic observation. Do not refresh a known or retired name.
         let lookup = match req.method.as_str() {
@@ -106,10 +95,6 @@ impl CrestService {
         policy: &AutoAdoptPolicy,
         now_ms: i64,
     ) -> Result<Vec<PreparedAdopt>, ServiceError> {
-        if !policy.is_enabled() {
-            return Ok(Vec::new());
-        }
-
         let mut counts = HashMap::new();
         for block in &snapshot.blocks {
             if !block.exited && policy.allows_known_agents(&block.session_id) {

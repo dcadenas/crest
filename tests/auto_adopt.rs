@@ -529,16 +529,11 @@ fn known_agents_auto_adopt_shell_hosted_harnesses_with_cwd_names_and_exclusions(
         150,
         None,
         None,
-        &[
-            "--auto-adopt-known-agents",
-            "--exclude-auto-adopt-session",
-            pilot,
-        ],
+        &["--exclude-auto-adopt-session", pilot],
     );
     enabled.wait_socket_ready();
 
     let report = crest(&enabled, None, &["report", "--live"]);
-    assert_eq!(report["auto_adopt_known_agents"], true);
     assert_eq!(report["auto_adopt_excluded_sessions"], json!([pilot]));
     assert_eq!(report["agents"].as_array().unwrap().len(), 2, "{report}");
 
@@ -639,14 +634,13 @@ fn shell_hosted_agent_holds_when_child_busy_and_blocks_input_on_shell_fallback()
     // Keep a second direct peer to verify clear/tell behavior from outside.
     terminal(&rex, SCOPE, "block:peer", "peer", direct("codex"));
 
-    let enabled = DaemonProcess::spawn_with_args(
+    let enabled = DaemonProcess::spawn(
         dir.path(),
         &dir.path().join("rex.sock"),
         50,
         150,
         None,
         None,
-        &["--auto-adopt-known-agents"],
     );
     enabled.wait_socket_ready();
     let agent = crest(&enabled, Some("block:agent"), &["whoami"]);
