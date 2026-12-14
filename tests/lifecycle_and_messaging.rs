@@ -1265,19 +1265,19 @@ fn setup_renew_coord_worker(dir: &tempfile::TempDir) -> (FakeRexServer, DaemonPr
 }
 
 fn wait_first_pending_ask_id(daemon: &DaemonProcess, env: &[(&str, &str)]) -> String {
-    wait_until(
-        || {
-            !run_json(daemon, env, &["pending", "--mine"])["obligations"]
-                .as_array()
-                .expect("o")
-                .is_empty()
-        },
-        "prepare ask created",
-    );
-    run_json(daemon, env, &["pending", "--mine"])["obligations"][0]["ask_message_id"]
-        .as_i64()
-        .expect("ask_id")
-        .to_string()
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let pending = run_json(daemon, env, &["pending", "--mine"]);
+        if let Some(ask_id) = pending["obligations"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|ob| ob["ask_message_id"].as_i64())
+        {
+            return ask_id.to_string();
+        }
+        assert!(std::time::Instant::now() < deadline, "prepare ask created");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -1372,7 +1372,7 @@ fn renew_lifecycle_delivery_hold_and_report() {
 }
 
 #[test]
-fn renew_prepare_guards_and_abort_timeout() {
+fn renew_prepare_guards_refuse_alias_and_plain_cancel() {
     let dir = tempdir().expect("tempdir");
     let (rex, daemon, worker) = setup_renew_coord_worker(&dir);
     let coord_env = [
@@ -1402,6 +1402,53 @@ fn renew_prepare_guards_and_abort_timeout() {
 
     let wid = worker["agent_id"].as_i64().expect("wid").to_string();
     let winc = worker["incarnation_id"].as_i64().expect("winc").to_string();
+    let renew = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "renew",
+            "--agent-id",
+            &wid,
+            "--incarnation-id",
+            &winc,
+            "--prepare-prompt",
+            "save",
+            "--prompt",
+            "never inject",
+            "--on-timeout",
+            "abort",
+            "--prepare-timeout",
+            "30s",
+        ],
+    );
+    let renew_id = renew["renew_id"].as_i64().expect("rid").to_string();
+    let prep_id = wait_first_pending_ask_id(&daemon, &worker_env);
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &worker_env,
+        &["cancel", &prep_id, "--reason", "bypass"],
+    );
+    assert!(!ok && err.contains("renew_prepare_ask"), "{err}");
+    let cancelled = run_json(
+        &daemon,
+        &coord_env,
+        &["renew-cancel", &renew_id, "--reason", "guard checked"],
+    );
+    assert_eq!(cancelled["phase"], "aborted");
+    assert!(!rex.pastes("block:worker").iter().any(|p| p == "/clear"));
+}
+
+#[test]
+fn renew_prepare_abort_timeout() {
+    let dir = tempdir().expect("tempdir");
+    let (rex, daemon, worker) = setup_renew_coord_worker(&dir);
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let wid = worker["agent_id"].as_i64().expect("wid").to_string();
+    let winc = worker["incarnation_id"].as_i64().expect("winc").to_string();
+
     let _ = run_json(
         &daemon,
         &coord_env,
@@ -1421,13 +1468,6 @@ fn renew_prepare_guards_and_abort_timeout() {
             "50ms",
         ],
     );
-    let prep_id = wait_first_pending_ask_id(&daemon, &worker_env);
-    let (ok, _, err) = run_crest(
-        &daemon,
-        &worker_env,
-        &["cancel", &prep_id, "--reason", "bypass"],
-    );
-    assert!(!ok && err.contains("renew_prepare_ask"), "{err}");
     wait_until(
         || {
             run_json(&daemon, &[], &["notices"])["notices"]
