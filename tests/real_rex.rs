@@ -899,10 +899,13 @@ fn real_rex_auto_adopts_shell_launched_agent_and_blocks_shell_fallback() {
         "{whoami}"
     );
 
-    // Rex block label was updated so it appears by name in the Rex sidebar.
+    // Rex block and window labels were updated so it appears by name in the Rex sidebar.
     let blocks_raw = rex.rex(&["block", "ls", "--session", &sid, "--json"]);
     let blocks_val: Value = serde_json::from_str(&blocks_raw).unwrap();
     assert_eq!(blocks_val["blocks"][0]["label"], "divine-agents");
+    let windows_raw = rex.rex(&["window", "ls", "--session", &sid, "--json"]);
+    let windows_val: Value = serde_json::from_str(&windows_raw).unwrap();
+    assert_eq!(windows_val["windows"][0]["label"], "divine-agents");
 
     // Delivery reaches the shell-launched agy process.
     let sent = run_json(

@@ -14,7 +14,10 @@ use crate::domain::{
     SubmissionEvidence, TimeoutDisposition,
 };
 use crate::envelope;
-use crate::name::{aligned_live_name, is_default_rex_label, valid_crest_name};
+use crate::name::{
+    aligned_live_name, is_default_rex_label, is_default_rex_window_label, rex_window_label_for_cwd,
+    valid_crest_name,
+};
 use crate::rex::{
     BlockObservation, PromptInjectionResult, RexError, RexSnapshot, SpawnPlacement, TerminalLaunch,
     is_shell_program,
@@ -714,6 +717,15 @@ pub struct CrestService {
     workspace_trust_enabled: bool,
 }
 
+/// Block and single-pane default window label repair emitted by snapshot reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelRepair {
+    pub session_id: String,
+    pub block_id: String,
+    pub block_label: String,
+    pub window_label: String,
+}
+
 impl CrestService {
     pub(crate) fn rex_instance(&self, id: IncarnationId) -> Result<String, RexError> {
         self.store.rex_instance(id)
@@ -924,7 +936,7 @@ impl CrestService {
         }
     }
 
-    /// Reconcile SQLite incarnations against a live Rex snapshot and return `(session, block, label)` repairs.
+    /// Reconcile SQLite incarnations against a live Rex snapshot and return label repairs.
     ///
     /// # Errors
     ///
@@ -933,15 +945,26 @@ impl CrestService {
         &mut self,
         snapshot: &RexSnapshot,
         now_ms: i64,
-    ) -> Result<Vec<(String, String, String)>, ServiceError> {
+    ) -> Result<Vec<LabelRepair>, ServiceError> {
         let live = self.store.reconcile_with_snapshot(snapshot, now_ms)?;
         let mut repairs = Vec::new();
         for rec in live {
             if let (Some(sess), Some(blk)) = (rec.rex_session_id, rec.rex_block_id)
                 && let Some(obs) = snapshot.find_block(&sess, &blk)
-                && is_default_rex_label(&obs.label)
+                && (is_default_rex_label(&obs.label)
+                    || (obs.window_block_count == 1
+                        && obs
+                            .window_label
+                            .as_deref()
+                            .is_some_and(is_default_rex_window_label)))
             {
-                repairs.push((sess, blk, rec.public_name));
+                let window_label = rex_window_label_for_cwd(&rec.home_cwd, &rec.public_name);
+                repairs.push(LabelRepair {
+                    session_id: sess,
+                    block_id: blk,
+                    block_label: rec.public_name,
+                    window_label,
+                });
             }
         }
         Ok(repairs)

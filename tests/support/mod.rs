@@ -22,6 +22,7 @@ pub struct FakeBlock {
     pub cwd: String,
     pub command: Vec<String>,
     pub placement: String,
+    pub window_id: String,
     pub osc_state: String,
     pub osc_kind: Option<String>,
     replies: HashMap<String, Option<Value>>,
@@ -54,6 +55,7 @@ pub struct FakeRexInner {
     pub launches: Vec<Value>,
     pub input_parts: Vec<Value>,
     pub blocks: HashMap<String, FakeBlock>,
+    pub window_labels: HashMap<String, String>,
     pub block_order: Vec<String>,
     pub next_block_seq: u64,
     pub spawn_count: usize,
@@ -132,6 +134,10 @@ impl FakeRexServer {
 
     pub fn add_block(&self, session_id: &str, block_id: &str, label: &str, cwd: &str) {
         let mut g = self.inner.lock().expect("lock");
+        let window_id = format!("window:{block_id}");
+        g.window_labels
+            .entry(window_id.clone())
+            .or_insert_with(|| "Window 1".into());
         g.block_order.push(block_id.to_string());
         g.blocks.insert(
             block_id.to_string(),
@@ -142,6 +148,7 @@ impl FakeRexServer {
                 cwd: cwd.to_string(),
                 command: vec!["bash".into()],
                 placement: "placed".into(),
+                window_id,
                 osc_state: "idle".into(),
                 osc_kind: None,
                 replies: HashMap::new(),
@@ -152,6 +159,30 @@ impl FakeRexServer {
                 delay_ms: 0,
             },
         );
+    }
+
+    pub fn window_label(&self, window_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("lock")
+            .window_labels
+            .get(window_id)
+            .cloned()
+    }
+
+    pub fn set_window_label(&self, window_id: &str, label: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .window_labels
+            .insert(window_id.to_string(), label.to_string());
+    }
+
+    pub fn set_block_window(&self, block_id: &str, window_id: &str) {
+        let mut g = self.inner.lock().expect("lock");
+        if let Some(blk) = g.blocks.get_mut(block_id) {
+            blk.window_id = window_id.to_string();
+        }
     }
 
     pub fn divert_launch(&self) {
@@ -470,32 +501,8 @@ fn dispatch_rex_method(
                 .collect();
             DispatchOutcome::ok(json!({ "sessions": sessions }))
         }
-        "session.list_blocks" => {
-            let sess = payload["session_id"].as_str().unwrap_or_default();
-            let mut g = inner.lock().expect("lock");
-            let blocks: Vec<Value> = g
-                .block_order
-                .iter()
-                .filter_map(|id| g.blocks.get(id))
-                .filter(|b| b.session_id == sess)
-                .map(|b| {
-                    json!({
-                        "block_id": b.block_id,
-                        "label": b.label,
-                        "creator_name": "com.superlogical.terminal",
-                        "flavor": "com.superlogical.terminal.shell",
-                        "placement": b.placement,
-                        "window_id": "window:1",
-                    })
-                })
-                .collect();
-            let pause = g.pauses.remove("list");
-            drop(g);
-            if let Some(pause) = pause {
-                pause.wait();
-            }
-            DispatchOutcome::ok(json!({ "blocks": blocks }))
-        }
+        "session.list_blocks" => handle_list_blocks(payload, inner),
+        "session.view" => handle_session_view(payload, inner),
         "session.new_split" | "session.new_window" | "session.new_block" => {
             let pause = inner.lock().unwrap().pauses.remove("spawn");
             if let Some(pause) = pause {
@@ -514,6 +521,16 @@ fn dispatch_rex_method(
                 DispatchOutcome::err("not_found", 404, format!("no block {blk}"))
             }
         }
+        "session.set_window_label" => {
+            let wid = payload["window_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let label = payload["label"].as_str().unwrap_or_default().to_string();
+            let mut g = inner.lock().expect("lock");
+            g.window_labels.insert(wid, label);
+            DispatchOutcome::ok(json!({ "revision": 2 }))
+        }
         "block.close" => {
             let blk = payload["block_id"].as_str().unwrap_or_default().to_string();
             let mut g = inner.lock().expect("lock");
@@ -528,6 +545,76 @@ fn dispatch_rex_method(
         "block.method" => handle_block_method(payload, inner),
         other => DispatchOutcome::err("not_found", 404, format!("unknown method {other}")),
     }
+}
+
+fn handle_list_blocks(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> DispatchOutcome {
+    let sess = payload["session_id"].as_str().unwrap_or_default();
+    let mut g = inner.lock().expect("lock");
+    let blocks: Vec<Value> = g
+        .block_order
+        .iter()
+        .filter_map(|id| g.blocks.get(id))
+        .filter(|b| b.session_id == sess)
+        .map(|b| {
+            json!({
+                "block_id": b.block_id,
+                "label": b.label,
+                "creator_name": "com.superlogical.terminal",
+                "flavor": "com.superlogical.terminal.shell",
+                "placement": b.placement,
+                "window_id": if b.placement == "placed" {
+                    Value::String(b.window_id.clone())
+                } else {
+                    Value::Null
+                },
+            })
+        })
+        .collect();
+    let pause = g.pauses.remove("list");
+    drop(g);
+    if let Some(pause) = pause {
+        pause.wait();
+    }
+    DispatchOutcome::ok(json!({ "blocks": blocks }))
+}
+
+fn handle_session_view(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> DispatchOutcome {
+    let sess = payload["session_id"].as_str().unwrap_or_default();
+    let g = inner.lock().expect("lock");
+    let mut win_order: Vec<String> = Vec::new();
+    let mut win_blocks: HashMap<String, Vec<Value>> = HashMap::new();
+    for id in &g.block_order {
+        let Some(b) = g.blocks.get(id) else {
+            continue;
+        };
+        if b.session_id != sess || b.placement != "placed" {
+            continue;
+        }
+        if !win_blocks.contains_key(&b.window_id) {
+            win_order.push(b.window_id.clone());
+        }
+        win_blocks
+            .entry(b.window_id.clone())
+            .or_default()
+            .push(json!({ "block_id": b.block_id }));
+    }
+    let windows: Vec<Value> = win_order
+        .into_iter()
+        .map(|wid| {
+            let lbl = g
+                .window_labels
+                .get(&wid)
+                .cloned()
+                .unwrap_or_else(|| "Window 1".into());
+            let blocks = win_blocks.remove(&wid).unwrap_or_default();
+            json!({
+                "window_id": wid,
+                "label": lbl,
+                "layers": [{ "blocks": blocks }],
+            })
+        })
+        .collect();
+    DispatchOutcome::ok(json!({ "session_id": sess, "windows": windows }))
 }
 
 fn handle_spawn_block(
@@ -579,6 +666,19 @@ fn handle_spawn_block(
         sess
     };
     let spawn_osc_state = g.spawn_osc_state.clone().unwrap_or_else(|| "idle".into());
+    let window_id = payload
+        .get("window_id")
+        .and_then(Value::as_str)
+        .map_or_else(|| format!("window:{block_id}"), ToString::to_string);
+    if placement == "placed" {
+        let initial_win_label = payload
+            .get("window_label")
+            .and_then(Value::as_str)
+            .map_or_else(|| "Window 1".into(), ToString::to_string);
+        g.window_labels
+            .entry(window_id.clone())
+            .or_insert(initial_win_label);
+    }
     g.block_order.push(block_id.clone());
     g.blocks.insert(
         block_id.clone(),
@@ -589,6 +689,7 @@ fn handle_spawn_block(
             cwd,
             command,
             placement: placement.into(),
+            window_id,
             osc_state: spawn_osc_state,
             osc_kind: None,
             replies: HashMap::new(),

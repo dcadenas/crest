@@ -91,6 +91,7 @@ Public aliases **MUST** satisfy `^[a-z][a-z0-9_-]{0,31}$` (lowercase ASCII start
 3. A `Ready` seat's Rex block label **MUST** project Crest's public alias:
    - If the live Rex block label is empty or Rex's default label (`shell`, `sh`, `bash`, `zsh`, `fish`, `Terminal`, or `Block <hex>`), Crest **MUST** repair it via `session.set_block_label`.
    - If the live Rex block label is a different non-default string, Crest **MUST** fail closed rather than overwriting user/external ownership.
+   - Whenever Crest projects a public alias onto a block (during launch-free adoption, automatic registration, or label repair) that is the sole block in its Rex window and that window still carries a default Rex label (`""` or `"Window ..."`), Crest sets the window label via `session.set_window_label` to the Git repository name (resolving linked worktrees to the main repo name), falling back to the directory name and then the public alias, leaving multi-pane and custom-labeled windows untouched.
 4. Starting or adopting an existing logical agent's public alias when no live `Ready`/`Starting` incarnation holds it:
    - If the requested `home_cwd` matches the logical agent's recorded `home_cwd` (and `--logical-id` matches if supplied), Crest **MUST** continue that `AgentId` with a new `IncarnationId`, preserving its open obligations.
    - If `home_cwd` differs, Crest **MUST** refuse with an explicit conflict error.

@@ -19,6 +19,7 @@ use crate::domain::{
     AgentId, ClearId, ClearState, DeliveryId, DeliveryOutcome, IncarnationId, LeaseId, MessageId,
     OperationId, OscState,
 };
+use crate::name::rex_window_label_for_cwd;
 use crate::rex::{PromptInjectionResult, RexClient, RexError, RexSnapshot};
 use crate::rex_exec::{RexEvent, RexExec, RexJob, RexJobResult};
 use crate::service::{
@@ -756,6 +757,7 @@ impl DaemonState {
                 let block_id = prepared.rex_block_id.clone();
                 let label = prepared.new_name.clone();
                 let instance = self.service.rex_instance(prepared.incarnation_id);
+                let window_label = Some(label.clone());
                 self.pending_jobs.insert(
                     job_id,
                     PendingJob::RenameLabel {
@@ -770,6 +772,7 @@ impl DaemonState {
                         session_id,
                         block_id,
                         label,
+                        window_label,
                         with_faults: true,
                     },
                     instance,
@@ -948,16 +951,17 @@ impl DaemonState {
             .map_err(|error| {
                 RexError::Unavailable(format!("could not reconcile snapshot: {error}"))
             })?;
-        for (session_id, block_id, label) in repairs {
+        for repair in repairs {
             let job_id = self.alloc_job_id();
             self.pending_jobs
                 .insert(job_id, PendingJob::BackgroundLabelRepair);
             self.exec.submit_bound(
                 RexJob::SetBlockLabel {
                     job_id,
-                    session_id,
-                    block_id,
-                    label,
+                    session_id: repair.session_id,
+                    block_id: repair.block_id,
+                    label: repair.block_label,
+                    window_label: Some(repair.window_label),
                     with_faults: false,
                 },
                 Ok(snapshot.instance_id.clone()),
@@ -1362,6 +1366,7 @@ impl DaemonState {
                 session_id,
                 block_id,
                 public_name,
+                home_cwd,
                 ..
             } = item
             else {
@@ -1370,6 +1375,7 @@ impl DaemonState {
             self.in_flight_auto_adopt_labels += 1;
             let job_id = self.alloc_job_id();
             let instance = self.service.rex_instance(launch.incarnation_id);
+            let window_label = Some(rex_window_label_for_cwd(&home_cwd, &public_name));
             self.pending_jobs.insert(
                 job_id,
                 PendingJob::AutoAdoptLabel {
@@ -1383,6 +1389,7 @@ impl DaemonState {
                     session_id,
                     block_id,
                     label: public_name,
+                    window_label,
                     with_faults: false,
                 },
                 instance,
@@ -1487,6 +1494,7 @@ impl DaemonState {
                         backend_kind,
                     }) => {
                         let job_id = self.alloc_job_id();
+                        let window_label = Some(rex_window_label_for_cwd(&home_cwd, &public_name));
                         self.pending_jobs.insert(
                             job_id,
                             PendingJob::AdoptLabel {
@@ -1506,6 +1514,7 @@ impl DaemonState {
                                 session_id,
                                 block_id,
                                 label: public_name,
+                                window_label,
                                 with_faults: false,
                             },
                             self.service.rex_instance(launch.incarnation_id),

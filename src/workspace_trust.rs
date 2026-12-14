@@ -203,7 +203,7 @@ fn codex_launch_args(variants: &[String], trimmed: &str, backend_args: &[String]
 
 /// Codex resolves a linked checkout to the main repository. A gitdir
 /// string in a checkout alone must never extend trust to another path.
-fn linked_main_checkout(root: &Path) -> Option<PathBuf> {
+pub(crate) fn linked_main_checkout(root: &Path) -> Option<PathBuf> {
     fn pointer(path: &Path, prefix: &str) -> Option<PathBuf> {
         let stat = fs::symlink_metadata(path).ok()?;
         if !stat.is_file() || stat.len() > 8192 {

@@ -27,6 +27,7 @@ pub enum RexJob {
         session_id: String,
         block_id: String,
         label: String,
+        window_label: Option<String>,
         with_faults: bool,
     },
     /// Close a Rex block via `block.close`.
@@ -334,10 +335,17 @@ fn execute_job(client: &RexClient, work: Work) -> Result<RexJobResult, RexError>
             session_id,
             block_id,
             label,
+            window_label,
             with_faults,
             ..
         } => {
-            conn.set_block_label_with_faults(&session_id, &block_id, &label, with_faults)?;
+            conn.set_block_label_with_faults(
+                &session_id,
+                &block_id,
+                &label,
+                window_label.as_deref(),
+                with_faults,
+            )?;
             Ok(RexJobResult::Unit)
         }
         RexJob::CloseBlock {

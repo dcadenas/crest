@@ -1,6 +1,6 @@
 //! Typed synchronous client for Rex's `rex.control.v1` (API revision 37) WebSocket protocol.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use tungstenite::protocol::Message;
 use tungstenite::{Error as WsError, WebSocket};
 
 use crate::domain::{OscBlockedKind, OscState, SplitDirection, SplitSide, SubmissionEvidence};
+use crate::name::is_default_rex_window_label;
 use crate::test_fault;
 
 pub(crate) mod watch;
@@ -129,6 +130,12 @@ pub struct BlockObservation {
     /// Owning window ID when placed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<String>,
+    /// Current label of the owning Rex window when placed and known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_label: Option<String>,
+    /// Number of blocks currently placed in the owning Rex window (0 if unknown or detached).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub window_block_count: usize,
     /// Normalized working directory reported by `process` or `pwd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -158,6 +165,11 @@ impl BlockObservation {
         (self.foreground_pid == Some(pid) && !is_shell_program(self.foreground_name.as_deref()))
             || self.ancestor_pids.contains(&pid)
     }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Return whether `program` is absent, a system login/daemon stub, or a known shell.
@@ -569,56 +581,18 @@ impl RexConnection {
                     .ok_or_else(|| {
                         RexError::Malformed("session.list_blocks missing blocks".into())
                     })?;
+                let window_meta = if block_arr.is_empty() {
+                    HashMap::new()
+                } else {
+                    self.read_session_windows(&session_id)?
+                };
                 for block_val in block_arr {
-                    let block_id = block_val
-                        .get("block_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| RexError::Malformed("block missing block_id".into()))?;
-                    if !seen.insert(block_id.to_string()) {
-                        return Err(RexError::Malformed(
-                            "Rex block appeared twice during snapshot".into(),
-                        ));
-                    }
-                    let creator_name = block_val
-                        .get("creator_name")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| RexError::Malformed("block missing creator".into()))?
-                        .to_string();
-                    let block_label = block_val
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let placement = block_val
-                        .get("placement")
-                        .and_then(Value::as_str)
-                        .unwrap_or("placed")
-                        .to_string();
-                    let window_id = block_val
-                        .get("window_id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string);
-
-                    let mut obs = BlockObservation {
-                        session_id: session_id.clone(),
-                        block_id: block_id.to_string(),
-                        label: block_label,
-                        creator_name: creator_name.clone(),
-                        placement,
-                        window_id,
-                        cwd: None,
-                        child_pid: None,
-                        foreground_pid: None,
-                        foreground_name: None,
-                        ancestor_pids: Vec::new(),
-                        exited: false,
-                        osc_status: None,
-                    };
-
-                    if creator_name == REX_TERMINAL_CREATOR {
-                        self.populate_terminal_details(&mut obs)?;
-                    }
+                    let obs = self.read_block_observation(
+                        &session_id,
+                        block_val,
+                        &window_meta,
+                        &mut seen,
+                    )?;
                     blocks.push(obs);
                 }
             }
@@ -632,6 +606,71 @@ impl RexConnection {
             sessions,
             blocks,
         })
+    }
+
+    fn read_block_observation(
+        &mut self,
+        session_id: &str,
+        block_val: &Value,
+        window_meta: &HashMap<String, (String, usize)>,
+        seen: &mut HashSet<String>,
+    ) -> Result<BlockObservation, RexError> {
+        let block_id = block_val
+            .get("block_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RexError::Malformed("block missing block_id".into()))?;
+        if !seen.insert(block_id.to_string()) {
+            return Err(RexError::Malformed(
+                "Rex block appeared twice during snapshot".into(),
+            ));
+        }
+        let creator_name = block_val
+            .get("creator_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RexError::Malformed("block missing creator".into()))?
+            .to_string();
+        let block_label = block_val
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let placement = block_val
+            .get("placement")
+            .and_then(Value::as_str)
+            .unwrap_or("placed")
+            .to_string();
+        let window_id = block_val
+            .get("window_id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let (window_label, window_block_count) = window_id
+            .as_deref()
+            .and_then(|wid| window_meta.get(wid))
+            .map_or((None, 0), |(lbl, cnt)| (Some(lbl.clone()), *cnt));
+
+        let mut obs = BlockObservation {
+            session_id: session_id.to_string(),
+            block_id: block_id.to_string(),
+            label: block_label,
+            creator_name: creator_name.clone(),
+            placement,
+            window_id,
+            window_label,
+            window_block_count,
+            cwd: None,
+            child_pid: None,
+            foreground_pid: None,
+            foreground_name: None,
+            ancestor_pids: Vec::new(),
+            exited: false,
+            osc_status: None,
+        };
+
+        if creator_name == REX_TERMINAL_CREATOR {
+            self.populate_terminal_details(&mut obs)?;
+        }
+        Ok(obs)
     }
 
     fn populate_terminal_details(&mut self, obs: &mut BlockObservation) -> Result<(), RexError> {
@@ -831,10 +870,11 @@ impl RexConnection {
         block_id: &str,
         label: &str,
     ) -> Result<(), RexError> {
-        self.set_block_label_with_faults(session_id, block_id, label, false)
+        self.set_block_label_with_faults(session_id, block_id, label, Some(label), false)
     }
 
-    /// Update a block's display label in Rex, optionally enabling rename fault points.
+    /// Update a block's display label in Rex, optionally enabling rename fault points
+    /// and syncing a single-pane default Rex window label.
     ///
     /// # Errors
     ///
@@ -844,6 +884,7 @@ impl RexConnection {
         session_id: &str,
         block_id: &str,
         label: &str,
+        window_label: Option<&str>,
         with_faults: bool,
     ) -> Result<(), RexError> {
         if with_faults {
@@ -859,7 +900,55 @@ impl RexConnection {
             }),
             after_fault,
         )?;
+        if let Some(win_label) = window_label {
+            self.sync_single_pane_default_window_label(session_id, block_id, win_label);
+        }
         Ok(())
+    }
+
+    fn read_session_windows(
+        &mut self,
+        session_id: &str,
+    ) -> Result<HashMap<String, (String, usize)>, RexError> {
+        match self.request("session.view", &json!({ "session_id": session_id })) {
+            Ok(view) => Ok(parse_session_windows(&view)),
+            Err(RexError::Rejected { .. }) => Ok(HashMap::new()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn sync_single_pane_default_window_label(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        label: &str,
+    ) {
+        let Ok(view) = self.request("session.view", &json!({ "session_id": session_id })) else {
+            return;
+        };
+        let Some(windows) = view.get("windows").and_then(Value::as_array) else {
+            return;
+        };
+        for win in windows {
+            let Some((window_id, current_label, block_ids)) = parse_window_entry(win) else {
+                continue;
+            };
+            if block_ids.len() == 1
+                && block_ids[0] == block_id
+                && current_label != label
+                && is_default_rex_window_label(current_label)
+            {
+                let _ = self.request(
+                    "session.set_window_label",
+                    &json!({
+                        "session_id": session_id,
+                        "window_id": window_id,
+                        "label": label,
+                    }),
+                );
+                return;
+            }
+        }
     }
 
     /// Run in the same FIFO block lane as the close, immediately before the write.
@@ -1330,6 +1419,34 @@ fn build_spawn_request(
             }
         }
     }
+}
+
+fn parse_window_entry(win: &Value) -> Option<(&str, &str, Vec<&str>)> {
+    let window_id = win.get("window_id").and_then(Value::as_str)?;
+    let label = win.get("label").and_then(Value::as_str).unwrap_or("");
+    let block_ids = win
+        .get("layers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|layer| layer.get("blocks").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|blk| blk.get("block_id").and_then(Value::as_str))
+        .collect();
+    Some((window_id, label, block_ids))
+}
+
+fn parse_session_windows(view: &Value) -> HashMap<String, (String, usize)> {
+    let mut map = HashMap::new();
+    let Some(windows) = view.get("windows").and_then(Value::as_array) else {
+        return map;
+    };
+    for win in windows {
+        if let Some((window_id, label, block_ids)) = parse_window_entry(win) {
+            map.insert(window_id.to_string(), (label.to_string(), block_ids.len()));
+        }
+    }
+    map
 }
 
 fn parse_event_frame(val: &Value) -> Option<RexEvent> {

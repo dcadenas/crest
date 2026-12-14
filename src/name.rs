@@ -109,6 +109,53 @@ pub fn is_default_rex_label(label: &str) -> bool {
         || trimmed.starts_with("Block ")
 }
 
+/// Return whether a Rex window label is empty or a Rex auto-generated default (`Window <hex>`).
+#[must_use]
+pub fn is_default_rex_window_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    trimmed.is_empty() || trimmed.starts_with("Window ")
+}
+
+/// Derive a human-friendly Rex window label from `cwd`: Git repository name
+/// (resolving linked worktrees to the main checkout), otherwise the directory
+/// name, falling back to `fallback`.
+#[must_use]
+pub fn rex_window_label_for_cwd(cwd: &str, fallback: &str) -> String {
+    let path = Path::new(cwd);
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let repo_root = resolved.ancestors().find_map(|ancestor| {
+        let dot_git = ancestor.join(".git");
+        if dot_git.is_dir() {
+            Some(ancestor.to_path_buf())
+        } else if dot_git.is_file() {
+            Some(
+                crate::workspace_trust::linked_main_checkout(ancestor)
+                    .unwrap_or_else(|| ancestor.to_path_buf()),
+            )
+        } else {
+            None
+        }
+    });
+    let raw_name = repo_root
+        .as_deref()
+        .and_then(Path::file_name)
+        .or_else(|| path.file_name())
+        .and_then(|name| name.to_str());
+    if let Some(raw) = raw_name {
+        let clean: String = raw
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(128)
+            .collect();
+        let clean = clean.trim();
+        if !clean.is_empty() && !is_default_rex_window_label(clean) {
+            return clean.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
 fn short_block_token(block_id: &str) -> String {
     let stripped = block_id.strip_prefix("block:").unwrap_or(block_id);
     let alnum: String = stripped
@@ -188,5 +235,58 @@ mod tests {
         assert!(is_default_rex_label("bash"));
         assert!(is_default_rex_label("Block 89abcdef"));
         assert!(!is_default_rex_label("reviewer"));
+
+        assert!(is_default_rex_window_label(""));
+        assert!(is_default_rex_window_label("Window 732f5fef"));
+        assert!(!is_default_rex_window_label("divine-agents"));
+        assert!(!is_default_rex_window_label("Window"));
+    }
+
+    #[test]
+    fn derives_window_label_from_git_repo_worktree_or_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let main_repo = tmp.path().join("MyRepo");
+        let nested = main_repo.join("packages").join("web");
+        std::fs::create_dir_all(main_repo.join(".git").join("worktrees").join("wt1")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let worktree = tmp.path().join("wt1-checkout");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let wt_meta = main_repo.join(".git").join("worktrees").join("wt1");
+        let main_git = std::fs::canonicalize(main_repo.join(".git")).unwrap();
+        let wt_meta_canon = std::fs::canonicalize(&wt_meta).unwrap();
+        let worktree_git = std::fs::canonicalize(&worktree).unwrap().join(".git");
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", wt_meta_canon.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            wt_meta.join("commondir"),
+            format!("{}\n", main_git.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            wt_meta.join("gitdir"),
+            format!("{}\n", worktree_git.display()),
+        )
+        .unwrap();
+
+        let plain_dir = tmp.path().join("scratch-notes");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+
+        assert_eq!(
+            rex_window_label_for_cwd(nested.to_str().unwrap(), "web"),
+            "MyRepo"
+        );
+        assert_eq!(
+            rex_window_label_for_cwd(worktree.to_str().unwrap(), "wt1-checkout"),
+            "MyRepo"
+        );
+        assert_eq!(
+            rex_window_label_for_cwd(plain_dir.to_str().unwrap(), "scratch-notes"),
+            "scratch-notes"
+        );
+        assert_eq!(rex_window_label_for_cwd("/", "fallback"), "fallback");
     }
 }

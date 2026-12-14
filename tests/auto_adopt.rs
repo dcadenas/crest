@@ -472,6 +472,7 @@ fn known_agents_auto_adopt_shell_hosted_harnesses_with_cwd_names_and_exclusions(
         "shell",
         "/Users/daniel/code/divine-agents",
     );
+    rex.set_window_label("window:block:agy2", "My Workspace");
     rex.set_reply(
         "block:agy2",
         "process",
@@ -522,6 +523,23 @@ fn known_agents_auto_adopt_shell_hosted_harnesses_with_cwd_names_and_exclusions(
     );
     rex.set_reply("block:pilot", "program_status", Some(json!({"records":[]})));
 
+    // 5. Subdirectory inside a git repo uses dir name for Crest alias and repo name for Rex window label.
+    let repo_sub = dir.path().join("cool-repo").join("packages").join("web");
+    std::fs::create_dir_all(dir.path().join("cool-repo").join(".git")).unwrap();
+    std::fs::create_dir_all(&repo_sub).unwrap();
+    let repo_sub_str = repo_sub.to_str().unwrap();
+    rex.add_block(scratch, "block:repo_sub", "shell", repo_sub_str);
+    rex.set_reply(
+        "block:repo_sub",
+        "process",
+        Some(shell_hosted_agent(65393, "agy", repo_sub_str, None)),
+    );
+    rex.set_reply(
+        "block:repo_sub",
+        "program_status",
+        Some(json!({"records":[{"app":"antigravity","state":"idle"}]})),
+    );
+
     let enabled = DaemonProcess::spawn_with_args(
         dir.path(),
         &dir.path().join("rex.sock"),
@@ -535,7 +553,7 @@ fn known_agents_auto_adopt_shell_hosted_harnesses_with_cwd_names_and_exclusions(
 
     let report = crest(&enabled, None, &["report", "--live"]);
     assert_eq!(report["auto_adopt_excluded_sessions"], json!([pilot]));
-    assert_eq!(report["agents"].as_array().unwrap().len(), 2, "{report}");
+    assert_eq!(report["agents"].as_array().unwrap().len(), 3, "{report}");
 
     let first = crest(&enabled, Some("block:agy1"), &["whoami"]);
     assert_eq!(first["public_name"], "divine-agents");
@@ -545,12 +563,28 @@ fn known_agents_auto_adopt_shell_hosted_harnesses_with_cwd_names_and_exclusions(
         rex.block_label("block:agy1").as_deref(),
         Some("divine-agents")
     );
+    assert_eq!(
+        rex.window_label("window:block:agy1").as_deref(),
+        Some("divine-agents")
+    );
 
     let second = crest(&enabled, Some("block:agy2"), &["whoami"]);
     assert_eq!(second["public_name"], "divine-agents-bagy2");
     assert_eq!(
         rex.block_label("block:agy2").as_deref(),
         Some("divine-agents-bagy2")
+    );
+    assert_eq!(
+        rex.window_label("window:block:agy2").as_deref(),
+        Some("My Workspace")
+    );
+
+    let third = crest(&enabled, Some("block:repo_sub"), &["whoami"]);
+    assert_eq!(third["public_name"], "web");
+    assert_eq!(rex.block_label("block:repo_sub").as_deref(), Some("web"));
+    assert_eq!(
+        rex.window_label("window:block:repo_sub").as_deref(),
+        Some("cool-repo")
     );
 
     // Turn-1 agy PreInvocation hook binds native_session_id immediately.
