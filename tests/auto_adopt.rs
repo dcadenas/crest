@@ -768,3 +768,114 @@ fn shell_hosted_agent_holds_when_child_busy_and_blocks_input_on_shell_fallback()
     let after2 = crest(&enabled, None, &["who", "app2", "--all"]);
     assert_eq!(after2["agents"][0]["incarnation_state"], "lost");
 }
+
+#[test]
+fn shell_hosted_agent_readopts_on_same_seat_and_dir_only() {
+    let dir = tempdir().unwrap();
+    let rex = FakeRexServer::start(&dir.path().join("rex.sock"));
+    rex.add_session(SCOPE, "scratch");
+    rex.add_block(SCOPE, "block:agent", "shell", "/work/app");
+    rex.set_reply(
+        "block:agent",
+        "process",
+        Some(shell_hosted_agent(500, "agy", "/work/app", None)),
+    );
+    rex.set_reply(
+        "block:agent",
+        "program_status",
+        Some(json!({"records":[{"app":"antigravity","state":"idle"}]})),
+    );
+
+    let enabled = DaemonProcess::spawn(
+        dir.path(),
+        &dir.path().join("rex.sock"),
+        50,
+        150,
+        None,
+        None,
+    );
+    enabled.wait_socket_ready();
+    let first = crest(&enabled, Some("block:agent"), &["whoami"]);
+    assert_eq!(first["public_name"], "app");
+    assert_eq!(first["bound_foreground_pid"], 500);
+
+    // 1. Quit back to fish -> incarnation becomes lost.
+    rex.set_reply(
+        "block:agent",
+        "process",
+        Some(json!({
+            "child": {"pid": 100, "name": "login"},
+            "foreground": {"pid": 101, "name": "fish", "cwd": "/work/app"},
+            "ancestors": [{"pid": 100, "name": "login"}],
+            "last_exit": null
+        })),
+    );
+    let lost = crest(&enabled, None, &["who", "app", "--all"]);
+    assert_eq!(lost["agents"][0]["incarnation_state"], "lost");
+
+    // 2. Re-launch agy in the SAME seat and SAME directory -> automatically continues agent_id
+    //    with a new incarnation_id and repairs a default window label.
+    rex.set_window_label("window:block:agent", "Window 1");
+    rex.set_reply(
+        "block:agent",
+        "process",
+        Some(shell_hosted_agent(600, "agy", "/work/app", None)),
+    );
+    let second = crest(&enabled, Some("block:agent"), &["whoami"]);
+    assert_eq!(second["agent_id"], first["agent_id"]);
+    assert_ne!(second["incarnation_id"], first["incarnation_id"]);
+    assert_eq!(second["public_name"], "app");
+    assert_eq!(second["bound_foreground_pid"], 600);
+    let win_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < win_deadline
+        && rex.window_label("window:block:agent").as_deref() != Some("app")
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        rex.window_label("window:block:agent").as_deref(),
+        Some("app")
+    );
+
+    // 3. Exit again, cd to a DIFFERENT directory and launch agy -> must NOT auto-readopt.
+    rex.set_reply(
+        "block:agent",
+        "process",
+        Some(json!({
+            "child": {"pid": 100, "name": "login"},
+            "foreground": {"pid": 101, "name": "fish", "cwd": "/work/other"},
+            "ancestors": [{"pid": 100, "name": "login"}],
+            "last_exit": null
+        })),
+    );
+    assert_eq!(
+        crest(&enabled, None, &["who", "app", "--all"])["agents"][0]["incarnation_state"],
+        "lost"
+    );
+    rex.set_reply(
+        "block:agent",
+        "process",
+        Some(shell_hosted_agent(700, "agy", "/work/other", None)),
+    );
+    assert!(!run_crest(&enabled, &[("REX_BLOCK", "block:agent")], &["whoami"]).0);
+    assert_eq!(
+        crest(&enabled, None, &["who", "app", "--all"])["agents"][0]["incarnation_state"],
+        "lost"
+    );
+
+    // 4. Explicit `crest retire` must never be automatically reversed on relaunch.
+    rex.set_reply(
+        "block:agent",
+        "process",
+        Some(shell_hosted_agent(800, "agy", "/work/app", None)),
+    );
+    let third = crest(&enabled, Some("block:agent"), &["whoami"]);
+    assert_eq!(third["bound_foreground_pid"], 800);
+    crest(&enabled, None, &["retire", "app"]);
+    rex.set_reply(
+        "block:agent",
+        "process",
+        Some(shell_hosted_agent(900, "agy", "/work/app", None)),
+    );
+    assert_eq!(crest(&enabled, None, &["who"])["agents"], json!([]));
+}

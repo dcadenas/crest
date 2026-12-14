@@ -972,4 +972,46 @@ fn real_rex_auto_adopts_shell_launched_agent_and_blocks_shell_fallback() {
         ],
     );
     assert!(!ok_followup, "subsequent tell must reject lost target");
+
+    // Re-launch agy inside the same shell block and same directory: Crest automatically
+    // continues the logical agent with a new incarnation_id and new bound_foreground_pid.
+    rex.send_line(&sid, &blk, &launch_cmd);
+    let re_deadline = Instant::now() + Duration::from_secs(5);
+    let mut readopted = Value::Null;
+    while Instant::now() < re_deadline {
+        let (ok, out, _) = run_crest(&daemon, &[("REX_BLOCK", &blk)], &["whoami"]);
+        if ok {
+            readopted = serde_json::from_str(&out).unwrap();
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(readopted["agent_id"], whoami["agent_id"], "{readopted}");
+    assert_ne!(
+        readopted["incarnation_id"], whoami["incarnation_id"],
+        "{readopted}"
+    );
+    assert_ne!(
+        readopted["bound_foreground_pid"], whoami["bound_foreground_pid"],
+        "{readopted}"
+    );
+    let resent = run_json(
+        &daemon,
+        &[],
+        &[
+            "tell",
+            "divine-agents",
+            "--from-operator",
+            "--body",
+            "hello relaunched agy",
+        ],
+    );
+    assert_eq!(resent["outcome"], "accepted");
+    let recap_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < recap_deadline
+        && !rex.capture(&sid, &blk).contains("hello relaunched agy")
+    {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(rex.capture(&sid, &blk).contains("hello relaunched agy"));
 }

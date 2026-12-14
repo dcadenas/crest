@@ -952,6 +952,177 @@ impl Store {
         )?)
     }
 
+    /// Return whether a Rex block ID is eligible for initial auto-adoption or shell-hosted re-adoption.
+    pub(crate) fn block_may_auto_adopt(&self, block_id: &str) -> Result<bool, StoreError> {
+        if self.block_unclaimed(block_id)? {
+            return Ok(true);
+        }
+        let has_active_or_unknown: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM incarnations
+                WHERE rex_block_id = ?1
+                  AND state IN ('starting', 'ready', 'retiring', 'unknown')
+            )",
+            params![block_id],
+            |r| r.get(0),
+        )?;
+        if has_active_or_unknown {
+            return Ok(false);
+        }
+        let latest: Option<(IncarnationState, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT state, bound_foreground_pid FROM incarnations
+                 WHERE rex_block_id = ?1
+                 ORDER BY id DESC LIMIT 1",
+                params![block_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(matches!(latest, Some((IncarnationState::Lost, Some(_)))))
+    }
+
+    /// Return whether a public alias belongs to a lost shell-hosted agent eligible for auto re-adoption.
+    pub(crate) fn name_may_auto_readopt(&self, name: &str) -> Result<bool, StoreError> {
+        let agent_id: Option<AgentId> = self
+            .conn
+            .query_row(
+                "SELECT id FROM agents
+                 WHERE public_name = ?1 AND delivery_transport = 'rex_prompt'
+                 ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(agent_id) = agent_id else {
+            return Ok(false);
+        };
+        let has_active_or_unknown: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM incarnations
+                WHERE agent_id = ?1
+                  AND state IN ('starting', 'ready', 'retiring', 'unknown')
+            )",
+            params![agent_id],
+            |r| r.get(0),
+        )?;
+        if has_active_or_unknown {
+            return Ok(false);
+        }
+        let latest: Option<(IncarnationState, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT state, bound_foreground_pid FROM incarnations
+                 WHERE agent_id = ?1
+                 ORDER BY id DESC LIMIT 1",
+                params![agent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(matches!(latest, Some((IncarnationState::Lost, Some(_)))))
+    }
+
+    /// Return `(AgentId, public_name)` if `block_id` previously hosted a shell-hosted agent in
+    /// `cwd` whose latest incarnation became `lost` on the same live Rex server instance.
+    pub(crate) fn shell_hosted_readopt_candidate(
+        &self,
+        rex_instance_id: &str,
+        block_id: &str,
+        cwd: &str,
+    ) -> Result<Option<(AgentId, String)>, StoreError> {
+        struct ReadoptCandidateRow {
+            agent_id: AgentId,
+            public_name: String,
+            home_cwd: String,
+            transport: DeliveryTransport,
+            state: IncarnationState,
+            rex_instance_id: Option<String>,
+            bound_foreground_pid: Option<i64>,
+        }
+
+        let block_busy: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM incarnations
+                WHERE rex_block_id = ?1
+                  AND state IN ('starting', 'ready', 'retiring', 'unknown')
+            )",
+            params![block_id],
+            |r| r.get(0),
+        )?;
+        if block_busy {
+            return Ok(None);
+        }
+
+        let row: Option<ReadoptCandidateRow> = self
+            .conn
+            .query_row(
+                "SELECT i.agent_id, a.public_name, a.home_cwd, a.delivery_transport,
+                        i.state, i.rex_instance_id, i.bound_foreground_pid
+                 FROM incarnations i
+                 JOIN agents a ON a.id = i.agent_id
+                 WHERE i.rex_block_id = ?1
+                 ORDER BY i.id DESC
+                 LIMIT 1",
+                params![block_id],
+                |r| {
+                    Ok(ReadoptCandidateRow {
+                        agent_id: r.get(0)?,
+                        public_name: r.get(1)?,
+                        home_cwd: r.get(2)?,
+                        transport: r.get(3)?,
+                        state: r.get(4)?,
+                        rex_instance_id: r.get(5)?,
+                        bound_foreground_pid: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(cand) = row else {
+            return Ok(None);
+        };
+        let ReadoptCandidateRow {
+            agent_id,
+            public_name,
+            home_cwd,
+            transport,
+            state,
+            rex_instance_id: recorded_instance,
+            bound_foreground_pid: bound_fg_pid,
+        } = cand;
+
+        if state != IncarnationState::Lost
+            || recorded_instance.as_deref() != Some(rex_instance_id)
+            || bound_fg_pid.is_none()
+            || transport != DeliveryTransport::RexPrompt
+            || !crate::paths::same_dir(Path::new(&home_cwd), Path::new(cwd))
+        {
+            return Ok(None);
+        }
+
+        let name_or_agent_blocked: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM incarnations
+                WHERE agent_id = ?1
+                  AND state IN ('starting', 'ready', 'retiring', 'unknown')
+                UNION ALL
+                SELECT 1 FROM incarnations
+                WHERE pending_rename_name = ?2
+                UNION ALL
+                SELECT 1 FROM incarnations i
+                JOIN agents a ON a.id = i.agent_id
+                WHERE a.public_name = ?2
+                  AND i.state IN ('starting', 'ready', 'retiring')
+            )",
+            params![agent_id, public_name],
+            |r| r.get(0),
+        )?;
+        if name_or_agent_blocked {
+            return Ok(None);
+        }
+
+        Ok(Some((agent_id, public_name)))
+    }
+
     /// Collect all active, historical, and pending alias claims so automatic
     /// name derivation never reuses an existing or prior Crest name.
     pub(crate) fn all_claimed_names(&self) -> Result<Vec<String>, StoreError> {

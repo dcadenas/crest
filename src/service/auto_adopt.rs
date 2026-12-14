@@ -5,11 +5,21 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::{
-    AdoptParams, CrestService, PreparedAdopt, RpcRequest, ServiceError, SessionReportParams,
-    parse_params,
+    AdoptParams, CrestService, LabelRepair, PreparedAdopt, RpcRequest, ServiceError,
+    SessionReportParams, parse_params,
 };
-use crate::name::{aligned_live_name, is_default_rex_label, valid_crest_name};
+use crate::name::{
+    aligned_live_name, is_default_rex_label, is_default_rex_window_label, rex_window_label_for_cwd,
+    valid_crest_name,
+};
 use crate::rex::{BlockObservation, REX_TERMINAL_CREATOR, RexSnapshot, is_shell_program};
+
+/// Outcome of an automatic registration scan across live Rex blocks.
+#[derive(Debug, Default)]
+pub(crate) struct AutoAdoptResult {
+    pub pending_labels: Vec<PreparedAdopt>,
+    pub window_repairs: Vec<LabelRepair>,
+}
 
 /// Daemon-wide policy controlling automatic terminal registration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -51,7 +61,8 @@ impl CrestService {
             _ => None,
         };
         if let Some(name) = lookup
-            && self.store.unclaimed(name, None).unwrap_or(false)
+            && (self.store.unclaimed(name, None).unwrap_or(false)
+                || self.store.name_may_auto_readopt(name).unwrap_or(false))
         {
             return true;
         }
@@ -59,7 +70,7 @@ impl CrestService {
             "who" if !Self::who_needs_snapshot(&req.params) => {
                 return req.params["rex_block_id"]
                     .as_str()
-                    .is_some_and(|bid| matches!(self.store.rex_session_for_block(bid), Ok(None)));
+                    .is_some_and(|bid| self.store.block_may_auto_adopt(bid).unwrap_or(false));
             }
             "session_report" => {
                 let Ok(p) = parse_params::<SessionReportParams>(&req.params) else {
@@ -86,7 +97,7 @@ impl CrestService {
             && target
                 .rex_block_id
                 .as_ref()
-                .is_some_and(|bid| matches!(self.store.rex_session_for_block(bid), Ok(None)))
+                .is_some_and(|bid| self.store.block_may_auto_adopt(bid).unwrap_or(false))
     }
 
     pub(crate) fn auto_adopt(
@@ -94,7 +105,7 @@ impl CrestService {
         snapshot: &RexSnapshot,
         policy: &AutoAdoptPolicy,
         now_ms: i64,
-    ) -> Result<Vec<PreparedAdopt>, ServiceError> {
+    ) -> Result<AutoAdoptResult, ServiceError> {
         let mut counts = HashMap::new();
         for block in &snapshot.blocks {
             if !block.exited && policy.allows_known_agents(&block.session_id) {
@@ -103,10 +114,56 @@ impl CrestService {
         }
 
         let mut pending_labels = Vec::new();
-        let mut newly_claimed_custom = Vec::new();
+        let mut window_repairs = Vec::new();
+        let mut newly_claimed = Vec::new();
 
-        // Pass 1: custom-labeled blocks (direct programs in opted-in sessions,
-        // or known agent harnesses in any non-excluded known-agent session).
+        // Pass 1: fresh custom-labeled blocks (direct programs in opted-in sessions,
+        // or known agent harnesses in any non-excluded session).
+        self.adopt_fresh_custom_blocks(
+            snapshot,
+            policy,
+            &counts,
+            now_ms,
+            &mut window_repairs,
+            &mut newly_claimed,
+        )?;
+
+        // Pass 2: shell-hosted lost known agents re-launched on the same seat and same cwd.
+        self.readopt_lost_shell_agents(
+            snapshot,
+            policy,
+            &counts,
+            now_ms,
+            &mut pending_labels,
+            &mut window_repairs,
+            &mut newly_claimed,
+        )?;
+
+        // Pass 3: fresh default-labeled known coding-agent harnesses get a unique
+        // cwd-derived alias and an intent-before-effect Rex block label update.
+        self.adopt_fresh_default_blocks(
+            snapshot,
+            policy,
+            now_ms,
+            &mut pending_labels,
+            &newly_claimed,
+        )?;
+
+        Ok(AutoAdoptResult {
+            pending_labels,
+            window_repairs,
+        })
+    }
+
+    fn adopt_fresh_custom_blocks(
+        &mut self,
+        snapshot: &RexSnapshot,
+        policy: &AutoAdoptPolicy,
+        counts: &HashMap<&String, u32>,
+        now_ms: i64,
+        window_repairs: &mut Vec<LabelRepair>,
+        newly_claimed: &mut Vec<String>,
+    ) -> Result<(), ServiceError> {
         for block in &snapshot.blocks {
             if !policy.allows_known_agents(&block.session_id)
                 || counts.get(&block.label) != Some(&1)
@@ -135,11 +192,22 @@ impl CrestService {
                 now_ms,
             )?;
             debug_assert!(matches!(binding, PreparedAdopt::Ready(_)));
-            newly_claimed_custom.push(block.label.clone());
+            if let Some(repair) = default_window_repair(block, &block.label) {
+                window_repairs.push(repair);
+            }
+            newly_claimed.push(block.label.clone());
         }
+        Ok(())
+    }
 
-        // Pass 2: default-labeled known coding-agent harnesses get a unique
-        // cwd-derived alias and an intent-before-effect Rex block label update.
+    fn adopt_fresh_default_blocks(
+        &mut self,
+        snapshot: &RexSnapshot,
+        policy: &AutoAdoptPolicy,
+        now_ms: i64,
+        pending_labels: &mut Vec<PreparedAdopt>,
+        newly_claimed: &[String],
+    ) -> Result<(), ServiceError> {
         let default_candidates: Vec<&BlockObservation> = snapshot
             .blocks
             .iter()
@@ -150,11 +218,11 @@ impl CrestService {
             })
             .collect();
         if default_candidates.is_empty() {
-            return Ok(pending_labels);
+            return Ok(());
         }
 
         let mut taken: HashSet<String> = self.store.all_claimed_names()?.into_iter().collect();
-        taken.extend(newly_claimed_custom);
+        taken.extend(newly_claimed.iter().cloned());
         for block in &snapshot.blocks {
             if !block.exited && !is_default_rex_label(&block.label) {
                 taken.insert(block.label.clone());
@@ -193,9 +261,93 @@ impl CrestService {
                 pending_labels.push(prepared);
             }
         }
-
-        Ok(pending_labels)
+        Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn readopt_lost_shell_agents(
+        &mut self,
+        snapshot: &RexSnapshot,
+        policy: &AutoAdoptPolicy,
+        counts: &HashMap<&String, u32>,
+        now_ms: i64,
+        pending_labels: &mut Vec<PreparedAdopt>,
+        window_repairs: &mut Vec<LabelRepair>,
+        newly_claimed: &mut Vec<String>,
+    ) -> Result<(), ServiceError> {
+        for block in &snapshot.blocks {
+            if !policy.allows_known_agents(&block.session_id) {
+                continue;
+            }
+            let Some(backend) = known_agent_backend(block) else {
+                continue;
+            };
+            let Some(cwd) = block.cwd.as_deref() else {
+                continue;
+            };
+            let Some((agent_id, public_name)) = self.store.shell_hosted_readopt_candidate(
+                &snapshot.instance_id,
+                &block.block_id,
+                cwd,
+            )?
+            else {
+                continue;
+            };
+            if newly_claimed.iter().any(|claimed| claimed == &public_name) {
+                continue;
+            }
+            let is_default_lbl = is_default_rex_label(&block.label);
+            if !is_default_lbl
+                && (block.label != public_name || counts.get(&block.label) != Some(&1))
+            {
+                continue;
+            }
+            let prepared = self.adopt_block(
+                &snapshot.instance_id,
+                block,
+                AdoptParams {
+                    logical_id: Some(agent_id),
+                    name: Some(public_name.clone()),
+                    backend: Some(backend.to_string()),
+                    parentless: true,
+                    ..AdoptParams::default()
+                },
+                now_ms,
+            )?;
+            newly_claimed.push(public_name.clone());
+            match prepared {
+                PreparedAdopt::NeedsLabel { .. } => pending_labels.push(prepared),
+                PreparedAdopt::Ready(_) => {
+                    if let Some(repair) = default_window_repair(block, &public_name) {
+                        window_repairs.push(repair);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_window_repair(block: &BlockObservation, public_name: &str) -> Option<LabelRepair> {
+    if block.window_block_count != 1
+        || !block
+            .window_label
+            .as_deref()
+            .is_some_and(is_default_rex_window_label)
+    {
+        return None;
+    }
+    let cwd = block
+        .cwd
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
+    Some(LabelRepair {
+        session_id: block.session_id.clone(),
+        block_id: block.block_id.clone(),
+        block_label: public_name.to_string(),
+        window_label: rex_window_label_for_cwd(cwd, public_name),
+    })
 }
 
 fn is_agent_terminal(block: &BlockObservation) -> bool {

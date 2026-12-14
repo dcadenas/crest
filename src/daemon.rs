@@ -951,6 +951,15 @@ impl DaemonState {
             .map_err(|error| {
                 RexError::Unavailable(format!("could not reconcile snapshot: {error}"))
             })?;
+        self.submit_label_repairs(repairs, &snapshot.instance_id);
+        Ok(())
+    }
+
+    fn submit_label_repairs(
+        &mut self,
+        repairs: Vec<crate::service::LabelRepair>,
+        instance_id: &str,
+    ) {
         for repair in repairs {
             let job_id = self.alloc_job_id();
             self.pending_jobs
@@ -964,10 +973,9 @@ impl DaemonState {
                     window_label: Some(repair.window_label),
                     with_faults: false,
                 },
-                Ok(snapshot.instance_id.clone()),
+                Ok(instance_id.to_string()),
             );
         }
-        Ok(())
     }
 
     fn enqueue_delivery(&mut self, task: DeliveryTask) {
@@ -1129,7 +1137,10 @@ impl DaemonState {
                     .service
                     .auto_adopt(snapshot, &self.auto_adopt_policy, now_ms)
                 {
-                    Ok(labels) => auto_adopt_labels = labels,
+                    Ok(outcome) => {
+                        auto_adopt_labels = outcome.pending_labels;
+                        self.submit_label_repairs(outcome.window_repairs, &snapshot.instance_id);
+                    }
                     Err(error) => {
                         ev.result = Err(RexError::Unavailable(format!(
                             "could not register Rex agents: {error}"
