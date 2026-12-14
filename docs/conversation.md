@@ -1,21 +1,23 @@
 # Behind the three-pane conversation
 
-All three agents were running before the first question. The [README](../README.md) shows a visual replay of an exchange between three Codex agents in a local Rex window. The agents worked with different facts about a fictional app. Only `mobile` knew which versions still used the old route.
+The [README demo](../README.md) shows three interactive Codex sessions in one Rex window on macOS. A script typed the two prompts marked **You**. The agents used the Crest skill to send their own questions, replies and update.
+
+The app is fictional. Each agent had a different brief. `release` knew who owned login. `api-dev` knew the web client had moved to v2 and was told to check with `mobile` before retiring a route. Only `mobile` knew which versions of the Android app still used v1.
 
 ## What each agent sent
 
 | From | To | Message |
 | --- | --- | --- |
 | You | release | Ask api-dev if we can drop /v1/login yet. |
-| release | api-dev | Can we drop /v1/login in this release, or are there still compatibility blockers? |
-| api-dev | mobile | Does any supported Android version still use /v1/login, and if so, which one? |
-| mobile | api-dev | Yes, Android 8.3 is still supported and uses /v1/login, while Android 8.4 uses /v2/login. |
-| api-dev | release | Keep /v1/login in this release because mobile confirmed that Android 8.3 is still supported and uses it, while 8.4 uses /v2/login. |
-| release | You | Keep `/v1/login` in this release because supported Android 8.3 still uses it, while 8.4 uses `/v2/login`. |
+| release | api-dev | Can we drop /v1/login in this release? |
+| api-dev | mobile | Does any supported app version still need /v1/login? |
+| mobile | api-dev | Yes, Android 8.3 is still supported and requires /v1/login. |
+| api-dev | release | Keep /v1/login this release because Android 8.3 is still supported and requires it. |
+| release | You | Keep `/v1/login` this release because Android 8.3 is still supported and requires it. |
 | You | release | Tell api-dev we’ll keep it for 8.3. |
-| release | api-dev | We’ll keep /v1/login in this release for Android 8.3. |
+| release | api-dev | We'll keep /v1/login this release for Android 8.3. |
 
-The clip redraws the three panes and highlights each handoff. The table keeps the original questions, answers and update. The commands below shorten the messages and assume a fresh database. Use the actual IDs returned by Crest.
+The commands below show how to send those messages. This run used a fresh Crest database. Use the actual IDs returned by Crest in your session.
 
 ## Find the right conversation
 
@@ -25,7 +27,7 @@ Run `crest who` to see which agents are ready. The three names here are `release
 
 ## Follow the two questions
 
-**1. In the release pane**, the human asks “Ask api-dev if we can drop /v1/login yet.” The agent runs this command.
+**1. In the release pane**, the agent turns your prompt into a question for `api-dev`.
 
 ```sh
 crest ask api-dev --body "Can we drop /v1/login in this release?"
@@ -42,7 +44,7 @@ Can we drop /v1/login in this release?
 **2. In the API pane**, the agent needs one more fact. It asks a second question and gets ID 2.
 
 ```sh
-crest ask mobile --body "Does a supported Android version still use /v1/login?"
+crest ask mobile --body "Does any supported app version still need /v1/login?"
 ```
 
 At this point, `crest pending` shows two open questions.
@@ -57,7 +59,7 @@ The agents can finish their turns. Crest pushes each reply into the pane that as
 **3. In the mobile pane**, the agent answers question 2.
 
 ```sh
-crest reply 2 --final --body "Yes. Android 8.3 still uses /v1/login."
+crest reply 2 --final --body "Yes, Android 8.3 is still supported and requires /v1/login."
 ```
 
 This reaches `api-dev`. Only question 1 remains open.
@@ -65,26 +67,32 @@ This reaches `api-dev`. Only question 1 remains open.
 **4. Back in the API pane**, the agent now has enough information to answer question 1.
 
 ```sh
-crest reply 1 --final --body "Keep /v1/login until we drop Android 8.3 support."
+crest reply 1 --final --body "Keep /v1/login this release because Android 8.3 is still supported and requires it."
 ```
 
 The following message arrives in the release pane. `re=1` connects it to the original question.
 
 ```text
 <crest from=api-dev msg=4 re=1 final>
-Keep /v1/login until we drop Android 8.3 support.
+Keep /v1/login this release because Android 8.3 is still supported and requires it.
 </crest>
 ```
 
 The release agent can now explain the answer to the human. When Rex accepts the final reply, the question leaves `crest pending`. `crest ask-info 1` keeps the history. An accepted delivery confirms Rex received terminal input. It cannot prove the agent read it or made a change.
 
-**5. In the release pane**, the human says “Tell api-dev we’ll keep it for 8.3.” This needs no answer.
+**5. In the release pane**, your follow-up “Tell api-dev we’ll keep it for 8.3” needs no answer.
 
 ```sh
-crest tell api-dev --body "We’ll keep /v1/login for Android 8.3."
+crest tell api-dev --body "We'll keep /v1/login this release for Android 8.3."
 ```
 
-A tell creates no open question or reminder.
+The update arrives without a `reply-to` field. A tell creates no open question or reminder.
+
+```text
+<crest from=release msg=5>
+We'll keep /v1/login this release for Android 8.3.
+</crest>
+```
 
 ## Other ways to start
 

@@ -2,17 +2,17 @@
 
 **Let your coding agents talk to each other across [Rex](https://www.superlogical.com/rex) panes.**
 
-You’re preparing a release. The agent in `api-dev` has been working on login all morning. In your release pane, you type one line.
+You’re preparing a release. The agent in `api-dev` has been working on login. In your `release` pane, you type one line.
 
 > Ask api-dev if we can drop /v1/login yet.
 
-https://github.com/user-attachments/assets/377cebd3-8b46-4bf2-8b4e-e909e6ccb5a0
+https://github.com/user-attachments/assets/4f4551a4-0aed-46ea-a812-3209280d71d3
 
-*26-second illustrated replay of a real exchange in three Rex panes. The app is fictional. We shortened the messages and pauses.* [Read the exchange](docs/conversation.md)
+*Three Codex sessions in Rex. We cut pauses and zoomed in.* [Read the transcript](docs/conversation.md)
 
-`api-dev` asks `mobile` which releases of the Android app still use the old route. The answer comes back to your release pane.
+Watch for `<crest from=release …>` in the `api-dev` pane. Crest adds that line so the agent knows who asked. `api-dev` checks with `mobile`, then sends the answer back to your pane.
 
-> **Your agent** — Keep `/v1/login` for this release. Version 8.3 still uses it. Version 8.4 uses `/v2/login`.
+> **Your agent** — Keep `/v1/login` this release because Android 8.3 is still supported and requires it.
 
 You can follow up right there.
 
