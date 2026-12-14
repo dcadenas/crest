@@ -1,6 +1,53 @@
 # Operations & Remote Access
 
-Find the database and sockets, set up agents in Rex, or run `crestd` under systemd.
+## Install Crest
+
+Crest is alpha. Use a single machine for the Rex server, the Crest daemon and the agents in this walkthrough. You need Git, Rust with Cargo, and a running Rex server with control API **37**. Check the running server with `rex --autostart=false api call server.version`. Tested with Rex Server `1.0.2-preview.2`.
+
+**Upgrading from 0.1?** [Back up the database and record your threads first](#before-a-rex-or-crest-upgrade). Version 0.2 requires you to verify and re-adopt existing agents.
+
+### Install the binaries and the skill
+
+Build the client and daemon on the machine that runs Rex.
+
+```sh
+git clone https://github.com/dcadenas/crest.git
+cd crest
+cargo install --locked --path .
+```
+
+[Install the Crest skill](#agent-skills-and-session-hooks) for each coding agent that will participate. The skill teaches agents to recognize a request by name and return answers to the caller. Make sure [the agents can run `crest`](#path-in-rex-spawned-panes).
+
+### Start the daemon
+
+Run this in a separate terminal outside Rex. Leave it running so it can keep track of conversations even if you close the Rex app.
+
+```sh
+crestd
+```
+
+Use one daemon per database. In another terminal, `crest who` lists registered agents. An empty list is normal on a fresh install. Agents need access to the [same socket](#runtime-paths).
+
+### Try a round trip
+
+Open a repository with tests in your coding agent’s Rex pane. If Codex is installed, try this request.
+
+> Start a new Codex session in a tab called test-guide. Ask it how to run just one test in this repo. Bring the command back here without editing files.
+
+You should get the command in the original conversation. Follow up with “Tell test-guide I’ll run it myself.”
+
+If the other agent is already working in a different tab or session, refer to it by name. Your agent can [register the existing pane](../skills/crest/references/lifecycle.md#method-details) without launching another copy.
+
+If a running agent missed the skill during installation, ask it to run `crest --skill` and follow the instructions in this conversation. Check the client’s skill list when starting future sessions. Native conversation hooks are optional for messaging.
+
+## When an answer doesn’t arrive
+
+- **Check the recipient.** `crest who` lists ready agents. If the agent is absent, use `crest who --all` and `rex ls` to [find the existing pane](../skills/crest/references/lifecycle.md#addressing-recovery).
+- **Check the question.** `crest pending` shows who owes an answer. Inspect that question with `crest ask-info ID`. A progress update keeps it open. A tell never creates a pending question.
+- **Look at the receiving pane.** A reply printed only there stays there. Ask the agent to read the Crest skill and reply to the original question using its ID. If Rex reports a blocked prompt, Crest holds input until the agent leaves that state.
+- **Allow for reminders.** The first reminder is due after 45 minutes by default. Crest waits while Rex reports the recipient is working or blocked. Without a status report a reminder can still go through.
+- **Inspect uncertain deliveries.** Check [receipts and delivery outcomes](../skills/crest/references/messaging.md#delivery-outcomes-and-holds) before trying again. A timeout alone cannot tell you whether the other agent received the message.
+- **Check for restarts.** Moving a running tab on the same Rex server keeps its identity. A restored tab after a server restart can contain a fresh shell. [Verify the program and recover the original thread](../skills/crest/references/lifecycle.md#after-a-rex-restart) first.
 
 ## Runtime paths
 

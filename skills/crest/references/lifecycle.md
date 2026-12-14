@@ -6,6 +6,10 @@ Read before lifecycle operations beyond the entry procedure.
 
 ## Method details
 
+For a new coding conversation in the current Rex session, use `crest start` with `--placement window` for a tab or `--placement split` for a pane. Use `--ask` when you need the result back. Check your own sender identity first with `crest whoami`.
+
+If the user explicitly wants a **new Rex session**, create it with `rex new` and the requested agent command. Verify the running program and register that block with `crest adopt` if needed. Send the task once through Crest when the agent is ready. A Rex session label identifies a workspace. The agent's Crest name identifies the recipient.
+
 For a supervisor, inspect `crest --rpc-json report --live` first. Verify
 `result.rex_observed`, `database_path`, `rex_socket_path`, `rex_instance_id` and the exact session. Check `rex_error` if the observation failed.
 Set `CREST_EXPECT_DATABASE` to the expected absolute database path for every

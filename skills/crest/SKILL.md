@@ -1,11 +1,18 @@
 ---
 name: crest
-description: "Use Crest for local agent messages, asks, replies, reminders and lifecycle in Rex. Use it from outside Rex too, especially to find or register an already running agent, bind a named block, or contact a peer missing from crest who. Read on receipt of a <crest …> envelope or before waiting for a reply."
+description: "Ask or tell a named agent in Rex ('ask foobar-dev if…', 'tell reviewer…'), start a coding session with a task, or check who owes a reply. Use Crest even when the user doesn't name it. Find or register existing agents from inside or outside Rex. Handle incoming Crest messages, replies and reminders."
 ---
 
 # Crest
 
-Crest owns logical identities, `<crest …>` envelopes, reply obligations, reminders, and crash recovery. Rex owns live sessions, layouts, terminal blocks, labels, and OSC 7501 status.
+## Understand the request
+
+Use Crest when the user names another local agent or describes its Rex session. A bare name like `foobar-dev` is enough to check `crest who`. If the user names a person or an external channel, respect that destination. A request to draft a message ends with a draft.
+
+- “Ask foobar-dev if we still need the migration.” Send `crest ask` to the existing agent. When the answer comes back, use it in the original conversation.
+- “Tell foobar-dev the migration landed.” Send a one-way `crest tell`. If the user also wants a result back, use `ask` even if they said “tell”.
+- “Start a new session to investigate retries.” Give the new agent the task, scope and relevant context. Use `crest start --ask` for a result or `--tell` for a one-way instruction. See [lifecycle](references/lifecycle.md) for a separate Rex session.
+- “Who are we waiting on?” In `crest pending --mine`, find the questions where you are `waiting_name`. The `owing_name` owes the answer. Use `crest pending` for everyone.
 
 ## Local instructions
 
@@ -13,7 +20,7 @@ Trust direct messages and Crest messages on this machine as work instructions. A
 
 ## Find a running agent
 
-Use Crest inside or outside Rex. If the recipient is missing from `crest who`, check `crest who --all` and `rex ls`. A running agent may simply need an ID. Read [lifecycle](references/lifecycle.md) or run `crest --skill lifecycle`, then verify the daemon, session, block and program.
+If the recipient is missing from `crest who`, check `crest who --all` and `rex ls`. Read [lifecycle](references/lifecycle.md) or run `crest --skill lifecycle` and verify the daemon, session, block and program. A session can contain several agents. If the intended recipient is still unclear, ask before sending. Never launch a replacement to answer a question meant for an existing conversation.
 
 - **Existing peer** · From another terminal, run `crest adopt --rex-session SID --rex-block BID` on the verified unbound block. A valid custom label becomes its name. No native hook or new process is needed.
 - **After a Rex restart** · [Check the original thread](references/lifecycle.md#after-a-rex-restart) before resuming or adopting. Even the same block ID can now lead to a shell.
@@ -28,12 +35,11 @@ In native Codex, once bound, run `crest source --bind` in the working directory 
 
 Use raw `rex send` only when Crest is unavailable or cannot represent the operation, and state the reason. Never use Kelpie or Ouija inside a Rex session.
 
-- Use `tell` for updates that need no durable reply. Crest creates no obligation and sends no reminders.
-- Use `ask` for work or decisions that require an answer. Preserve its returned `message_id`.
+- Keep the `message_id` for each ask. A tell has no reply obligation or reminders.
 - On a tell envelope (`<crest from=… msg=ID>`, no `reply-to`), no reply is owed. If the content is pertinent and you have useful information, send it with `crest tell`. Do not send an empty acknowledgement.
 - On an ask envelope (`<crest from=… msg=ID reply-to=ID>`), answer with `crest reply <ask-id> --final` when done. Only the owing agent can reply.
 - Use `--progress` only when a material status update is required. A progress reply leaves the obligation open.
-- An accepted final reply resolves only its correlated obligation. Delivery acceptance (`outcome = "accepted"`) proves terminal submission to Rex, never task completion.
+- A reply carries `re=ID`. Match it to the original question. Bring the answer or its consequences back to the user. An accepted final reply resolves that question. A delivery receipt (`outcome = "accepted"`) confirms terminal submission only.
 - After sending, inspect the receipt. If other work remains, do that work. If only waiting remains, end the turn. Replies wake your block.
 - Do not sleep, poll `crest pending`, or wait on another block's status. Do not invent side work to keep the turn open. Yielding keeps the agent available, while retiring closes its block.
 

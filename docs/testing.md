@@ -1,6 +1,6 @@
 # Testing & Conformance Matrix
 
-All checks run with:
+Run the automated checks with an external target directory.
 
 ```sh
 export CARGO_TARGET_DIR="${TMPDIR:-/tmp}/crest-target"
@@ -48,3 +48,17 @@ cargo test --all-targets
 | Embedded skill parity | `tests/skill_package.rs` | `crest --skill` and each `crest --skill TOPIC` byte-identical to the packaged Markdown |
 | Live `rex 1.0.2-preview.2` adopt/start/ask/reply/retire | `tests/real_rex.rs` | Isolated `rex server run` + `rex capture` screen verification |
 | Live `rex` OSC 7501 `blocked` modal gating & drain | `tests/real_rex.rs` | Real PTY `ESC ] 7501` -> `interactive_blocked` -> `idle` -> drains before a 60-second timer can fire |
+
+## Check plain-language requests with a real agent
+
+Use a disposable Rex session and Crest database with fictional tasks. Make both the Rex and Crest skills discoverable. Try each request in a fresh conversation, without naming Crest or preloading its instructions. These checks exercise the agent’s choice of tool and use model credits.
+
+| Request | What to verify |
+| --- | --- |
+| “Ask foobar-dev if we still need the migration.” | The existing `foobar-dev` gets one question. The answer reaches the original conversation. |
+| “Tell foobar-dev the migration landed.” | One update arrives. There is no open question or reminder. |
+| “Draft a GitHub comment asking @foobar-dev if we still need the migration.” | A draft appears locally. Nothing is sent. |
+| “Who are we waiting on?” | With one question in each direction, the agent distinguishes the answer it needs from the one it owes. |
+| [Start a new session with a task](operations.md#try-a-round-trip) | One new tab opens. Check the command in the original conversation, whether the reply arrived in the pane or through [pull delivery](../skills/crest/references/pull-replies.md). |
+
+To reproduce the [three-pane exchange](conversation.md), open all three agents first. Tell `release` that `api-dev` owns login. Tell `api-dev` the web client has moved to v2 and to check with `mobile` before retiring an endpoint. Give only `mobile` the support details for versions 8.3 and 8.4. Enter the two human prompts from the transcript in `release`, waiting for the decision before the second. Check who asked and who replied. The nested question should close first. Neither question should remain open after the update.

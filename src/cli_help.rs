@@ -69,8 +69,9 @@ const COMMANDS: &[CommandHelp] = &[
         summary: "List open asks.",
         usage: &["pending [--agent NAME | --mine]"],
         notes: &[
-            "--mine lists asks you owe, plus once-only cancellations that happened while you were away.",
-            "Do not poll `pending` while waiting for a reply; replies wake your block.",
+            "--mine shows questions you asked and questions you owe. --agent NAME shows both for that agent.",
+            "Both filters also mark that agent's unseen cancellations as seen. Use no filter to list all open questions.",
+            "Replies wake your block. Do not poll while waiting for an answer.",
         ],
     },
     CommandHelp {

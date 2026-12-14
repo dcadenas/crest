@@ -64,7 +64,7 @@ Read [scheduling](scheduling.md) for delayed and repeating tells, and [pull-repl
   crest ask-info 5
   ```
 
-- `pending`: list open and `in_progress` obligations in creation order (with `pending --mine` also surfacing and clearing any once-only `unseen_cancellations` that happened while you had no live seat):
+- `pending` lists open and `in_progress` questions in creation order. The `waiting_name` asked the question. The `owing_name` owes the answer. Both `--mine` and `--agent NAME` include questions in either direction and mark the selected agent's `unseen_cancellations` as seen. Use the unfiltered list for an overview.
 
   ```sh
   crest pending
