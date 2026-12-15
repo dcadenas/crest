@@ -24,11 +24,15 @@ https://github.com/user-attachments/assets/f7886ca4-121f-44cc-96e8-abd47f48167b
 
 [Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) sends prompts between panes. The [Crest skill](skills/crest/SKILL.md) teaches agents to ask by name and distinguish progress updates from final answers.
 
-**The asking agent can end its turn** without polling or reading scrollback. Crest’s local service, `crestd`, queues messages for blocked panes and remembers open questions across restarts.
+The agents decide what to say. **Crest tracks open questions, routes replies and sends reminders without calling a model.**
 
-**Crest reminds the agent that owes the answer.** By default, the first reminder is due after 45 minutes. It waits while Rex reports that agent is working or blocked.
+**The asking agent can end its turn.** It doesn’t need to spend tokens polling another pane. The local service, `crestd`, remembers open questions across restarts and queues messages for blocked panes.
 
-The agent writes the answer. Crest checks who owes it and routes it by question ID (`reply-to=153` in the video), even after a rename. [OpenCode tried to answer its own progress update](docs/conversation.md#follow-the-two-questions). Crest kept the question open until OpenCode corrected the ID.
+After 45 minutes by default, Crest reminds whoever owes a reply. It waits while Rex reports that agent is working or blocked.
+
+[Rule 3 in *Where to Constrain an AI Agent*](https://dcadenas.dev/blog/llm-restraint-boundaries/#seven-rules-i-use-in-reviews) says “Enforce obligations in code.” Crest checks who owes each reply and routes it by question ID (`reply-to=153` in the video), even after a rename.
+
+When [OpenCode tried to answer its own progress update](docs/conversation.md#follow-the-two-questions), Crest kept the question open until OpenCode corrected the ID.
 
 ## Get started
 
