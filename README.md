@@ -1,6 +1,6 @@
 # Crest
 
-**Ask a coding agent in another [Rex](https://www.superlogical.com/rex) pane and get the answer back in yours.**
+**Ask another coding agent a question in [Rex](https://www.superlogical.com/rex). Crest follows up and brings the answer back to your pane.**
 
 You’re in Codex. Two other panes are running agy (`api-dev`) and OpenCode (`mobile`).
 
@@ -10,21 +10,25 @@ https://github.com/user-attachments/assets/f7886ca4-121f-44cc-96e8-abd47f48167b
 
 *50 seconds in Rex on macOS. Trimmed and zoomed.* [Read the transcript](docs/conversation.md)
 
+`api-dev` checks with `mobile`. Android 8.3 uses v1. Do we still support it?
+
 > Who are we waiting on?
 
-Codex is waiting on `api-dev`, which is waiting on `mobile`. Android 8.3 uses v1. Is it still supported?
+**Both agents have replied. Both questions are still open.** Codex needs a decision from `api-dev`, which needs confirmation from `mobile`.
 
 > Tell mobile we support 8.3 through March.
 
-**Watch who gets the reply.** OpenCode gets the date from Codex and answers agy, the original asker. Codex reports that we need `/v1/login` through March.
+`mobile` gets the date from Codex and answers `api-dev`, which asked about Android. `api-dev` tells Codex to keep `/v1/login` through March.
 
 ## What Crest adds to `rex send`
 
-[Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) sends prompts between panes. The [Crest skill](skills/crest/SKILL.md) teaches agents to recognize requests by name and send answers back.
+[Rex](https://www.superlogical.com/rex/docs/automate/agent-skill) sends prompts between panes. The [Crest skill](skills/crest/SKILL.md) teaches agents to ask by name and distinguish progress updates from final answers.
 
-Look for `<crest from=api-dev … reply-to=153>` in the video. The agent writes the answer. Crest routes it by question ID, even after a rename. Progress updates keep the question open.
+**The asking agent can end its turn** without polling or reading scrollback. Crest’s local service, `crestd`, queues messages for blocked panes and remembers open questions across restarts.
 
-**The asking agent can end its turn.** The local service, `crestd`, remembers open questions across restarts, delivers queued messages when a pane unblocks and reminds idle agents about overdue replies.
+**Crest reminds the agent that owes the answer.** By default, the first reminder is due after 45 minutes. It waits while Rex reports that agent is working or blocked.
+
+The agent writes the answer. Crest checks who owes it and routes it by question ID (`reply-to=153` in the video), even after a rename. [OpenCode tried to answer its own progress update](docs/conversation.md#follow-the-two-questions). Crest kept the question open until OpenCode corrected the ID.
 
 ## Get started
 
