@@ -152,6 +152,12 @@ impl Store {
             code: "incompatible_runtime",
             message: format!("backend `{backend_kind}` does not define a Crest clear command; clear supports claude, codex, opencode, agy, pi, and grok"),
         })?;
+        ensure_on_clear_native_session(
+            inc_id,
+            backend_kind,
+            proto.rotation_timing,
+            target.native_session_id.as_deref(),
+        )?;
 
         let tx = self.conn.transaction()?;
         ensure_no_clear_conflicts_tx(&tx, inc_id)?;
@@ -454,10 +460,16 @@ impl Store {
             });
         }
         let backend_kind = target.backend_kind.as_deref().unwrap_or("unknown");
-        clear_protocol_for(backend_kind).ok_or_else(|| StoreError::Conflict {
+        let proto = clear_protocol_for(backend_kind).ok_or_else(|| StoreError::Conflict {
             code: "incompatible_runtime",
             message: format!("backend `{backend_kind}` does not define a Crest clear command; clear supports claude, codex, opencode, agy, pi, and grok"),
         })?;
+        ensure_on_clear_native_session(
+            spec.incarnation_id,
+            backend_kind,
+            proto.rotation_timing,
+            target.native_session_id.as_deref(),
+        )?;
 
         let tx = self.conn.transaction()?;
         let renew_id = insert_renew_tx(&tx, &spec)?;
@@ -535,10 +547,15 @@ impl Store {
         let tx = self.conn.transaction()?;
         let active = {
             let mut stmt = tx.prepare_cached(
-                "SELECT id, schedule_id, agent_id, incarnation_id, every_ms, cycle, phase,
-                        clear_submitted_at_ms, inject_submitted_at_ms, silence_notified
-                 FROM renews
-                 WHERE phase IN ('clearing', 'injected')",
+                "SELECT r.id, r.schedule_id, r.agent_id, r.incarnation_id, r.every_ms, r.cycle, r.phase,
+                        r.clear_submitted_at_ms, r.inject_submitted_at_ms, r.silence_notified,
+                        r.settle_gap_ms,
+                        EXISTS(
+                            SELECT 1 FROM renew_attempts ra
+                            WHERE ra.renew_id = r.id AND ra.outcome = 'submitted'
+                        ) AS has_submitted_attempt
+                 FROM renews r
+                 WHERE r.phase IN ('clearing', 'injected')",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(ActiveRenewRow {
@@ -552,6 +569,8 @@ impl Store {
                     clear_ts: r.get(7)?,
                     inject_ts: r.get(8)?,
                     silence_notified: r.get::<_, i64>(9)? != 0,
+                    settle_gap_ms: r.get(10)?,
+                    has_submitted_attempt: r.get::<_, i64>(11)? != 0,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -803,7 +822,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] if caller lacks permission, phase is `Clearing`, or renew is terminal.
+    /// Returns [`StoreError`] if caller lacks permission, phase is actively `Clearing`
+    /// without going unproven, or renew is terminal.
     pub fn cancel_renew(
         &mut self,
         renew_id: RenewId,
@@ -829,12 +849,24 @@ impl Store {
             });
         }
         if current.phase == RenewPhase::Clearing {
-            return Err(StoreError::Conflict {
-                code: "renew_clearing_active",
-                message: format!(
-                    "renew {renew_id} is currently clearing its context; cancel becomes possible once the cycle finishes"
-                ),
-            });
+            let (silence_notified, has_submitted): (bool, bool) = tx.query_row(
+                "SELECT r.silence_notified,
+                        EXISTS(
+                            SELECT 1 FROM renew_attempts ra
+                            WHERE ra.renew_id = r.id AND ra.outcome = 'submitted'
+                        )
+                 FROM renews r WHERE r.id = ?1",
+                params![renew_id],
+                |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0)),
+            )?;
+            if !silence_notified || has_submitted {
+                return Err(StoreError::Conflict {
+                    code: "renew_clearing_active",
+                    message: format!(
+                        "renew {renew_id} is currently clearing its context; cancel becomes possible once the cycle finishes or goes unproven"
+                    ),
+                });
+            }
         }
         if let Some(caller_id) = caller
             && caller_id != current.agent_id
@@ -853,6 +885,16 @@ impl Store {
             "UPDATE renews SET phase = 'aborted', resolved_at_ms = ?1, termination_reason = ?2 WHERE id = ?3",
             params![now_ms, reason, renew_id],
         )?;
+        if current.phase == RenewPhase::Clearing
+            && let Some(clear_ts) = current.clear_submitted_at_ms
+        {
+            bump_queued_deliveries_past_settle_tx(
+                &tx,
+                current.incarnation_id,
+                clear_ts,
+                current.settle_gap_ms,
+            )?;
+        }
         if let Some(sid) = current.schedule_id {
             tx.execute(
                 "UPDATE schedules SET state = 'cancelled', resolved_at_ms = ?1, termination_reason = ?2 WHERE id = ?3",
@@ -919,6 +961,8 @@ struct ActiveRenewRow {
     clear_ts: Option<i64>,
     inject_ts: Option<i64>,
     silence_notified: bool,
+    settle_gap_ms: i64,
+    has_submitted_attempt: bool,
 }
 
 struct RenewClearCandidate {
@@ -1015,6 +1059,23 @@ struct TimedOutRenewRow {
     every_ms: Option<i64>,
     cycle: i64,
     ask_message_id: Option<MessageId>,
+}
+
+fn ensure_on_clear_native_session(
+    inc_id: IncarnationId,
+    backend_kind: &str,
+    rotation_timing: RotationTiming,
+    native_session_id: Option<&str>,
+) -> Result<(), StoreError> {
+    if rotation_timing == RotationTiming::OnClear && native_session_id.is_none_or(str::is_empty) {
+        return Err(StoreError::Conflict {
+            code: "missing_native_session",
+            message: format!(
+                "incarnation {inc_id} (`{backend_kind}`) has no reported `native_session_id`; `{backend_kind}` context reset requires a session hook calling `crest session-report` (install the hook or report the current session first)"
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn ensure_no_clear_conflicts_tx(
@@ -1222,6 +1283,7 @@ fn sweep_one_unproven_renew_tx(
         _ => row.clear_ts,
     };
     if !row.silence_notified
+        && !row.has_submitted_attempt
         && let Some(ts) = since_ms
         && now_ms.saturating_sub(ts) >= silence_ms
     {
@@ -1240,14 +1302,33 @@ fn sweep_one_unproven_renew_tx(
         )?;
     }
 
-    if row.phase == RenewPhase::Injected
-        && let Some(inj) = row.inject_ts
-        && now_ms.saturating_sub(inj) >= abandon_ms
+    let abandon_info = match row.phase {
+        RenewPhase::Injected => row.inject_ts.map(|ts| {
+            (
+                ts,
+                format!(
+                    "renew {} cycle {} on incarnation {} ended unproven after resume injection timeout",
+                    row.renew_id, row.cycle, row.incarnation_id
+                ),
+                "session rotation unproven past abandon deadline",
+            )
+        }),
+        RenewPhase::Clearing => row.clear_ts.map(|ts| {
+            (
+                ts,
+                format!(
+                    "renew {} cycle {} on incarnation {} ended unproven after clear rotation timeout",
+                    row.renew_id, row.cycle, row.incarnation_id
+                ),
+                "clear rotation unproven past abandon deadline",
+            )
+        }),
+        _ => None,
+    };
+    if !row.has_submitted_attempt
+        && let Some((base_ts, summary, reason)) = abandon_info
+        && now_ms.saturating_sub(base_ts) >= abandon_ms
     {
-        let summary = format!(
-            "renew {} cycle {} on incarnation {} ended unproven after resume injection timeout",
-            row.renew_id, row.cycle, row.incarnation_id
-        );
         tx.execute(
             "INSERT INTO operator_notices (kind, agent_id, incarnation_id, summary, created_at_ms)
              VALUES ('renew_cycle_abandoned_unproven', ?1, ?2, ?3, ?4)",
@@ -1259,10 +1340,11 @@ fn sweep_one_unproven_renew_tx(
             row.schedule_id,
             row.every_ms,
             row.cycle,
-            RenewPhase::TimedOut,
-            Some("session rotation unproven past abandon deadline"),
+            RenewPhase::Aborted,
+            Some(reason),
             now_ms,
         )?;
+        bump_queued_deliveries_past_settle_tx(tx, row.incarnation_id, base_ts, row.settle_gap_ms)?;
     }
     Ok(())
 }

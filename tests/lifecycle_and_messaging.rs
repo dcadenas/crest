@@ -1577,6 +1577,7 @@ fn renew_every_active_occupancy_only_advances_when_working() {
         &worker_env,
         &["adopt", "--name", "worker", "--backend", "claude"],
     );
+    report_session(&daemon, &worker_env, "claude", "s1");
     let wid = worker["agent_id"].as_i64().expect("wid").to_string();
     let winc = worker["incarnation_id"].as_i64().expect("winc").to_string();
 
@@ -1911,6 +1912,365 @@ fn external_renew_codex_waits_for_turn_completion_and_proves_rotation() {
         "continue external",
         ("codex-e1", "codex-e2"),
     );
+}
+
+#[test]
+fn on_clear_requires_native_session_before_clear_or_renew() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 35, 100, None, None);
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coord"]);
+    let worker = run_json(
+        &daemon,
+        &worker_env,
+        &["adopt", "--name", "grokworker", "--backend", "grok"],
+    );
+    let wid = worker["agent_id"].as_i64().expect("wid").to_string();
+    let winc = worker["incarnation_id"].as_i64().expect("winc").to_string();
+
+    let (ok_clear, _, err_clear) = run_crest(&daemon, &coord_env, &["clear", "grokworker"]);
+    assert!(
+        !ok_clear && err_clear.contains("missing_native_session"),
+        "clear without native_session_id must refuse: {err_clear}"
+    );
+    let (ok_renew, _, err_renew) = run_crest(
+        &daemon,
+        &coord_env,
+        &[
+            "renew",
+            "--agent-id",
+            &wid,
+            "--incarnation-id",
+            &winc,
+            "--prepare-prompt",
+            "save",
+            "--prompt",
+            "resume",
+            "--on-timeout",
+            "abort",
+        ],
+    );
+    assert!(
+        !ok_renew && err_renew.contains("missing_native_session"),
+        "renew without native_session_id must refuse: {err_renew}"
+    );
+    assert!(
+        rex.pastes("block:worker").is_empty(),
+        "no prompt or clear bytes should reach Rex on missing_native_session"
+    );
+
+    report_session(&daemon, &worker_env, "grok", "g1");
+    let clear_handle = spawn_clear_in_bg(&daemon, "grokworker");
+    wait_paste_contains(&rex, "block:worker", "/new", "grok /new sent after report");
+    report_session(&daemon, &worker_env, "grok", "g2");
+    let clear_out = clear_handle.join().expect("join clear");
+    assert!(
+        clear_out.status.success(),
+        "clear should succeed after rotation: {}",
+        String::from_utf8_lossy(&clear_out.stderr)
+    );
+}
+
+fn start_grok_renew_into_clearing(
+    rex: &FakeRexServer,
+    daemon: &DaemonProcess,
+    resume_prompt: &str,
+) -> (String, String, i64) {
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let worker_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:worker"),
+    ];
+    let _ = run_json(daemon, &coord_env, &["adopt", "--name", "coord"]);
+    let worker = run_json(
+        daemon,
+        &worker_env,
+        &["adopt", "--name", "grokworker", "--backend", "grok"],
+    );
+    report_session(daemon, &worker_env, "grok", "g1");
+    let wid = worker["agent_id"].as_i64().expect("wid").to_string();
+    let winc = worker["incarnation_id"].as_i64().expect("winc").to_string();
+
+    let renew = run_json(
+        daemon,
+        &coord_env,
+        &[
+            "renew",
+            "--agent-id",
+            &wid,
+            "--incarnation-id",
+            &winc,
+            "--prepare-prompt",
+            "save state",
+            "--prompt",
+            resume_prompt,
+            "--on-timeout",
+            "abort",
+            "--prepare-timeout",
+            "30s",
+        ],
+    );
+    let renew_id = renew["renew_id"].as_i64().expect("rid");
+    let prep_ask_id = wait_first_pending_ask_id(daemon, &worker_env);
+    wait_paste_contains(rex, "block:worker", "save state", "prepare pasted");
+
+    let reply_out = run_json(
+        daemon,
+        &worker_env,
+        &["reply", &prep_ask_id, "--final", "--body", "ready"],
+    );
+    assert_eq!(reply_res_outcome(&reply_out), ("accepted", "resolved"));
+    rex.set_osc_status("block:worker", "idle", None, false);
+    wait_until(
+        || rex.pastes("block:worker").iter().any(|p| p == "/new"),
+        "/new sent after turn completed",
+    );
+    (wid, winc, renew_id)
+}
+
+#[test]
+fn on_clear_renew_abandons_after_timeout_and_drains_held_deliveries() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        None,
+        None,
+        &[
+            "--clear-settle-ms",
+            "20",
+            "--renew-silence-ms",
+            "500",
+            "--renew-abandon-ms",
+            "750",
+        ],
+    );
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let (wid, winc, renew_id) =
+        start_grok_renew_into_clearing(&rex, &daemon, "never injected without rotation");
+
+    let _ = run_json(
+        &daemon,
+        &coord_env,
+        &["tell", "grokworker", "--body", "deliver after abandon"],
+    );
+
+    wait_until(
+        || {
+            let notices = run_json(&daemon, &[], &["notices"])["notices"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            notices.iter().any(|n| n["kind"] == "renew_clear_unproven")
+                && notices
+                    .iter()
+                    .any(|n| n["kind"] == "renew_cycle_abandoned_unproven")
+        },
+        "silence and abandon notices recorded",
+    );
+    wait_paste_contains(
+        &rex,
+        "block:worker",
+        "deliver after abandon",
+        "held tell must drain after clearing renew abandons",
+    );
+    assert!(
+        !rex.pastes("block:worker")
+            .iter()
+            .any(|p| p.contains("<crest-system renew=")),
+        "resume prompt must not inject without rotation proof"
+    );
+
+    let db = rusqlite::Connection::open(&daemon.db_path).expect("open db");
+    let phase: String = db
+        .query_row("SELECT phase FROM renews WHERE id = ?1", [renew_id], |r| {
+            r.get(0)
+        })
+        .expect("renew phase");
+    assert_eq!(phase, "aborted");
+
+    // Subsequent renew should not be blocked by the abandoned renew.
+    let renew2 = run_json(
+        &daemon,
+        &coord_env,
+        &[
+            "renew",
+            "--agent-id",
+            &wid,
+            "--incarnation-id",
+            &winc,
+            "--prepare-prompt",
+            "save again",
+            "--prompt",
+            "resume again",
+            "--on-timeout",
+            "abort",
+        ],
+    );
+    assert!(renew2["renew_id"].as_i64().is_some());
+}
+
+#[test]
+fn on_clear_renew_cancel_allowed_once_unproven_and_drains_held_deliveries() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", "/tmp/repo");
+    rex.add_block("session:main", "block:worker", "", "/tmp/repo");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex_sock,
+        35,
+        100,
+        None,
+        None,
+        &[
+            "--clear-settle-ms",
+            "20",
+            "--renew-silence-ms",
+            "500",
+            "--renew-abandon-ms",
+            "60000",
+        ],
+    );
+    daemon.wait_socket_ready();
+
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let (_, _, renew_id) = start_grok_renew_into_clearing(&rex, &daemon, "resume canceled");
+    let renew_id = renew_id.to_string();
+
+    let _ = run_json(
+        &daemon,
+        &coord_env,
+        &["tell", "grokworker", "--body", "held until unproven cancel"],
+    );
+    let (ok_early, _, err_early) = run_crest(
+        &daemon,
+        &coord_env,
+        &["renew-cancel", &renew_id, "--reason", "too early"],
+    );
+    assert!(
+        !ok_early && err_early.contains("renew_clearing_active"),
+        "expected renew_clearing_active before silence threshold: {err_early}"
+    );
+
+    wait_until(
+        || {
+            run_json(&daemon, &[], &["notices"])["notices"]
+                .as_array()
+                .expect("n")
+                .iter()
+                .any(|n| n["kind"] == "renew_clear_unproven")
+        },
+        "renew_clear_unproven notice should fire after silence threshold",
+    );
+
+    let cancelled = run_json(
+        &daemon,
+        &coord_env,
+        &["renew-cancel", &renew_id, "--reason", "hook missing"],
+    );
+    assert_eq!(cancelled["phase"], "aborted");
+    wait_paste_contains(
+        &rex,
+        "block:worker",
+        "held until unproven cancel",
+        "held tell must drain after unproven renew-cancel",
+    );
+}
+
+#[test]
+fn start_reports_shared_cwd_agents_without_blocking() {
+    let dir = tempdir().expect("tempdir");
+    let alpha = dir.path().join("alpha");
+    let beta = dir.path().join("beta");
+    std::fs::create_dir_all(&alpha).expect("mkdir alpha");
+    std::fs::create_dir_all(&beta).expect("mkdir beta");
+    let alpha_str = alpha.to_str().expect("utf8 alpha");
+    let beta_str = beta.to_str().expect("utf8 beta");
+
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "coord", beta_str);
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 35, 100, None, None);
+    daemon.wait_socket_ready();
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coord"]);
+
+    let first = run_json(
+        &daemon,
+        &coord_env,
+        &["start", "--name", "first", "--cwd", alpha_str],
+    );
+    assert!(
+        first.get("shared_cwd_agents").is_none(),
+        "first agent in empty dir should omit shared_cwd_agents: {first}"
+    );
+
+    let second = run_json(
+        &daemon,
+        &coord_env,
+        &["start", "--name", "second", "--cwd", alpha_str],
+    );
+    let shared = second["shared_cwd_agents"]
+        .as_array()
+        .expect("second start in same dir should report shared_cwd_agents");
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0]["public_name"], "first");
+    assert_eq!(shared[0]["agent_id"], first["agent_id"]);
+    assert_eq!(shared[0]["incarnation_id"], first["incarnation_id"]);
+
+    let third = run_json(
+        &daemon,
+        &coord_env,
+        &["start", "--name", "third", "--cwd", beta_str],
+    );
+    let shared_beta = third["shared_cwd_agents"]
+        .as_array()
+        .expect("third start shares beta with coord");
+    assert_eq!(shared_beta.len(), 1);
+    assert_eq!(shared_beta[0]["public_name"], "coord");
 }
 
 fn spawn_replies_in_bg(

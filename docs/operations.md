@@ -109,6 +109,7 @@ Registering a Rex pane gives it a Crest address. Messaging works without a nativ
 
 - **agy** can [report its conversation on the first invocation of each turn](#agy-conversation-ids).
 - **Claude Code and Codex** can register [the session start hook](../hooks/crest-session-start.sh) on `SessionStart`.
+- **Grok** can register [the session start hook](../hooks/crest-session-start.sh) under `[[hooks.SessionStart]]` in `~/.grok/config.toml` (with `args = ["grok"]`, `env = { CREST_BIN = "$HOME/.local/bin/crest" }` if needed, and **no** `matcher` so both `/new` and resumed sessions fire).
 - **OpenCode** can load [the session reporter](../hooks/opencode-crest-session.js) as a TUI plugin.
 - **Codex** can also [bind the current thread](../skills/crest/references/lifecycle.md#native-codex) with `crest source --bind` on its first turn and after a clear.
 

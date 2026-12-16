@@ -20,6 +20,7 @@ Crest types the backend's clear command into the agent's block, then waits for p
 - For a backend that starts its next conversation on the next prompt, the old ID stops resolving after a successful or uncertain clear. Wait for a new report before reading that conversation. See [agy hook setup](lifecycle.md#native-agy) and [Codex thread binding](lifecycle.md#native-codex).
 - Ordinary deliveries to the agent are held while a clear waits for proof.
 - `clear` checks live OSC 7501 status before typing: if the block is in a modal (`blocked`) or active turn (`working`), it refuses without writing (`interactive_blocked` or `turn_active`).
+- For `claude`, `pi`, and `grok` (`OnClear`), `clear` and `renew` refuse with `missing_native_session` if no `native_session_id` has been reported yet; install the hook or run `crest session-report` first.
 - If proof never arrives, the clear ends `unknown`. Later clears then fail with `clear_unproven` until a `session-report` shows a new session.
 - Proof depends on the harness hook (`hooks/crest-session-start.sh`) calling `crest session-report`. Without the hook, `claude`, `pi`, and `grok` clears cannot succeed.
 - Other backends fail with `incompatible_runtime`.
@@ -41,4 +42,5 @@ crest renew-cancel <renew-id> --reason "superseded"
 - Without `--agent-id` and `--incarnation-id`, renew acts on the calling agent. A target needs both ids; aliases are refused.
 - `--on-timeout abort` stops the cycle if the prepare ask gets no final reply within `--prepare-timeout`. `--on-timeout proceed` clears anyway.
 - `--every DUR` repeats the cycle. Its clock advances only while the agent is `working` or `blocked`, never while idle.
-- Cancel with `crest renew-cancel`; plain `crest cancel` refuses the prepare ask. Only the requester or the target can cancel, and not while the cycle is clearing.
+- If expected rotation does not arrive in `clearing` or `injected`, Crest emits `renew_clear_unproven` after the silence threshold and abandons the cycle (`aborted` on one-shot, next cycle on `--every`) after the abandon deadline, releasing held deliveries.
+- Cancel with `crest renew-cancel`; plain `crest cancel` refuses the prepare ask. Only the requester, the target, or the operator can cancel, and not while the cycle is actively clearing unless it has already gone unproven (`renew_clear_unproven`).

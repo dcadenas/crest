@@ -239,6 +239,16 @@ pub struct FleetReport {
     pub obligations: Vec<ReportObligation>,
 }
 
+/// Live agent summary surfaced in `start` receipts when sharing a working directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedCwdAgent {
+    pub agent_id: AgentId,
+    pub incarnation_id: IncarnationId,
+    pub public_name: String,
+    pub backend_kind: String,
+    pub incarnation_state: IncarnationState,
+}
+
 /// Agent node in [`FleetReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportAgent {
@@ -2025,6 +2035,53 @@ impl Store {
                 "no ready agent recorded native session `{native_session_id}`; run `crest session-report` from the agent's block, or pass --sender-id"
             ))
         })
+    }
+
+    /// List live (`starting`, `ready`, or `retiring`) incarnations sharing canonical `cwd`,
+    /// excluding `exclude_agent_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite error.
+    pub fn list_live_agents_sharing_cwd(
+        &self,
+        cwd: &str,
+        exclude_agent_id: AgentId,
+    ) -> Result<Vec<SharedCwdAgent>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT a.id, i.id, a.public_name, a.home_cwd, i.backend_kind, i.state
+             FROM agents a
+             JOIN incarnations i ON i.agent_id = a.id
+             WHERE a.id != ?1
+               AND i.state IN ('starting', 'ready', 'retiring')
+             ORDER BY a.id ASC, i.id ASC",
+        )?;
+        let target = Path::new(cwd);
+        let mut out = Vec::new();
+        let rows = stmt.query_map(params![exclude_agent_id], |r| {
+            Ok((
+                r.get::<_, AgentId>(0)?,
+                r.get::<_, IncarnationId>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, IncarnationState>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (agent_id, incarnation_id, public_name, home_cwd, backend_kind, incarnation_state) =
+                row?;
+            if crate::paths::same_dir(Path::new(&home_cwd), target) {
+                out.push(SharedCwdAgent {
+                    agent_id,
+                    incarnation_id,
+                    public_name,
+                    backend_kind,
+                    incarnation_state,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Read attribution evidence for an exact `IncarnationId`.

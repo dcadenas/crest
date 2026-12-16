@@ -1,11 +1,22 @@
 #!/usr/bin/env bash
-# Portable session hook for Claude Code / Codex / agy running inside Rex.
+# Portable session hook for Claude Code / Codex / agy / Grok running inside Rex.
 # Reads hook JSON on stdin if present (falling back to CLI/env args) and reports
 # ($REX_BLOCK, backend, native_session_id) to crestd. Rex exports only $REX_BLOCK
 # into blocks; crestd resolves the session from the block.
 # For agy use `crest session-report --hook agy` on PreInvocation. Delegate
 # existing script registrations to the same parser and incarnation checks.
 set -euo pipefail
+
+CREST="${CREST_BIN:-}"
+if [ -z "$CREST" ]; then
+    if command -v crest >/dev/null 2>&1; then
+        CREST=crest
+    elif [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/crest" ]; then
+        CREST="$HOME/.local/bin/crest"
+    else
+        CREST=crest
+    fi
+fi
 
 AGY_STYLE=0
 finish() {
@@ -16,7 +27,7 @@ finish() {
 }
 
 report_agy() {
-    "${CREST_BIN:-crest}" session-report --hook agy 2>/dev/null || printf '{}\n'
+    "$CREST" session-report --hook agy 2>/dev/null || printf '{}\n'
     exit 0
 }
 
@@ -48,7 +59,11 @@ if [ -z "$SESSION_ID" ] && [ ! -t 0 ]; then
     fi
 fi
 
+if [ -z "$SESSION_ID" ] && [ -n "${GROK_SESSION_ID:-}" ]; then
+    SESSION_ID="$GROK_SESSION_ID"
+fi
+
 if [ -n "$SESSION_ID" ]; then
-    "${CREST_BIN:-crest}" session-report --session-id "$SESSION_ID" --backend "$BACKEND" >/dev/null 2>&1 || true
+    "$CREST" session-report --session-id "$SESSION_ID" --backend "$BACKEND" >/dev/null 2>&1 || true
 fi
 finish

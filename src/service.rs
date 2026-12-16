@@ -1527,7 +1527,10 @@ impl CrestService {
             None
         };
 
-        let start_json = json!({
+        let shared_cwd_agents = self
+            .store
+            .list_live_agents_sharing_cwd(&prepared.terminal.cwd, prepared.launch.agent_id)?;
+        let mut start_json = json!({
             "agent_id": prepared.launch.agent_id,
             "incarnation_id": prepared.launch.incarnation_id,
             "operation_id": prepared.launch.operation_id,
@@ -1539,6 +1542,14 @@ impl CrestService {
             "state": IncarnationState::Ready,
             "start_outcome": "succeeded",
         });
+        if !shared_cwd_agents.is_empty()
+            && let Value::Object(ref mut map) = start_json
+        {
+            map.insert(
+                "shared_cwd_agents".into(),
+                serde_json::to_value(&shared_cwd_agents).unwrap_or(Value::Null),
+            );
+        }
         Ok((start_json, initial_delivery))
     }
 
