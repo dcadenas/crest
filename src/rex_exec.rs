@@ -32,6 +32,7 @@ pub enum RexJob {
         block_id: String,
         label: String,
         window_label: Option<String>,
+        replaceable_window_labels: Vec<String>,
         with_faults: bool,
     },
     /// Close a Rex block via `block.close`.
@@ -489,6 +490,7 @@ fn run_bound_job(conn: &mut RexConnection, job: &RexJob) -> Result<RexJobResult,
             block_id,
             label,
             window_label,
+            replaceable_window_labels,
             with_faults,
             ..
         } => {
@@ -497,6 +499,7 @@ fn run_bound_job(conn: &mut RexConnection, job: &RexJob) -> Result<RexJobResult,
                 block_id,
                 label,
                 window_label.as_deref(),
+                replaceable_window_labels,
                 *with_faults,
             )?;
             Ok(RexJobResult::Unit)

@@ -758,6 +758,12 @@ impl DaemonState {
                 let label = prepared.new_name.clone();
                 let instance = self.service.rex_instance(prepared.incarnation_id);
                 let window_label = Some(label.clone());
+                let legacy_window_label =
+                    rex_window_label_for_cwd(&prepared.home_cwd, &prepared.old_name);
+                let mut replaceable_window_labels = vec![prepared.old_name.clone()];
+                if legacy_window_label != prepared.old_name {
+                    replaceable_window_labels.push(legacy_window_label);
+                }
                 self.pending_jobs.insert(
                     job_id,
                     PendingJob::RenameLabel {
@@ -773,6 +779,7 @@ impl DaemonState {
                         block_id,
                         label,
                         window_label,
+                        replaceable_window_labels,
                         with_faults: true,
                     },
                     instance,
@@ -975,6 +982,7 @@ impl DaemonState {
                     block_id: repair.block_id,
                     label: repair.block_label,
                     window_label: Some(repair.window_label),
+                    replaceable_window_labels: Vec::new(),
                     with_faults: false,
                 },
                 Ok(instance_id.to_string()),
@@ -1381,7 +1389,6 @@ impl DaemonState {
                 session_id,
                 block_id,
                 public_name,
-                home_cwd,
                 ..
             } = item
             else {
@@ -1390,7 +1397,7 @@ impl DaemonState {
             self.in_flight_auto_adopt_labels += 1;
             let job_id = self.alloc_job_id();
             let instance = self.service.rex_instance(launch.incarnation_id);
-            let window_label = Some(rex_window_label_for_cwd(&home_cwd, &public_name));
+            let window_label = Some(public_name.clone());
             self.pending_jobs.insert(
                 job_id,
                 PendingJob::AutoAdoptLabel {
@@ -1405,6 +1412,7 @@ impl DaemonState {
                     block_id,
                     label: public_name,
                     window_label,
+                    replaceable_window_labels: Vec::new(),
                     with_faults: false,
                 },
                 instance,
@@ -1509,7 +1517,7 @@ impl DaemonState {
                         backend_kind,
                     }) => {
                         let job_id = self.alloc_job_id();
-                        let window_label = Some(rex_window_label_for_cwd(&home_cwd, &public_name));
+                        let window_label = Some(public_name.clone());
                         self.pending_jobs.insert(
                             job_id,
                             PendingJob::AdoptLabel {
@@ -1530,6 +1538,7 @@ impl DaemonState {
                                 block_id,
                                 label: public_name,
                                 window_label,
+                                replaceable_window_labels: Vec::new(),
                                 with_faults: false,
                             },
                             self.service.rex_instance(launch.incarnation_id),

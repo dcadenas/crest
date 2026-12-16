@@ -158,15 +158,17 @@ pub fn rex_window_label_for_cwd(cwd: &str, fallback: &str) -> String {
 
 fn short_block_token(block_id: &str) -> String {
     let stripped = block_id.strip_prefix("block:").unwrap_or(block_id);
-    let alnum: String = stripped
+    let alnum: Vec<char> = stripped
         .chars()
         .filter(char::is_ascii_alphanumeric)
-        .take(8)
         .collect();
     if alnum.is_empty() {
         "blk".into()
     } else {
-        format!("b{alnum}")
+        // Use the random tail rather than the UUIDv7 timestamp prefix so concurrent blocks collide rarely.
+        let start = alnum.len().saturating_sub(8);
+        let tail: String = alnum[start..].iter().collect();
+        format!("b{tail}")
     }
 }
 
@@ -219,12 +221,23 @@ mod tests {
         assert_eq!(first, "crest");
 
         let second = aligned_live_name("/tmp/crest", block_id, ["crest"]).expect("suffixed");
-        assert_eq!(second, "crest-b9499c95d");
+        assert_eq!(second, "crest-b4b4bfd47");
         assert!(valid_crest_name(&second));
 
-        let err = aligned_live_name("/tmp/crest", block_id, ["crest", "crest-b9499c95d"])
+        let err = aligned_live_name("/tmp/crest", block_id, ["crest", "crest-b4b4bfd47"])
             .expect_err("double collision");
         assert!(err.0.contains("already in use"));
+    }
+
+    #[test]
+    fn uuidv7_collision_uses_random_tail_not_timestamp_prefix() {
+        let block_a = "block:01a27c65-6057-7537-a97a-a835cd173072";
+        let block_b = "block:01a27c65-6542-751a-88ad-ce36d90c1aed";
+        let alias_a = aligned_live_name("/tmp/demo-repo", block_a, ["demo-repo"]).expect("first");
+        let alias_b =
+            aligned_live_name("/tmp/demo-repo", block_b, ["demo-repo", &alias_a]).expect("second");
+        assert_eq!(alias_a, "demo-repo-bcd173072");
+        assert_eq!(alias_b, "demo-repo-bd90c1aed");
     }
 
     #[test]

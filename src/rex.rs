@@ -914,11 +914,11 @@ impl RexConnection {
         block_id: &str,
         label: &str,
     ) -> Result<(), RexError> {
-        self.set_block_label_with_faults(session_id, block_id, label, Some(label), false)
+        self.set_block_label_with_faults(session_id, block_id, label, Some(label), &[], false)
     }
 
     /// Update a block's display label in Rex, optionally enabling rename fault points
-    /// and syncing a single-pane default Rex window label.
+    /// and syncing a single-pane default or previously owned Rex window label.
     ///
     /// # Errors
     ///
@@ -929,6 +929,7 @@ impl RexConnection {
         block_id: &str,
         label: &str,
         window_label: Option<&str>,
+        replaceable_window_labels: &[String],
         with_faults: bool,
     ) -> Result<(), RexError> {
         if with_faults {
@@ -945,16 +946,22 @@ impl RexConnection {
             after_fault,
         )?;
         if let Some(win_label) = window_label {
-            self.sync_single_pane_default_window_label(session_id, block_id, win_label);
+            self.sync_single_pane_window_label(
+                session_id,
+                block_id,
+                win_label,
+                replaceable_window_labels,
+            );
         }
         Ok(())
     }
 
-    fn sync_single_pane_default_window_label(
+    fn sync_single_pane_window_label(
         &mut self,
         session_id: &str,
         block_id: &str,
         label: &str,
+        replaceable_window_labels: &[String],
     ) {
         let Ok(view) = self.request("session.view", &json!({ "session_id": session_id })) else {
             return;
@@ -969,7 +976,10 @@ impl RexConnection {
             if block_ids.len() == 1
                 && block_ids[0] == block_id
                 && current_label != label
-                && is_default_rex_window_label(current_label)
+                && (is_default_rex_window_label(current_label)
+                    || replaceable_window_labels
+                        .iter()
+                        .any(|old| old == current_label))
             {
                 let _ = self.request(
                     "session.set_window_label",

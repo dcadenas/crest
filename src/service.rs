@@ -15,8 +15,7 @@ use crate::domain::{
 };
 use crate::envelope;
 use crate::name::{
-    aligned_live_name, is_default_rex_label, is_default_rex_window_label, rex_window_label_for_cwd,
-    valid_crest_name,
+    aligned_live_name, is_default_rex_label, is_default_rex_window_label, valid_crest_name,
 };
 use crate::rex::{
     BlockObservation, PromptInjectionResult, RexError, RexSnapshot, SpawnPlacement, TerminalLaunch,
@@ -201,6 +200,8 @@ pub struct PreparedRename {
     pub operation_id: OperationId,
     pub rex_session_id: String,
     pub rex_block_id: String,
+    pub old_name: String,
+    pub home_cwd: String,
     pub new_name: String,
 }
 
@@ -961,7 +962,7 @@ impl CrestService {
                             .as_deref()
                             .is_some_and(is_default_rex_window_label)))
             {
-                let window_label = rex_window_label_for_cwd(&rec.home_cwd, &rec.public_name);
+                let window_label = rec.public_name.clone();
                 repairs.push(LabelRepair {
                     session_id: sess,
                     block_id: blk,
@@ -1242,7 +1243,7 @@ impl CrestService {
             self.resolve_or_derive_name(p.name.clone(), &p.cwd, &format!("{session_id}-new"))?;
 
         let (placement, has_placed_blocks) =
-            resolve_spawn_placement(caller, &p, &session_id, snapshot);
+            resolve_spawn_placement(caller, &p, &session_id, &public_name, snapshot);
 
         if self.workspace_trust_enabled {
             workspace_trust::prepare_workspace_trust(p.backend.kind(), &p.cwd).map_err(|err| {
@@ -1871,6 +1872,8 @@ impl CrestService {
             operation_id,
             rex_session_id,
             rex_block_id,
+            old_name: agent.public_name,
+            home_cwd: agent.home_cwd,
             new_name: p.new_name,
         })
     }
@@ -3887,6 +3890,7 @@ fn resolve_spawn_placement(
     caller: &CallerContext,
     p: &StartParams,
     session_id: &str,
+    public_name: &str,
     snapshot: &RexSnapshot,
 ) -> (SpawnPlacement, bool) {
     let placed_blocks: Vec<&BlockObservation> = snapshot
@@ -3918,7 +3922,11 @@ fn resolve_spawn_placement(
             focus: p.focus,
         },
         PlacementMode::Window => SpawnPlacement::Window {
-            window_label: p.window_label.clone(),
+            window_label: Some(
+                p.window_label
+                    .clone()
+                    .unwrap_or_else(|| public_name.to_string()),
+            ),
             focus: p.focus,
         },
         PlacementMode::Detached => SpawnPlacement::Detached,

@@ -523,7 +523,7 @@ fn known_agents_auto_adopt_shell_hosted_harnesses_with_cwd_names_and_exclusions(
     );
     rex.set_reply("block:pilot", "program_status", Some(json!({"records":[]})));
 
-    // 5. Subdirectory inside a git repo uses dir name for Crest alias and repo name for Rex window label.
+    // 5. Subdirectory inside a git repo uses dir name for both Crest alias and single-pane Rex window label.
     let repo_sub = dir.path().join("cool-repo").join("packages").join("web");
     std::fs::create_dir_all(dir.path().join("cool-repo").join(".git")).unwrap();
     std::fs::create_dir_all(&repo_sub).unwrap();
@@ -584,7 +584,7 @@ fn known_agents_auto_adopt_shell_hosted_harnesses_with_cwd_names_and_exclusions(
     assert_eq!(rex.block_label("block:repo_sub").as_deref(), Some("web"));
     assert_eq!(
         rex.window_label("window:block:repo_sub").as_deref(),
-        Some("cool-repo")
+        Some("web")
     );
 
     // Turn-1 agy PreInvocation hook binds native_session_id immediately.
@@ -878,4 +878,115 @@ fn shell_hosted_agent_readopts_on_same_seat_and_dir_only() {
         Some(shell_hosted_agent(900, "agy", "/work/app", None)),
     );
     assert_eq!(crest(&enabled, None, &["who"])["agents"], json!([]));
+}
+
+#[test]
+fn rename_syncs_crest_owned_or_legacy_single_pane_window_labels_only() {
+    let dir = tempdir().unwrap();
+    let rex = FakeRexServer::start(&dir.path().join("rex.sock"));
+    let sess = "session:rename-win";
+    rex.add_session(sess, "rename-win");
+    let repo_dir = dir.path().join("demo-repo");
+    std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    let cwd = repo_dir.to_str().unwrap();
+
+    let agy_proc = json!({
+        "child": {"pid": 41, "name": "agy", "cwd": cwd},
+        "foreground": {"pid": 41, "name": "agy", "cwd": cwd},
+        "last_exit": null
+    });
+
+    // 1. Window carrying the agent's current public alias.
+    rex.add_block(sess, "block:alias_win", "alias-one", cwd);
+    rex.set_window_label("window:block:alias_win", "alias-one");
+    rex.set_reply(
+        "block:alias_win",
+        "program_status",
+        Some(json!({"records":[]})),
+    );
+    rex.set_reply("block:alias_win", "process", Some(agy_proc.clone()));
+
+    // 2. Window carrying a legacy repo/dir label from an older Crest version.
+    rex.add_block(sess, "block:legacy_win", "alias-two", cwd);
+    rex.set_window_label("window:block:legacy_win", "demo-repo");
+    rex.set_reply(
+        "block:legacy_win",
+        "program_status",
+        Some(json!({"records":[]})),
+    );
+    rex.set_reply("block:legacy_win", "process", Some(agy_proc.clone()));
+
+    // 3. Window with an unrelated operator-customized title must stay untouched.
+    rex.add_block(sess, "block:custom_win", "alias-three", cwd);
+    rex.set_window_label("window:block:custom_win", "My Workspace");
+    rex.set_reply(
+        "block:custom_win",
+        "program_status",
+        Some(json!({"records":[]})),
+    );
+    rex.set_reply("block:custom_win", "process", Some(agy_proc));
+
+    let daemon = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &dir.path().join("rex.sock"),
+        40,
+        150,
+        None,
+        None,
+        &["--exclude-auto-adopt-session", sess],
+    );
+    daemon.wait_socket_ready();
+
+    for (blk, name) in [
+        ("block:alias_win", "alias-one"),
+        ("block:legacy_win", "alias-two"),
+        ("block:custom_win", "alias-three"),
+    ] {
+        crest(
+            &daemon,
+            None,
+            &[
+                "adopt",
+                "--rex-session",
+                sess,
+                "--rex-block",
+                blk,
+                "--name",
+                name,
+                "--backend",
+                "agy",
+                "--parentless",
+            ],
+        );
+    }
+
+    crest(
+        &daemon,
+        None,
+        &["rename", "alias-one", "--name", "alias-one-v2"],
+    );
+    assert_eq!(
+        rex.window_label("window:block:alias_win").as_deref(),
+        Some("alias-one-v2")
+    );
+
+    crest(
+        &daemon,
+        None,
+        &["rename", "alias-two", "--name", "alias-two-v2"],
+    );
+    assert_eq!(
+        rex.window_label("window:block:legacy_win").as_deref(),
+        Some("alias-two-v2")
+    );
+
+    crest(
+        &daemon,
+        None,
+        &["rename", "alias-three", "--name", "alias-three-v2"],
+    );
+    assert_eq!(
+        rex.window_label("window:block:custom_win").as_deref(),
+        Some("My Workspace")
+    );
 }

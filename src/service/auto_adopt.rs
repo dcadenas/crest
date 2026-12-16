@@ -9,8 +9,7 @@ use super::{
     SessionReportParams, parse_params,
 };
 use crate::name::{
-    aligned_live_name, is_default_rex_label, is_default_rex_window_label, rex_window_label_for_cwd,
-    valid_crest_name,
+    aligned_live_name, is_default_rex_label, is_default_rex_window_label, valid_crest_name,
 };
 use crate::rex::{BlockObservation, REX_TERMINAL_CREATOR, RexSnapshot, is_shell_program};
 
@@ -339,16 +338,11 @@ fn default_window_repair(block: &BlockObservation, public_name: &str) -> Option<
     {
         return None;
     }
-    let cwd = block
-        .cwd
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("/");
     Some(LabelRepair {
         session_id: block.session_id.clone(),
         block_id: block.block_id.clone(),
         block_label: public_name.to_string(),
-        window_label: rex_window_label_for_cwd(cwd, public_name),
+        window_label: public_name.to_string(),
     })
 }
 

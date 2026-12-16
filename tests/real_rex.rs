@@ -1015,3 +1015,176 @@ fn real_rex_auto_adopts_shell_launched_agent_and_blocks_shell_fallback() {
     }
     assert!(rex.capture(&sid, &blk).contains("hello relaunched agy"));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn real_rex_same_dir_window_labels_rename_and_uuidv7_suffix() {
+    let Some(rex_bin) = find_rex_binary() else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let repo_dir = dir.path().join("demo-repo");
+    std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_agy = bin_dir.join("agy");
+    std::fs::copy("/bin/cat", &fake_agy).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let signed = Command::new("codesign")
+            .args(["-f", "-s", "-"])
+            .arg(&fake_agy)
+            .output()
+            .expect("ad-hoc codesign fake agy");
+        assert!(
+            signed.status.success(),
+            "codesign fake agy failed: {}",
+            String::from_utf8_lossy(&signed.stderr)
+        );
+    }
+
+    let rex = RealRexServer::start(dir.path(), rex_bin);
+    let raw_new = rex.rex(&[
+        "new",
+        "throwaway",
+        "--cwd",
+        repo_dir.to_str().unwrap(),
+        "--json",
+        "--",
+        fake_agy.to_str().unwrap(),
+    ]);
+    let new_val: Value = serde_json::from_str(&raw_new).unwrap();
+    let same_dir_sid = new_val["session_id"].as_str().unwrap().to_string();
+    let blk1 = new_val["initial_windows"][0]["block_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let new_win = || {
+        let payload = json!({
+            "session_id": same_dir_sid,
+            "layout": {
+                "block": {
+                    "flavor": "com.superlogical.terminal.shell",
+                    "options": {
+                        "command": [fake_agy],
+                        "cwd": repo_dir,
+                        "shell": "none",
+                        "login": false
+                    }
+                }
+            }
+        })
+        .to_string();
+        let v: Value =
+            serde_json::from_str(&rex.rex(&["api", "call", "session.new_window", &payload]))
+                .unwrap();
+        v["block_ids"][0].as_str().unwrap().to_string()
+    };
+    let blk2 = new_win();
+    let blk3 = new_win();
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex.socket_path, 50, 150, None, None);
+    daemon.wait_socket_ready();
+
+    // Wait for all 3 same-dir throwaway blocks (started within ~1s, sharing UUIDv7 prefix) to auto-adopt.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut names = Vec::new();
+    while Instant::now() < deadline {
+        names.clear();
+        for blk in [&blk1, &blk2, &blk3] {
+            let (ok, out, _) = run_crest(&daemon, &[("REX_BLOCK", blk)], &["whoami"]);
+            if ok {
+                let v: Value = serde_json::from_str(&out).unwrap();
+                names.push(v["public_name"].as_str().unwrap().to_string());
+            }
+        }
+        if names.len() == 3 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        names.len(),
+        3,
+        "expected all 3 same-dir blocks auto-adopted: {names:?}"
+    );
+    let unique_names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique_names.len(),
+        3,
+        "expected distinct aliases: {names:?}"
+    );
+
+    // Each Rex single-pane window label must match its block's public alias, not collapse to `demo-repo`.
+    let view_raw = rex.rex(&[
+        "api",
+        "call",
+        "session.view",
+        &json!({ "session_id": same_dir_sid }).to_string(),
+    ]);
+    let view: Value = serde_json::from_str(&view_raw).unwrap();
+    for win in view["windows"].as_array().unwrap() {
+        let win_label = win["label"].as_str().unwrap();
+        let blk_label = win["layers"][0]["blocks"][0]["label"].as_str().unwrap();
+        assert_eq!(
+            win_label, blk_label,
+            "window label must match block public alias: {win}"
+        );
+    }
+
+    // Renaming a Crest agent must update both the Rex block label and its single-pane window label.
+    let target = names[1].clone();
+    run_json(&daemon, &[], &["rename", &target, "--name", "demo-renamed"]);
+    let after_rename: Value = serde_json::from_str(&rex.rex(&[
+        "api",
+        "call",
+        "session.view",
+        &json!({ "session_id": same_dir_sid }).to_string(),
+    ]))
+    .unwrap();
+    let renamed_win = after_rename["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["layers"][0]["blocks"][0]["label"] == "demo-renamed")
+        .expect("renamed block in view");
+    assert_eq!(renamed_win["label"], "demo-renamed");
+
+    // `crest start --placement window` without `--window-label` also uses `public_name` per window.
+    for name in ["alpha", "beta"] {
+        run_json(
+            &daemon,
+            &[],
+            &[
+                "start",
+                "--name",
+                name,
+                "--cwd",
+                repo_dir.to_str().unwrap(),
+                "--rex-session",
+                &same_dir_sid,
+                "--placement",
+                "window",
+                "--backend",
+                fake_agy.to_str().unwrap(),
+                "--parentless",
+            ],
+        );
+    }
+    let after_start: Value = serde_json::from_str(&rex.rex(&[
+        "api",
+        "call",
+        "session.view",
+        &json!({ "session_id": same_dir_sid }).to_string(),
+    ]))
+    .unwrap();
+    for expected in ["alpha", "beta"] {
+        let win = after_start["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["layers"][0]["blocks"][0]["label"] == expected)
+            .expect("started block in view");
+        assert_eq!(win["label"], expected);
+    }
+}
