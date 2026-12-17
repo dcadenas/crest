@@ -2273,6 +2273,150 @@ fn start_reports_shared_cwd_agents_without_blocking() {
     assert_eq!(shared_beta[0]["public_name"], "coord");
 }
 
+fn start_agy_worker_block(
+    daemon: &DaemonProcess,
+    coord_env: &[(&str, &str)],
+    name: &str,
+    cwd: &str,
+    extra_args: &[&str],
+) -> String {
+    let mut args = vec!["start", "--name", name, "--cwd", cwd, "--backend", "agy"];
+    args.extend_from_slice(extra_args);
+    run_json(daemon, coord_env, &args)["rex_block_id"]
+        .as_str()
+        .expect("rex_block_id")
+        .to_string()
+}
+
+fn assert_tell_held_blocked(
+    rex: &FakeRexServer,
+    daemon: &DaemonProcess,
+    coord_env: &[(&str, &str)],
+    target: &str,
+    block_id: &str,
+    body: &str,
+    expected_pastes: usize,
+) {
+    let held = run_json(daemon, coord_env, &["tell", target, "--body", body]);
+    assert_eq!(held["outcome"], "queued");
+    assert_eq!(held["hold_reason"], "interactive_blocked");
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(rex.pastes(block_id).len(), expected_pastes);
+}
+
+fn blocked_agy_status(msg: &str) -> Value {
+    json!({ "records": [{ "state": "blocked", "kind": "permission", "app": "antigravity", "msg": msg }] })
+}
+
+#[test]
+fn agy_passive_artifact_approve_plan_delivers_only_when_screen_shows_idle_composer() {
+    let dir = tempdir().expect("tempdir");
+    let work = dir.path().join("repo");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let work_str = work.to_str().expect("utf8 work");
+
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "coord", work_str);
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 35, 100, None, None);
+    daemon.wait_socket_ready();
+    let coord_env = [
+        ("REX_SESSION", "session:main"),
+        ("REX_BLOCK", "block:coord"),
+    ];
+    let _ = run_json(&daemon, &coord_env, &["adopt", "--name", "coord"]);
+
+    let auto_block = start_agy_worker_block(
+        &daemon,
+        &coord_env,
+        "autoagy",
+        work_str,
+        &[
+            "--",
+            "--settings",
+            r#"{"artifactReviewPolicy":"always-proceed"}"#,
+        ],
+    );
+    let manual_block = start_agy_worker_block(&daemon, &coord_env, "manualagy", work_str, &[]);
+
+    let rule = "─".repeat(40);
+    let idle_screen =
+        format!("Done\n1 artifact · /artifact to review\n{rule}\n>\n{rule}\nauto · Gemini 4 Neon");
+    let overlay_screen =
+        format!("Artifact Review\n> Proceed\nReject\n1 artifact · /artifact to review\n{rule}");
+    let approve_plan_status = blocked_agy_status("Approve plan");
+
+    // 1. Open /artifact overlay must still hold even with always-proceed.
+    rex.set_reply(
+        &auto_block,
+        "program_status",
+        Some(approve_plan_status.clone()),
+    );
+    rex.set_reply(
+        &auto_block,
+        "format",
+        Some(json!({ "content": overlay_screen })),
+    );
+    assert_tell_held_blocked(
+        &rex,
+        &daemon,
+        &coord_env,
+        "autoagy",
+        &auto_block,
+        "deliver once idle composer",
+        0,
+    );
+
+    // 2. Once screen shows passive footer + empty `>` composer, queued tell drains automatically.
+    rex.set_reply(
+        &auto_block,
+        "format",
+        Some(json!({ "content": idle_screen })),
+    );
+    wait_paste_contains(
+        &rex,
+        &auto_block,
+        "deliver once idle composer",
+        "passive Approve plan banner should unblock once idle composer is verified",
+    );
+    assert_eq!(rex.pastes(&auto_block).len(), 1);
+
+    // 3. A real permission modal with a different msg still holds on autoagy.
+    rex.set_reply(
+        &auto_block,
+        "program_status",
+        Some(blocked_agy_status("Allow shell command")),
+    );
+    assert_tell_held_blocked(
+        &rex,
+        &daemon,
+        &coord_env,
+        "autoagy",
+        &auto_block,
+        "must stay held on real modal",
+        1,
+    );
+
+    // 4. Without always-proceed or --dangerously-skip-permissions, Approve plan stays blocked.
+    rex.set_reply(&manual_block, "program_status", Some(approve_plan_status));
+    rex.set_reply(
+        &manual_block,
+        "format",
+        Some(json!({ "content": idle_screen })),
+    );
+    assert_tell_held_blocked(
+        &rex,
+        &daemon,
+        &coord_env,
+        "manualagy",
+        &manual_block,
+        "interactive worker stays held",
+        0,
+    );
+}
+
 fn spawn_replies_in_bg(
     daemon: &DaemonProcess,
     sender_id: &str,

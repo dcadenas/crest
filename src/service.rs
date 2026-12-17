@@ -2657,6 +2657,14 @@ impl CrestService {
             .flatten()
     }
 
+    /// Return whether `incarnation_id` permits bypassing `agy`'s passive `Approve plan` footer.
+    #[must_use]
+    pub fn allows_agy_passive_artifact(&self, incarnation_id: IncarnationId) -> bool {
+        self.store
+            .allows_agy_passive_artifact(incarnation_id)
+            .unwrap_or(false)
+    }
+
     /// Mark a `Ready` shell-hosted incarnation `lost` when its bound process exited.
     pub fn mark_incarnation_lost_process_exited(
         &mut self,

@@ -1084,6 +1084,7 @@ impl RexConnection {
         text: &str,
         observe_timeout: Duration,
         expected_foreground_pid: Option<i64>,
+        allow_agy_passive_artifact: bool,
     ) -> Result<PromptInjectionResult, RexError> {
         if let Some(pid) = expected_foreground_pid {
             let results = self.request_batch(&[
@@ -1100,7 +1101,12 @@ impl RexConnection {
             let status_val = iter
                 .next()
                 .ok_or_else(|| RexError::Malformed("missing program_status response".into()))??;
-            if let Some(held) = parse_blocked_modal_from_status(&status_val)? {
+            if let Some(held) = self.check_blocked_modal_from_status(
+                session_id,
+                block_id,
+                &status_val,
+                allow_agy_passive_artifact,
+            )? {
                 return Ok(held);
             }
             let proc_val = iter
@@ -1115,8 +1121,16 @@ impl RexConnection {
                     return Ok(PromptInjectionResult::TargetProcessExited { pid });
                 }
             }
-        } else if let Some(held) = self.check_blocked_modal(session_id, block_id)? {
-            return Ok(held);
+        } else {
+            let status_val = self.block_method(session_id, block_id, "program_status")?;
+            if let Some(held) = self.check_blocked_modal_from_status(
+                session_id,
+                block_id,
+                &status_val,
+                allow_agy_passive_artifact,
+            )? {
+                return Ok(held);
+            }
         }
 
         // A status event can race the response to input. Preserve events after the
@@ -1208,42 +1222,91 @@ impl RexConnection {
         })
     }
 
-    /// Verify that a shell-hosted bound agent `expected_pid` still owns `block_id`.
+    /// Verify delivery readiness (`program_status`, plus bound `process` when shell-hosted).
     ///
     /// # Errors
     ///
-    /// Returns [`RexError`] on transport drop or malformed Rex `process` payload.
-    pub(crate) fn check_status_and_process(
+    /// Returns [`RexError`] on transport drop or malformed Rex payload.
+    pub(crate) fn check_delivery_block_status(
         &mut self,
         session_id: &str,
         block_id: &str,
-        expected_foreground_pid: i64,
+        expected_foreground_pid: Option<i64>,
+        allow_agy_passive_artifact: bool,
     ) -> Result<(ForegroundProcessCheck, Option<OscStatusObservation>), RexError> {
-        let results = self.request_batch(&[
-            (
-                "block.method",
-                block_method_payload(session_id, block_id, "process"),
-            ),
-            (
-                "block.method",
-                block_method_payload(session_id, block_id, "program_status"),
-            ),
-        ])?;
-        let mut iter = results.into_iter();
-        let proc_val = iter
-            .next()
-            .ok_or_else(|| RexError::Malformed("missing process response".into()))??;
-        let check = parse_foreground_process_check(&proc_val, expected_foreground_pid)?;
-        if check != ForegroundProcessCheck::Active {
-            return Ok((check, None));
-        }
-        let status_val = iter
-            .next()
-            .ok_or_else(|| RexError::Malformed("missing program_status response".into()))??;
+        let (check, status_val) = if let Some(pid) = expected_foreground_pid {
+            let results = self.request_batch(&[
+                (
+                    "block.method",
+                    block_method_payload(session_id, block_id, "process"),
+                ),
+                (
+                    "block.method",
+                    block_method_payload(session_id, block_id, "program_status"),
+                ),
+            ])?;
+            let mut iter = results.into_iter();
+            let proc_val = iter
+                .next()
+                .ok_or_else(|| RexError::Malformed("missing process response".into()))??;
+            let check = parse_foreground_process_check(&proc_val, pid)?;
+            if check != ForegroundProcessCheck::Active {
+                return Ok((check, None));
+            }
+            let status_val = iter
+                .next()
+                .ok_or_else(|| RexError::Malformed("missing program_status response".into()))??;
+            (check, status_val)
+        } else {
+            let status_val = self.block_method(session_id, block_id, "program_status")?;
+            (ForegroundProcessCheck::Active, status_val)
+        };
         if !status_val["records"].is_array() {
             return Err(RexError::Malformed("program_status missing records".into()));
         }
-        Ok((check, parse_root_program_status(&status_val)))
+        let mut obs = parse_root_program_status(&status_val);
+        if obs.as_ref().is_some_and(|s| s.state == OscState::Blocked)
+            && allow_agy_passive_artifact
+            && is_agy_passive_artifact_status(&status_val)
+            && self.verify_agy_passive_artifact_screen(session_id, block_id)
+        {
+            obs = None;
+        }
+        Ok((check, obs))
+    }
+
+    fn verify_agy_passive_artifact_screen(&mut self, session_id: &str, block_id: &str) -> bool {
+        let payload = json!({
+            "session_id": session_id,
+            "block_id": block_id,
+            "method": "format",
+            "args": { "area": { "from": { "tag": "active", "x": 0, "y": 0 } } },
+        });
+        let Ok(reply) = self.request("block.method", &payload) else {
+            return false;
+        };
+        reply["content"]
+            .as_str()
+            .is_some_and(is_agy_passive_artifact_screen)
+    }
+
+    fn check_blocked_modal_from_status(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        status_val: &Value,
+        allow_agy_passive_artifact: bool,
+    ) -> Result<Option<PromptInjectionResult>, RexError> {
+        let Some(held) = parse_blocked_modal_from_status(status_val)? else {
+            return Ok(None);
+        };
+        if allow_agy_passive_artifact
+            && is_agy_passive_artifact_status(status_val)
+            && self.verify_agy_passive_artifact_screen(session_id, block_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(held))
     }
 
     /// Verify that a shell-hosted bound agent `expected_pid` still owns `block_id`.
@@ -1259,16 +1322,6 @@ impl RexConnection {
     ) -> Result<ForegroundProcessCheck, RexError> {
         let proc_val = self.block_method(session_id, block_id, "process")?;
         parse_foreground_process_check(&proc_val, expected_pid)
-    }
-
-    fn check_blocked_modal(
-        &mut self,
-        session_id: &str,
-        block_id: &str,
-    ) -> Result<Option<PromptInjectionResult>, RexError> {
-        // Even a conflicting second root cannot override an explicit modal.
-        let status_val = self.block_method(session_id, block_id, "program_status")?;
-        parse_blocked_modal_from_status(&status_val)
     }
 
     fn check_clear_preflight(
@@ -1638,6 +1691,64 @@ fn parse_blocked_modal_from_status(
         }));
     }
     Ok(None)
+}
+
+fn is_agy_passive_artifact_status(status_val: &Value) -> bool {
+    let blocked: Vec<&Value> = root_records(status_val)
+        .filter(|r| r["state"] == "blocked")
+        .collect();
+    !blocked.is_empty()
+        && blocked.iter().all(|rec| {
+            rec.get("app").and_then(Value::as_str) == Some("antigravity")
+                && OscBlockedKind::from_rex(rec.get("kind").and_then(Value::as_str))
+                    == Some(OscBlockedKind::Permission)
+                && rec.get("msg").and_then(Value::as_str) == Some("Approve plan")
+        })
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    line.chars().count() >= 10 && line.chars().all(|ch| ch == '─')
+}
+
+fn is_passive_artifact_banner(line: &str) -> bool {
+    let Some(prefix) = line.strip_suffix("· /artifact to review") else {
+        return false;
+    };
+    let Some((count_str, noun)) = prefix.trim().split_once(' ') else {
+        return false;
+    };
+    matches!(noun, "artifact" | "artifacts")
+        && !count_str.is_empty()
+        && count_str.bytes().all(|b| b.is_ascii_digit())
+        && count_str.parse::<u64>().is_ok_and(|n| n >= 1)
+}
+
+fn is_agy_passive_artifact_screen(content: &str) -> bool {
+    let lines: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    for tail in 0..=2 {
+        if lines.len() < tail + 4 {
+            continue;
+        }
+        let bottom_idx = lines.len() - 1 - tail;
+        if lines[bottom_idx + 1..]
+            .iter()
+            .any(|l| is_horizontal_rule(l))
+        {
+            continue;
+        }
+        if is_horizontal_rule(lines[bottom_idx])
+            && lines[bottom_idx - 1] == ">"
+            && is_horizontal_rule(lines[bottom_idx - 2])
+            && is_passive_artifact_banner(lines[bottom_idx - 3])
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn build_spawn_request(
@@ -2142,5 +2253,70 @@ mod tests {
         assert_eq!(b.cwd.as_deref(), Some("/tmp/b"));
         assert_eq!(b.window_label.as_deref(), Some("Repo"));
         server.join().expect("server join");
+    }
+
+    #[test]
+    fn agy_passive_artifact_screen_and_status_checks_match_only_idle_composer() {
+        let rule = "─".repeat(40);
+        let idle_one = format!(
+            "summary\n1 artifact · /artifact to review\n{rule}\n>\n{rule}\nauto · Gemini 4 Neon\n"
+        );
+        assert!(is_agy_passive_artifact_screen(&idle_one));
+
+        let idle_many_two_tail = format!(
+            "2 artifacts · /artifact to review\n{rule}\n>\n{rule}\n? for shortcuts\nauto · Gemini 4 Neon\n"
+        );
+        assert!(is_agy_passive_artifact_screen(&idle_many_two_tail));
+
+        let idle_zero_tail = format!("1 artifact · /artifact to review\n{rule}\n>\n{rule}");
+        assert!(is_agy_passive_artifact_screen(&idle_zero_tail));
+
+        let artifact_overlay = format!(
+            "Artifact Review\n> Proceed\nReject\n1 artifact · /artifact to review\n{rule}\n[Esc to close]\n"
+        );
+        assert!(!is_agy_passive_artifact_screen(&artifact_overlay));
+
+        let typing_in_composer =
+            format!("1 artifact · /artifact to review\n{rule}\n> draft text\n{rule}\nauto\n");
+        assert!(!is_agy_passive_artifact_screen(&typing_in_composer));
+
+        let menu_choice = format!("1 artifact · /artifact to review\n{rule}\n> Allow\n{rule}\n");
+        assert!(!is_agy_passive_artifact_screen(&menu_choice));
+
+        let spoofed_in_scrollback = format!(
+            "1 artifact · /artifact to review\n{rule}\n>\n{rule}\nlater tool output\n{rule}\n> Allow once\n{rule}\n"
+        );
+        assert!(!is_agy_passive_artifact_screen(&spoofed_in_scrollback));
+
+        assert!(is_agy_passive_artifact_status(&json!({
+            "records": [{
+                "state": "blocked",
+                "kind": "permission",
+                "app": "antigravity",
+                "msg": "Approve plan"
+            }]
+        })));
+        assert!(!is_agy_passive_artifact_status(&json!({
+            "records": [{
+                "state": "blocked",
+                "kind": "permission",
+                "app": "antigravity",
+                "msg": "Allow shell command"
+            }]
+        })));
+        assert!(!is_agy_passive_artifact_status(&json!({
+            "records": [{
+                "state": "blocked",
+                "kind": "question",
+                "app": "antigravity",
+                "msg": "Approve plan"
+            }]
+        })));
+        assert!(!is_agy_passive_artifact_status(&json!({
+            "records": [
+                { "state": "blocked", "kind": "permission", "app": "antigravity", "msg": "Approve plan" },
+                { "state": "blocked", "kind": "permission", "app": "claude", "msg": "Allow tool" }
+            ]
+        })));
     }
 }

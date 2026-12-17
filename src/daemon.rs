@@ -1020,6 +1020,9 @@ impl DaemonState {
         let session_id = task.item.rex_session_id.clone();
         let instance = self.service.rex_instance(task.item.target_incarnation_id);
         let expected_foreground_pid = task.item.bound_foreground_pid;
+        let allow_agy_passive_artifact = self
+            .service
+            .allows_agy_passive_artifact(task.item.target_incarnation_id);
         self.active_blocks.insert(block_key.clone());
         let job_id = self.alloc_job_id();
         self.pending_jobs
@@ -1030,6 +1033,7 @@ impl DaemonState {
                 session_id,
                 block_id: block_key,
                 expected_foreground_pid,
+                allow_agy_passive_artifact,
             },
             instance,
         );
@@ -1840,6 +1844,9 @@ impl DaemonState {
                 let instance = self.service.rex_instance(task.item.target_incarnation_id);
                 let observe_timeout = self.service.observe_timeout();
                 let expected_foreground_pid = task.item.bound_foreground_pid;
+                let allow_agy_passive_artifact = self
+                    .service
+                    .allows_agy_passive_artifact(task.item.target_incarnation_id);
                 self.pending_jobs
                     .insert(job_id, PendingJob::DeliveryInject { task });
                 self.exec.submit_bound(
@@ -1850,6 +1857,7 @@ impl DaemonState {
                         text,
                         observe_timeout,
                         expected_foreground_pid,
+                        allow_agy_passive_artifact,
                     },
                     instance,
                 );
@@ -2290,6 +2298,9 @@ impl DaemonState {
             let text = work.envelope_text.clone();
             let observe_timeout = self.service.observe_timeout();
             let expected_foreground_pid = self.service.bound_foreground_pid(work.incarnation_id);
+            let allow_agy_passive_artifact = self
+                .service
+                .allows_agy_passive_artifact(work.incarnation_id);
             self.pending_jobs
                 .insert(job_id, PendingJob::RenewInject { work });
             self.exec.submit_bound(
@@ -2300,6 +2311,7 @@ impl DaemonState {
                     text,
                     observe_timeout,
                     expected_foreground_pid,
+                    allow_agy_passive_artifact,
                 },
                 instance,
             );

@@ -48,6 +48,7 @@ pub enum RexJob {
         session_id: String,
         block_id: String,
         expected_foreground_pid: Option<i64>,
+        allow_agy_passive_artifact: bool,
     },
     /// Poll `program_status` once for non-blocking `start --wait-ready`.
     WaitReadyStep {
@@ -63,6 +64,7 @@ pub enum RexJob {
         text: String,
         observe_timeout: Duration,
         expected_foreground_pid: Option<i64>,
+        allow_agy_passive_artifact: bool,
     },
     /// Submit a backend clear command with time for the slash menu to settle.
     ClearBlock {
@@ -520,8 +522,15 @@ fn run_bound_job(conn: &mut RexConnection, job: &RexJob) -> Result<RexJobResult,
             session_id,
             block_id,
             expected_foreground_pid,
+            allow_agy_passive_artifact,
             ..
-        } => execute_check_block_status(conn, session_id, block_id, *expected_foreground_pid),
+        } => execute_check_block_status(
+            conn,
+            session_id,
+            block_id,
+            *expected_foreground_pid,
+            *allow_agy_passive_artifact,
+        ),
         RexJob::WaitReadyStep {
             session_id,
             block_id,
@@ -533,6 +542,7 @@ fn run_bound_job(conn: &mut RexConnection, job: &RexJob) -> Result<RexJobResult,
             text,
             observe_timeout,
             expected_foreground_pid,
+            allow_agy_passive_artifact,
             ..
         } => conn
             .inject_prompt(
@@ -541,6 +551,7 @@ fn run_bound_job(conn: &mut RexConnection, job: &RexJob) -> Result<RexJobResult,
                 text,
                 *observe_timeout,
                 *expected_foreground_pid,
+                *allow_agy_passive_artifact,
             )
             .map(RexJobResult::Prompt),
         RexJob::ClearBlock {
@@ -560,16 +571,21 @@ fn execute_check_block_status(
     session_id: &str,
     block_id: &str,
     expected_foreground_pid: Option<i64>,
+    allow_agy_passive_artifact: bool,
 ) -> Result<RexJobResult, RexError> {
-    if let Some(pid) = expected_foreground_pid {
-        let (check, obs) = conn.check_status_and_process(session_id, block_id, pid)?;
-        return match check {
-            ForegroundProcessCheck::Active => Ok(RexJobResult::ProgramStatus(obs)),
-            ForegroundProcessCheck::BusyChild => Ok(RexJobResult::ForegroundBusy),
-            ForegroundProcessCheck::Exited => Ok(RexJobResult::TargetProcessExited { pid }),
-        };
+    let (check, obs) = conn.check_delivery_block_status(
+        session_id,
+        block_id,
+        expected_foreground_pid,
+        allow_agy_passive_artifact,
+    )?;
+    match check {
+        ForegroundProcessCheck::Active => Ok(RexJobResult::ProgramStatus(obs)),
+        ForegroundProcessCheck::BusyChild => Ok(RexJobResult::ForegroundBusy),
+        ForegroundProcessCheck::Exited => Ok(RexJobResult::TargetProcessExited {
+            pid: expected_foreground_pid.unwrap_or(0),
+        }),
     }
-    execute_program_status(conn, session_id, block_id)
 }
 
 fn execute_program_status(
@@ -798,6 +814,7 @@ mod tests {
                 session_id: "session:1".into(),
                 block_id: "block:1".into(),
                 expected_foreground_pid: None,
+                allow_agy_passive_artifact: false,
             },
             Ok("inst-1".into()),
         );
@@ -807,6 +824,7 @@ mod tests {
                 session_id: "session:1".into(),
                 block_id: "block:1".into(),
                 expected_foreground_pid: None,
+                allow_agy_passive_artifact: false,
             },
             Ok("inst-2".into()),
         );

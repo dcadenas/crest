@@ -127,6 +127,31 @@ pub(crate) struct ExpectedSession {
     pub native_session_id: Option<String>,
 }
 
+/// Return whether `agy` launch args permit bypassing the passive `Approve plan` artifact footer.
+#[must_use]
+pub(crate) fn agy_args_allow_passive_artifact_review(args: &[String]) -> bool {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--dangerously-skip-permissions" {
+            return true;
+        }
+        let raw_settings = if arg == "--settings" {
+            args.get(idx + 1).map(String::as_str)
+        } else {
+            arg.strip_prefix("--settings=")
+        };
+        if let Some(raw) = raw_settings
+            && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw)
+            && map.get("artifactReviewPolicy").and_then(Value::as_str) == Some("always-proceed")
+        {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
 /// Durable agent summary joined with its latest incarnation if present.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecord {
@@ -784,6 +809,33 @@ impl Store {
             .conn
             .prepare_cached("SELECT bound_foreground_pid FROM incarnations WHERE id=?1")?
             .query_row([incarnation], |r| r.get(0))?)
+    }
+
+    /// Return whether `incarnation_id` is an `agy` seat launched with non-interactive artifact review policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn allows_agy_passive_artifact(
+        &self,
+        incarnation_id: IncarnationId,
+    ) -> Result<bool, StoreError> {
+        let row: Option<(String, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT backend_kind, COALESCE(backend_args_json, '[]')
+                 FROM incarnations WHERE id = ?1",
+            )?
+            .query_row([incarnation_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((backend_kind, args_json)) = row else {
+            return Ok(false);
+        };
+        if backend_kind != "agy" {
+            return Ok(false);
+        }
+        let args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
+        Ok(agy_args_allow_passive_artifact_review(&args))
     }
 
     /// Mark a `Ready` incarnation `lost` after its bound shell-hosted process exited.
@@ -5663,5 +5715,26 @@ mod tests {
             .resolve_by_incarnation_id(launch.incarnation_id)
             .unwrap();
         assert_eq!(rec.incarnation_state, Some(IncarnationState::Lost));
+    }
+
+    #[test]
+    fn agy_args_allow_passive_artifact_review_checks_flags_and_settings() {
+        assert!(!agy_args_allow_passive_artifact_review(&[]));
+        assert!(!agy_args_allow_passive_artifact_review(&[
+            "--model".into(),
+            "gemini-4-neon".into(),
+            "--settings".into(),
+            r#"{"artifactReviewPolicy":"request-review"}"#.into(),
+        ]));
+        assert!(agy_args_allow_passive_artifact_review(&[
+            "--dangerously-skip-permissions".into(),
+        ]));
+        assert!(agy_args_allow_passive_artifact_review(&[
+            "--settings".into(),
+            r#"{"artifactReviewPolicy":"always-proceed"}"#.into(),
+        ]));
+        assert!(agy_args_allow_passive_artifact_review(&[
+            r#"--settings={"artifactReviewPolicy":"always-proceed"}"#.into(),
+        ]));
     }
 }
