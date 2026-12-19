@@ -460,6 +460,16 @@ pub struct DeclaredLaunch {
     pub operation_id: OperationId,
 }
 
+/// Predecessor incarnation demoted to `superseded` when a replacement commits `ready`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupersededPredecessor {
+    pub incarnation_id: IncarnationId,
+    pub public_name: String,
+    pub rex_instance_id: Option<String>,
+    pub rex_session_id: String,
+    pub rex_block_id: String,
+}
+
 /// Result of queuing a new message + delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueuedMessage {
@@ -1252,12 +1262,12 @@ impl Store {
     pub(crate) fn bind_named_block(
         &mut self,
         spec: LaunchSpec<'_>,
-    ) -> Result<DeclaredLaunch, StoreError> {
+    ) -> Result<(DeclaredLaunch, Vec<SupersededPredecessor>), StoreError> {
         let tx = self.conn.transaction()?;
         let launch = Self::declare_launch_tx(&tx, spec)?;
-        Self::commit_launch_ready_tx(&tx, launch, spec.rex_block_id, spec.now_ms)?;
+        let superseded = Self::commit_launch_ready_tx(&tx, launch, spec.rex_block_id, spec.now_ms)?;
         tx.commit()?;
-        Ok(launch)
+        Ok((launch, superseded))
     }
 
     fn declare_launch_tx(
@@ -1372,7 +1382,8 @@ impl Store {
     /// Commit a `start`, `handoff`, or `adopt` operation as `accepted` and promote its incarnation to `ready`.
     ///
     /// Atomically demotes any superseded handoff predecessor (including interrupted
-    /// handoffs on the same adopted seat) to `superseded`.
+    /// handoffs on the same adopted seat) to `superseded`, returning each newly
+    /// superseded predecessor (direct predecessor first).
     ///
     /// # Errors
     ///
@@ -1382,11 +1393,35 @@ impl Store {
         launch: DeclaredLaunch,
         rex_block_id: &str,
         now_ms: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<SupersededPredecessor>, StoreError> {
         let tx = self.conn.transaction()?;
-        Self::commit_launch_ready_tx(&tx, launch, rex_block_id, now_ms)?;
+        let superseded = Self::commit_launch_ready_tx(&tx, launch, rex_block_id, now_ms)?;
         tx.commit()?;
-        Ok(())
+        Ok(superseded)
+    }
+
+    fn load_live_predecessor_tx(
+        tx: &Transaction<'_>,
+        pred_id: IncarnationId,
+    ) -> Result<Option<SupersededPredecessor>, StoreError> {
+        Ok(tx
+            .query_row(
+                "SELECT i.id, a.public_name, i.rex_instance_id, i.rex_session_id, i.rex_block_id
+                 FROM incarnations i
+                 JOIN agents a ON a.id = i.agent_id
+                 WHERE i.id = ?1 AND i.state IN ('starting', 'ready')",
+                params![pred_id],
+                |r| {
+                    Ok(SupersededPredecessor {
+                        incarnation_id: r.get(0)?,
+                        public_name: r.get(1)?,
+                        rex_instance_id: r.get(2)?,
+                        rex_session_id: r.get(3)?,
+                        rex_block_id: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     fn commit_launch_ready_tx(
@@ -1394,7 +1429,7 @@ impl Store {
         launch: DeclaredLaunch,
         rex_block_id: &str,
         now_ms: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<SupersededPredecessor>, StoreError> {
         let row: (Option<IncarnationId>, String, String, String) = tx.query_row(
             "SELECT i.supersedes_incarnation_id, i.rex_session_id, o.kind,
                     COALESCE(i.backend_args_json, '[]')
@@ -1405,8 +1440,12 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         let (supersedes, rex_session_id, op_kind, _) = row;
+        let mut demoted = Vec::new();
 
         if let Some(pred_id) = supersedes {
+            if let Some(pred) = Self::load_live_predecessor_tx(tx, pred_id)? {
+                demoted.push(pred);
+            }
             tx.execute(
                 "UPDATE incarnations SET state = 'superseded', ended_at_ms = ?1
                  WHERE id = ?2 AND state IN ('starting', 'ready')",
@@ -1442,6 +1481,11 @@ impl Store {
                 rows.collect::<Result<Vec<_>, _>>()?
             };
             for pred_id in interrupted_preds {
+                if !demoted.iter().any(|p| p.incarnation_id == pred_id)
+                    && let Some(pred) = Self::load_live_predecessor_tx(tx, pred_id)?
+                {
+                    demoted.push(pred);
+                }
                 tx.execute(
                     "UPDATE incarnations SET state = 'superseded', ended_at_ms = ?1
                      WHERE id = ?2 AND state IN ('starting', 'ready')",
@@ -1470,7 +1514,7 @@ impl Store {
             "UPDATE operations SET outcome = 'accepted', updated_at_ms = ?1 WHERE id = ?2",
             params![now_ms, launch.operation_id],
         )?;
-        Ok(())
+        Ok(demoted)
     }
 
     /// Commit a failed, rejected, or unknown launch outcome cleanly.
@@ -4981,7 +5025,7 @@ mod tests {
             .conn
             .execute_batch("DROP TRIGGER fail_binding")
             .unwrap();
-        let bound = store.bind_named_block(agent).unwrap();
+        let (bound, _) = store.bind_named_block(agent).unwrap();
         assert_eq!(
             store.resolve_ready_by_name("reader").unwrap().agent_id,
             bound.agent_id

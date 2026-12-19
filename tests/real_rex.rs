@@ -1188,3 +1188,116 @@ fn real_rex_same_dir_window_labels_rename_and_uuidv7_suffix() {
         assert_eq!(win["label"], expected);
     }
 }
+
+fn window_for_block<'a>(windows: &'a [Value], block_id: &str) -> Option<&'a Value> {
+    windows
+        .iter()
+        .find(|w| w["layers"][0]["blocks"][0]["block_id"] == block_id)
+}
+
+#[test]
+fn real_rex_handoff_relabels_superseded_window_and_allows_explicit_close() {
+    let Some(rex_bin) = find_rex_binary() else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let repo_dir = dir.path().join("handoff-repo");
+    std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+
+    let rex = RealRexServer::start(dir.path(), rex_bin);
+    let raw_new = rex.rex(&[
+        "new",
+        "throwaway",
+        "--cwd",
+        repo_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    let sid = serde_json::from_str::<Value>(&raw_new).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex.socket_path, 50, 150, None, None);
+    daemon.wait_socket_ready();
+
+    let started = run_json(
+        &daemon,
+        &[],
+        &[
+            "start",
+            "--name",
+            "handoff-demo",
+            "--cwd",
+            repo_dir.to_str().unwrap(),
+            "--rex-session",
+            &sid,
+            "--placement",
+            "window",
+            "--backend",
+            "/bin/cat",
+            "--parentless",
+        ],
+    );
+    let old_inc = started["incarnation_id"].as_i64().unwrap();
+    let old_blk = started["rex_block_id"].as_str().unwrap().to_string();
+
+    let handed = run_json(
+        &daemon,
+        &[("REX_BLOCK", &old_blk)],
+        &[
+            "handoff",
+            "--replace",
+            "handoff-demo",
+            "--cwd",
+            repo_dir.to_str().unwrap(),
+            "--placement",
+            "window",
+            "--backend",
+            "/bin/cat",
+        ],
+    );
+    let new_inc = handed["incarnation_id"].as_i64().unwrap();
+    let new_blk = handed["rex_block_id"].as_str().unwrap().to_string();
+    assert_eq!(handed["superseded_incarnation_id"], old_inc);
+    assert_eq!(handed["superseded_rex_block_id"], old_blk);
+
+    let expected_old = format!("handoff-demo (old #{old_inc})");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut old_relabeled = false;
+    while Instant::now() < deadline {
+        let view_arg = json!({ "session_id": sid }).to_string();
+        let view: Value =
+            serde_json::from_str(&rex.rex(&["api", "call", "session.view", &view_arg])).unwrap();
+        let windows = view["windows"].as_array().unwrap();
+        if let (Some(ow), Some(nw)) = (
+            window_for_block(windows, &old_blk),
+            window_for_block(windows, &new_blk),
+        ) && ow["label"] == expected_old
+            && ow["layers"][0]["blocks"][0]["label"] == expected_old
+            && nw["label"] == "handoff-demo"
+            && nw["layers"][0]["blocks"][0]["label"] == "handoff-demo"
+        {
+            old_relabeled = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        old_relabeled,
+        "expected real Rex window & block for {old_blk} relabeled to `{expected_old}`"
+    );
+
+    let old_inc_str = old_inc.to_string();
+    let closed = run_json(
+        &daemon,
+        &[],
+        &["retire", "--incarnation", &old_inc_str, "--close-block"],
+    );
+    assert_eq!(closed["closed_block"], true);
+    assert_eq!(closed["state"], "superseded");
+
+    let who = run_json(&daemon, &[], &["who", "handoff-demo"]);
+    assert_eq!(who["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(who["agents"][0]["incarnation_id"], new_inc);
+    assert_eq!(who["agents"][0]["incarnation_state"], "ready");
+}

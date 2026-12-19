@@ -74,6 +74,8 @@ for a matching window title. Global caller flags go before the command.
   crest handoff --replace 12 --cwd /path/to/repo --backend codex --tell --body "take over"
   ```
 
+  On success, the response includes `superseded_incarnation_id` and `superseded_rex_block_id`, keeps the predecessor block running as rollback context, and automatically relabels the old block (and single-pane alias/default window) to `<name> (old #<id>)` unless customized or reused.
+
 - `rename`: atomically update a `Ready` agent's public alias and Rex block label:
 
   ```sh
@@ -118,7 +120,7 @@ for a matching window title. Global caller flags go before the command.
 
   Soft `retire` marks the incarnation `retired`, leaves the Rex block open (allowing later `adopt` or continuation), and transitions active obligations owed by that agent to `orphaned`. Passing `--close-block` declares retirement intent, calls Rex `block.close` on the exact `(rex_session_id, rex_block_id)`, and handles transport ambiguity via `unknown` + `recover`.
 
-  `handoff` leaves the superseded predecessor's block running. To close it, run `crest retire --incarnation <superseded-id> --close-block`: only the block closes; the incarnation stays `superseded` and nothing is orphaned. Crest refuses (`seat_occupied`) if a live incarnation shares that block.
+  `handoff` leaves the superseded predecessor's block running and relabeled `<name> (old #<id>)`. To close it, run `crest retire --incarnation <superseded-id> --close-block` (with optional `--if-idle`): only the block closes; the incarnation stays `superseded` and nothing is orphaned. Crest refuses (`seat_occupied`) if a live incarnation shares that block.
 
 - Socket waiters (`waiter-register`, `waiter-retire`): read [socket-waiters](socket-waiters.md).
 

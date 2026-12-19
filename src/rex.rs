@@ -102,7 +102,7 @@ pub struct OscStatusObservation {
 /// A supervisor may narrow a close to an idle agent still in its own workspace.
 #[derive(Debug, Clone)]
 pub struct RetireGuard {
-    pub name: String,
+    pub allowed_labels: Vec<String>,
     pub cwd: String,
 }
 
@@ -917,6 +917,44 @@ impl RexConnection {
         self.set_block_label_with_faults(session_id, block_id, label, Some(label), &[], false)
     }
 
+    /// Update a block's display label only if its current Rex label still matches `expected_alias`
+    /// or a Rex default label (so custom operator labels are never overwritten).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RexError`] if Rex rejects the query/rename or disconnects.
+    pub fn set_block_label_if_matches(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        label: &str,
+        window_label: Option<&str>,
+        replaceable_window_labels: &[String],
+        expected_alias: &str,
+    ) -> Result<(), RexError> {
+        let listing = self.request("session.list_blocks", &json!({ "session_id": session_id }))?;
+        let Some(seat) = listing["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| b["block_id"] == block_id)
+        else {
+            return Ok(());
+        };
+        let current = seat["label"].as_str().unwrap_or("");
+        if current != expected_alias && !crate::name::is_default_rex_label(current) {
+            return Ok(());
+        }
+        self.set_block_label_with_faults(
+            session_id,
+            block_id,
+            label,
+            window_label,
+            replaceable_window_labels,
+            false,
+        )
+    }
+
     /// Update a block's display label in Rex, optionally enabling rename fault points
     /// and syncing a single-pane default or previously owned Rex window label.
     ///
@@ -1015,7 +1053,9 @@ impl RexConnection {
             return Err(RetireGuard::refused("the bound Rex block is missing"));
         };
         if matches.next().is_some()
-            || seat["label"] != guard.name
+            || !seat["label"]
+                .as_str()
+                .is_some_and(|lbl| guard.allowed_labels.iter().any(|allowed| allowed == lbl))
             || seat["creator_name"] != REX_TERMINAL_CREATOR
         {
             return Err(RetireGuard::refused(

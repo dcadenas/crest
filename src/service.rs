@@ -15,7 +15,8 @@ use crate::domain::{
 };
 use crate::envelope;
 use crate::name::{
-    aligned_live_name, is_default_rex_label, is_default_rex_window_label, valid_crest_name,
+    aligned_live_name, is_default_rex_label, is_default_rex_window_label, superseded_rex_label,
+    valid_crest_name,
 };
 use crate::rex::{
     BlockObservation, PromptInjectionResult, RexError, RexSnapshot, SpawnPlacement, TerminalLaunch,
@@ -24,7 +25,7 @@ use crate::rex::{
 use crate::store::{
     AgentRecord, DEFAULT_REMIND_INTERVAL_MS, DeclaredLaunch, IdempotencyCheck, LaunchSpec,
     NewMessageSpec, ObligationRecord, QueuedDelivery, RecoveryReport, Store, StoreError,
-    TellScheduleSpec,
+    SupersededPredecessor, TellScheduleSpec,
 };
 use crate::store_renew::{ClearRecord, RenewClearWork, RenewInjectWork, RenewSpec};
 use crate::store_waiter::{
@@ -180,7 +181,7 @@ pub struct PreparedStart {
 #[derive(Debug, Clone)]
 pub enum PreparedAdopt {
     /// Block already carried the desired label; launch committed immediately.
-    Ready(Value),
+    Ready(Value, Vec<LabelRepair>),
     /// Block needs `session.set_block_label` before committing `ready`.
     NeedsLabel {
         launch: DeclaredLaunch,
@@ -721,13 +722,17 @@ pub struct CrestService {
     workspace_trust_enabled: bool,
 }
 
-/// Block and single-pane default window label repair emitted by snapshot reconciliation.
+/// Block and single-pane default window label repair emitted by snapshot reconciliation
+/// or post-handoff predecessor disambiguation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabelRepair {
     pub session_id: String,
     pub block_id: String,
     pub block_label: String,
     pub window_label: String,
+    pub only_if_block_label: Option<String>,
+    pub replaceable_window_labels: Vec<String>,
+    pub rex_instance_id: Option<String>,
 }
 
 impl CrestService {
@@ -968,6 +973,9 @@ impl CrestService {
                     block_id: blk,
                     block_label: rec.public_name,
                     window_label,
+                    only_if_block_label: None,
+                    replaceable_window_labels: Vec::new(),
+                    rex_instance_id: None,
                 });
             }
         }
@@ -1494,10 +1502,12 @@ impl CrestService {
         prepared: &PreparedStart,
         block_id: &str,
         now_ms: i64,
-    ) -> Result<(Value, InitialStartDelivery), ServiceError> {
+    ) -> Result<(Value, InitialStartDelivery, Vec<LabelRepair>), ServiceError> {
         test_fault::pause("start_after_response_before_commit");
-        self.store
+        let superseded = self
+            .store
             .commit_launch_ready(prepared.launch, block_id, now_ms)?;
+        let repairs = self.build_superseded_label_repairs(&superseded);
 
         let initial_delivery = if let Some(init) = &prepared.initial_message {
             let recipient = self.store.resolve_by_id(prepared.launch.agent_id, true)?;
@@ -1542,15 +1552,24 @@ impl CrestService {
             "state": IncarnationState::Ready,
             "start_outcome": "succeeded",
         });
-        if !shared_cwd_agents.is_empty()
-            && let Value::Object(ref mut map) = start_json
-        {
-            map.insert(
-                "shared_cwd_agents".into(),
-                serde_json::to_value(&shared_cwd_agents).unwrap_or(Value::Null),
-            );
+        if let Value::Object(ref mut map) = start_json {
+            if let Some(pred) = superseded.first() {
+                map.insert(
+                    "superseded_incarnation_id".into(),
+                    json!(pred.incarnation_id),
+                );
+                if !pred.rex_block_id.starts_with("pending:") {
+                    map.insert("superseded_rex_block_id".into(), json!(pred.rex_block_id));
+                }
+            }
+            if !shared_cwd_agents.is_empty() {
+                map.insert(
+                    "shared_cwd_agents".into(),
+                    serde_json::to_value(&shared_cwd_agents).unwrap_or(Value::Null),
+                );
+            }
         }
-        Ok((start_json, initial_delivery))
+        Ok((start_json, initial_delivery, repairs))
     }
 
     /// Attach `initial_message` receipt onto a committed `start` / `handoff` response.
@@ -1692,18 +1711,22 @@ impl CrestService {
             });
         }
 
-        let launch = self.store.bind_named_block(spec)?;
-        Ok(PreparedAdopt::Ready(json!({
-            "agent_id": launch.agent_id,
-            "incarnation_id": launch.incarnation_id,
-            "operation_id": launch.operation_id,
-            "public_name": public_name,
-            "home_cwd": home_cwd,
-            "rex_session_id": session_id,
-            "rex_block_id": block_id,
-            "backend_kind": backend_kind,
-            "state": IncarnationState::Ready,
-        })))
+        let (launch, demoted) = self.store.bind_named_block(spec)?;
+        let repairs = self.build_superseded_label_repairs(&demoted);
+        Ok(PreparedAdopt::Ready(
+            json!({
+                "agent_id": launch.agent_id,
+                "incarnation_id": launch.incarnation_id,
+                "operation_id": launch.operation_id,
+                "public_name": public_name,
+                "home_cwd": home_cwd,
+                "rex_session_id": session_id,
+                "rex_block_id": block_id,
+                "backend_kind": backend_kind,
+                "state": IncarnationState::Ready,
+            }),
+            repairs,
+        ))
     }
 
     /// Complete an `adopt` after `session.set_block_label` returns.
@@ -1722,7 +1745,7 @@ impl CrestService {
         backend_kind: &str,
         res: Result<(), RexError>,
         now_ms: i64,
-    ) -> Result<Value, ServiceError> {
+    ) -> Result<(Value, Vec<LabelRepair>), ServiceError> {
         if let Err(err) = res {
             self.store.commit_launch_outcome(
                 launch,
@@ -1734,18 +1757,22 @@ impl CrestService {
             )?;
             return Err(err.into());
         }
-        self.store.commit_launch_ready(launch, block_id, now_ms)?;
-        Ok(json!({
-            "agent_id": launch.agent_id,
-            "incarnation_id": launch.incarnation_id,
-            "operation_id": launch.operation_id,
-            "public_name": public_name,
-            "home_cwd": home_cwd,
-            "rex_session_id": session_id,
-            "rex_block_id": block_id,
-            "backend_kind": backend_kind,
-            "state": IncarnationState::Ready,
-        }))
+        let superseded = self.store.commit_launch_ready(launch, block_id, now_ms)?;
+        let repairs = self.build_superseded_label_repairs(&superseded);
+        Ok((
+            json!({
+                "agent_id": launch.agent_id,
+                "incarnation_id": launch.incarnation_id,
+                "operation_id": launch.operation_id,
+                "public_name": public_name,
+                "home_cwd": home_cwd,
+                "rex_session_id": session_id,
+                "rex_block_id": block_id,
+                "backend_kind": backend_kind,
+                "state": IncarnationState::Ready,
+            }),
+            repairs,
+        ))
     }
 
     /// Commit or settle an automatic `session.set_block_label` operation.
@@ -1759,10 +1786,11 @@ impl CrestService {
         block_id: &str,
         res: Result<(), RexError>,
         now_ms: i64,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<Vec<LabelRepair>, ServiceError> {
         match res {
             Ok(()) => {
-                self.store.commit_launch_ready(launch, block_id, now_ms)?;
+                let superseded = self.store.commit_launch_ready(launch, block_id, now_ms)?;
+                Ok(self.build_superseded_label_repairs(&superseded))
             }
             Err(err @ RexError::Rejected { .. }) => {
                 self.store.commit_launch_outcome(
@@ -1773,6 +1801,7 @@ impl CrestService {
                     &err.to_string(),
                     now_ms,
                 )?;
+                Ok(Vec::new())
             }
             Err(err) => {
                 self.store.commit_launch_outcome(
@@ -1783,9 +1812,47 @@ impl CrestService {
                     &err.to_string(),
                     now_ms,
                 )?;
+                Ok(Vec::new())
             }
         }
-        Ok(())
+    }
+
+    fn build_superseded_label_repairs(
+        &self,
+        superseded: &[SupersededPredecessor],
+    ) -> Vec<LabelRepair> {
+        let mut repairs = Vec::new();
+        for pred in superseded {
+            if pred.rex_block_id.starts_with("pending:") {
+                continue;
+            }
+            let Some(instance_id) = pred
+                .rex_instance_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if self
+                .store
+                .seat_has_live_incarnation(&pred.rex_session_id, &pred.rex_block_id)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let target_label = superseded_rex_label(&pred.public_name, pred.incarnation_id);
+            repairs.push(LabelRepair {
+                session_id: pred.rex_session_id.clone(),
+                block_id: pred.rex_block_id.clone(),
+                block_label: target_label.clone(),
+                window_label: target_label,
+                only_if_block_label: Some(pred.public_name.clone()),
+                replaceable_window_labels: vec![pred.public_name.clone()],
+                rex_instance_id: Some(instance_id),
+            });
+        }
+        repairs
     }
 
     fn resolve_adopt_identity(
@@ -2481,18 +2548,8 @@ impl CrestService {
             self.resolve_target(p.target.as_deref(), p.agent_id)?
         };
 
-        if p.if_idle
-            && (agent.incarnation_state != Some(IncarnationState::Ready)
-                || !self
-                    .store
-                    .list_pending_obligations(Some(agent.agent_id))?
-                    .is_empty())
-        {
-            return Err(ServiceError::Invalid {
-                code: "retire_guard_failed",
-                message: "guarded close requires a ready incarnation with no outstanding asks"
-                    .into(),
-            });
+        if p.if_idle {
+            self.validate_retire_if_idle(&agent)?;
         }
         if !p.close_block {
             let (operation_id, incarnation_id, orphaned) =
@@ -2521,20 +2578,40 @@ impl CrestService {
             ServiceError::Store(StoreError::NotFound("missing rex_block_id".into()))
         })?;
 
+        let guard = p
+            .if_idle
+            .then(|| build_retire_guard(&agent, incarnation_id));
+
         let operation_id = self.store.declare_retire(&agent, now_ms)?;
         self.store.mark_operation_submitted(operation_id, now_ms)?;
         Ok(PreparedRetire::CloseBlock {
             operation_id,
             agent_id: agent.agent_id,
             incarnation_id,
-            guard: p.if_idle.then(|| crate::rex::RetireGuard {
-                name: agent.public_name.clone(),
-                cwd: agent.home_cwd,
-            }),
+            guard,
             public_name: agent.public_name,
             rex_session_id,
             rex_block_id,
         })
+    }
+
+    fn validate_retire_if_idle(&self, agent: &AgentRecord) -> Result<(), ServiceError> {
+        match agent.incarnation_state {
+            Some(IncarnationState::Ready)
+                if self
+                    .store
+                    .list_pending_obligations(Some(agent.agent_id))?
+                    .is_empty() =>
+            {
+                Ok(())
+            }
+            Some(IncarnationState::Superseded) => Ok(()),
+            _ => Err(ServiceError::Invalid {
+                code: "retire_guard_failed",
+                message: "guarded close requires a ready incarnation with no outstanding asks, or a superseded incarnation"
+                    .into(),
+            }),
+        }
     }
 
     /// Commit the outcome of `retire --close-block` after Rex `block.close` completes.
@@ -3903,6 +3980,20 @@ fn validate_launch_params(p: &StartParams) -> Result<(), ServiceError> {
         });
     }
     Ok(())
+}
+
+fn build_retire_guard(
+    agent: &AgentRecord,
+    incarnation_id: IncarnationId,
+) -> crate::rex::RetireGuard {
+    let mut allowed_labels = vec![agent.public_name.clone()];
+    if agent.incarnation_state == Some(IncarnationState::Superseded) {
+        allowed_labels.push(superseded_rex_label(&agent.public_name, incarnation_id));
+    }
+    crate::rex::RetireGuard {
+        allowed_labels,
+        cwd: agent.home_cwd.clone(),
+    }
 }
 
 fn resolve_spawn_placement(

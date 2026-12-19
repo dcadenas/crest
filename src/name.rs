@@ -156,6 +156,15 @@ pub fn rex_window_label_for_cwd(cwd: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
+/// Format a non-alias display label for a superseded handoff predecessor block/window.
+#[must_use]
+pub fn superseded_rex_label(
+    public_name: &str,
+    incarnation_id: crate::domain::IncarnationId,
+) -> String {
+    format!("{public_name} (old #{incarnation_id})")
+}
+
 fn short_block_token(block_id: &str) -> String {
     let stripped = block_id.strip_prefix("block:").unwrap_or(block_id);
     let alnum: Vec<char> = stripped
@@ -301,5 +310,25 @@ mod tests {
             "scratch-notes"
         );
         assert_eq!(rex_window_label_for_cwd("/", "fallback"), "fallback");
+    }
+
+    #[test]
+    fn formats_unique_non_alias_superseded_rex_label() {
+        let inc42 = crate::domain::IncarnationId::new(42).expect("inc 42");
+        let label = superseded_rex_label("pilot-dev", inc42);
+        assert_eq!(label, "pilot-dev (old #42)");
+        assert!(!valid_crest_name(&label));
+        assert!(!is_default_rex_label(&label));
+        assert!(!is_default_rex_window_label(&label));
+
+        let max_name = "a".repeat(CREST_NAME_MAX);
+        let max_id = crate::domain::IncarnationId::new(i64::MAX).expect("max inc");
+        let max_label = superseded_rex_label(&max_name, max_id);
+        assert!(max_label.len() <= 128);
+        assert!(!max_label.chars().any(char::is_control));
+
+        let inc1159 = crate::domain::IncarnationId::new(1159).expect("inc 1159");
+        let second = superseded_rex_label("pilot-dev", inc1159);
+        assert_ne!(label, second);
     }
 }

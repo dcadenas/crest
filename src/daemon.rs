@@ -780,6 +780,7 @@ impl DaemonState {
                         label,
                         window_label,
                         replaceable_window_labels,
+                        only_if_block_label: None,
                         with_faults: true,
                     },
                     instance,
@@ -962,16 +963,22 @@ impl DaemonState {
             .map_err(|error| {
                 RexError::Unavailable(format!("could not reconcile snapshot: {error}"))
             })?;
-        self.submit_label_repairs(repairs, &snapshot.instance_id);
+        self.submit_label_repairs(repairs, Some(&snapshot.instance_id));
         Ok(())
     }
 
     fn submit_label_repairs(
         &mut self,
         repairs: Vec<crate::service::LabelRepair>,
-        instance_id: &str,
+        fallback_instance_id: Option<&str>,
     ) {
         for repair in repairs {
+            let Some(instance_id) = repair
+                .rex_instance_id
+                .or_else(|| fallback_instance_id.map(str::to_owned))
+            else {
+                continue;
+            };
             let job_id = self.alloc_job_id();
             self.pending_jobs
                 .insert(job_id, PendingJob::BackgroundLabelRepair);
@@ -982,10 +989,11 @@ impl DaemonState {
                     block_id: repair.block_id,
                     label: repair.block_label,
                     window_label: Some(repair.window_label),
-                    replaceable_window_labels: Vec::new(),
+                    replaceable_window_labels: repair.replaceable_window_labels,
+                    only_if_block_label: repair.only_if_block_label,
                     with_faults: false,
                 },
-                Ok(instance_id.to_string()),
+                Ok(instance_id),
             );
         }
     }
@@ -1155,7 +1163,10 @@ impl DaemonState {
                 {
                     Ok(outcome) => {
                         auto_adopt_labels = outcome.pending_labels;
-                        self.submit_label_repairs(outcome.window_repairs, &snapshot.instance_id);
+                        self.submit_label_repairs(
+                            outcome.window_repairs,
+                            Some(&snapshot.instance_id),
+                        );
                     }
                     Err(error) => {
                         ev.result = Err(RexError::Unavailable(format!(
@@ -1177,12 +1188,14 @@ impl DaemonState {
         match pending {
             PendingJob::BackgroundLabelRepair => {}
             PendingJob::AutoAdoptLabel { launch, block_id } => {
-                let _ = self.service.commit_auto_adopt_label(
+                if let Ok(repairs) = self.service.commit_auto_adopt_label(
                     launch,
                     &block_id,
                     ev.result.map(|_| ()),
                     now_ms,
-                );
+                ) {
+                    self.submit_label_repairs(repairs, None);
+                }
                 self.in_flight_auto_adopt_labels =
                     self.in_flight_auto_adopt_labels.saturating_sub(1);
                 if self.in_flight_auto_adopt_labels == 0 {
@@ -1282,7 +1295,7 @@ impl DaemonState {
                 home_cwd,
                 backend_kind,
             } => {
-                let res = self.service.finish_adopt_label(
+                let res = match self.service.finish_adopt_label(
                     launch,
                     &session_id,
                     &block_id,
@@ -1291,7 +1304,13 @@ impl DaemonState {
                     &backend_kind,
                     ev.result.map(|_| ()),
                     now_ms,
-                );
+                ) {
+                    Ok((val, repairs)) => {
+                        self.submit_label_repairs(repairs, None);
+                        Ok(val)
+                    }
+                    Err(err) => Err(err),
+                };
                 self.send_client_result(client_id, &req, res);
             }
             PendingJob::RenameLabel {
@@ -1417,6 +1436,7 @@ impl DaemonState {
                     label: public_name,
                     window_label,
                     replaceable_window_labels: Vec::new(),
+                    only_if_block_label: None,
                     with_faults: false,
                 },
                 instance,
@@ -1509,7 +1529,8 @@ impl DaemonState {
                     &snapshot,
                     req_now_ms,
                 ) {
-                    Ok(PreparedAdopt::Ready(val)) => {
+                    Ok(PreparedAdopt::Ready(val, repairs)) => {
+                        self.submit_label_repairs(repairs, Some(&snapshot.instance_id));
                         self.send_client_result(client_id, &req, Ok(val));
                     }
                     Ok(PreparedAdopt::NeedsLabel {
@@ -1543,6 +1564,7 @@ impl DaemonState {
                                 label: public_name,
                                 window_label,
                                 replaceable_window_labels: Vec::new(),
+                                only_if_block_label: None,
                                 with_faults: false,
                             },
                             self.service.rex_instance(launch.incarnation_id),
@@ -1737,10 +1759,12 @@ impl DaemonState {
     ) {
         self.snapshot_floor = self.next_job_id;
         match self.service.commit_start_ready(prepared, block_id, now_ms) {
-            Ok((start_json, None)) => {
+            Ok((start_json, None, repairs)) => {
+                self.submit_label_repairs(repairs, None);
                 self.send_client_result(client_id, &req, Ok(start_json));
             }
-            Ok((start_json, Some((item, recipient_name, settle_ms)))) => {
+            Ok((start_json, Some((item, recipient_name, settle_ms)), repairs)) => {
+                self.submit_label_repairs(repairs, None);
                 // Keep delivery marked active so periodic tick() won't inject before settle elapses.
                 self.active_deliveries.insert(item.delivery_id);
                 if settle_ms == 0 {

@@ -209,7 +209,7 @@ const COMMANDS: &[CommandHelp] = &[
         usage: &["handoff --replace INCARNATION-ID|ALIAS <start flags...>"],
         notes: &[
             "The logical identity and its asks carry over.",
-            "The old block keeps running; close it with `crest retire --incarnation <old-id> --close-block`.",
+            "The old block keeps running and is relabeled `<name> (old #<id>)`; close it with `crest retire --incarnation <superseded-id> --close-block`.",
         ],
     },
     CommandHelp {
@@ -228,7 +228,7 @@ const COMMANDS: &[CommandHelp] = &[
         ],
         notes: &[
             "Without --close-block the Rex block stays open.",
-            "--if-idle requires a ready --incarnation, no active asks and a verified idle or done Rex block.",
+            "--if-idle requires `--incarnation ID --close-block` and a verified idle/done Rex block (plus no active asks when retiring a ready incarnation).",
             "--incarnation ID --close-block also closes a superseded handoff predecessor's block.",
         ],
     },

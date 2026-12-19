@@ -192,7 +192,10 @@ impl CrestService {
                 },
                 now_ms,
             )?;
-            debug_assert!(matches!(binding, PreparedAdopt::Ready(_)));
+            debug_assert!(matches!(binding, PreparedAdopt::Ready(_, _)));
+            if let PreparedAdopt::Ready(_, repairs) = binding {
+                window_repairs.extend(repairs);
+            }
             if let Some(repair) = default_window_repair(block, &block.label) {
                 window_repairs.push(repair);
             }
@@ -318,7 +321,8 @@ impl CrestService {
             newly_claimed.push(public_name.clone());
             match prepared {
                 PreparedAdopt::NeedsLabel { .. } => pending_labels.push(prepared),
-                PreparedAdopt::Ready(_) => {
+                PreparedAdopt::Ready(_, repairs) => {
+                    window_repairs.extend(repairs);
                     if let Some(repair) = default_window_repair(block, &public_name) {
                         window_repairs.push(repair);
                     }
@@ -343,6 +347,9 @@ fn default_window_repair(block: &BlockObservation, public_name: &str) -> Option<
         block_id: block.block_id.clone(),
         block_label: public_name.to_string(),
         window_label: public_name.to_string(),
+        only_if_block_label: None,
+        replaceable_window_labels: Vec::new(),
+        rex_instance_id: None,
     })
 }
 

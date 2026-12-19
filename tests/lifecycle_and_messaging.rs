@@ -3632,3 +3632,355 @@ fn reply_to_progress_id_hints_only_for_own_active_owed_ask() {
     // 4. Unknown ID: generic not-found with no progress-reply hint.
     assert_generic_reply_not_found(&daemon, &worker_env, "999999", &ask_id, "missing");
 }
+
+#[test]
+fn handoff_relabels_superseded_predecessor_twice_and_prevents_auto_adoption() {
+    let dir = tempdir().expect("tempdir");
+    let repo = dir.path().to_str().expect("utf8 cwd").to_string();
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:w1", "", &repo);
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon.wait_socket_ready();
+
+    let w1 = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:w1")],
+        &["adopt", "--name", "worker", "--backend", "codex"],
+    );
+    let inc1 = w1["incarnation_id"].as_i64().expect("inc1");
+    assert_eq!(rex.block_label("block:w1").as_deref(), Some("worker"));
+    assert_eq!(
+        rex.window_label("window:block:w1").as_deref(),
+        Some("worker")
+    );
+
+    let h1 = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:w1")],
+        &[
+            "handoff",
+            "--replace",
+            "worker",
+            "--cwd",
+            &repo,
+            "--backend",
+            "agy",
+            "--placement",
+            "window",
+        ],
+    );
+    let inc2 = h1["incarnation_id"].as_i64().expect("inc2");
+    let blk2 = h1["rex_block_id"].as_str().expect("blk2").to_string();
+    assert_eq!(h1["superseded_incarnation_id"], inc1);
+    assert_eq!(h1["superseded_rex_block_id"], "block:w1");
+
+    let expected_old1 = format!("worker (old #{inc1})");
+    wait_until(
+        || {
+            rex.block_label("block:w1").as_deref() == Some(expected_old1.as_str())
+                && rex.window_label("window:block:w1").as_deref() == Some(expected_old1.as_str())
+        },
+        "first handoff relabels block:w1 and its single-pane window",
+    );
+    assert_eq!(rex.block_label(&blk2).as_deref(), Some("worker"));
+    assert_eq!(
+        rex.window_label(&format!("window:{blk2}")).as_deref(),
+        Some("worker")
+    );
+
+    let h2 = run_json(
+        &daemon,
+        &[("REX_BLOCK", blk2.as_str())],
+        &[
+            "handoff",
+            "--replace",
+            "worker",
+            "--cwd",
+            &repo,
+            "--backend",
+            "claude",
+            "--placement",
+            "window",
+        ],
+    );
+    let inc3 = h2["incarnation_id"].as_i64().expect("inc3");
+    let blk3 = h2["rex_block_id"].as_str().expect("blk3").to_string();
+    assert_eq!(h2["superseded_incarnation_id"], inc2);
+    assert_eq!(h2["superseded_rex_block_id"], blk2);
+
+    let expected_old2 = format!("worker (old #{inc2})");
+    wait_until(
+        || {
+            rex.block_label(&blk2).as_deref() == Some(expected_old2.as_str())
+                && rex.window_label(&format!("window:{blk2}")).as_deref()
+                    == Some(expected_old2.as_str())
+        },
+        "second handoff relabels blk2 uniquely",
+    );
+    assert_eq!(
+        rex.block_label("block:w1").as_deref(),
+        Some(expected_old1.as_str())
+    );
+
+    // Snapshot refresh must not auto-adopt either superseded block; `worker` stays uniquely inc3.
+    let who = run_json(&daemon, &[], &["who", "worker", "--refresh"]);
+    let agents = who["agents"].as_array().expect("agents");
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0]["incarnation_id"], inc3);
+    assert_eq!(agents[0]["rex_block_id"], blk3);
+    let (old_ok, _, old_err) = run_crest(&daemon, &[("REX_BLOCK", "block:w1")], &["whoami"]);
+    assert!(!old_ok && old_err.contains("caller_unknown"), "{old_err}");
+}
+
+#[test]
+fn handoff_preserves_predecessor_label_on_failure_and_custom_labels() {
+    let dir = tempdir().expect("tempdir");
+    let repo = dir.path().to_str().expect("utf8 cwd").to_string();
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    for blk in ["block:alpha", "block:beta", "block:delta"] {
+        rex.add_block("session:main", blk, "", &repo);
+    }
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon.wait_socket_ready();
+
+    // 1. Failed handoff leaves Ready predecessor untouched.
+    let _ = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:alpha")],
+        &["adopt", "--name", "alpha", "--backend", "codex"],
+    );
+    rex.set_spawn_osc_state("blocked");
+    let (ok, _, err) = run_crest(
+        &daemon,
+        &[],
+        &[
+            "handoff",
+            "--replace",
+            "alpha",
+            "--cwd",
+            &repo,
+            "--backend",
+            "codex",
+            "--wait-ready",
+            "--readiness-timeout-ms",
+            "50",
+        ],
+    );
+    assert!(!ok && err.contains("agent_not_ready"), "{err}");
+    assert_eq!(rex.block_label("block:alpha").as_deref(), Some("alpha"));
+    assert_eq!(
+        rex.window_label("window:block:alpha").as_deref(),
+        Some("alpha")
+    );
+    rex.set_spawn_osc_state("idle");
+
+    // 2. Custom window label stays preserved when single-pane predecessor block is relabeled.
+    let beta = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:beta")],
+        &["adopt", "--name", "beta", "--backend", "codex"],
+    );
+    let beta_inc = beta["incarnation_id"].as_i64().expect("beta_inc");
+    rex.set_window_label("window:block:beta", "Keep Window");
+    let _ = run_json(
+        &daemon,
+        &[],
+        &[
+            "handoff",
+            "--replace",
+            "beta",
+            "--cwd",
+            &repo,
+            "--backend",
+            "agy",
+            "--placement",
+            "window",
+        ],
+    );
+    let beta_old = format!("beta (old #{beta_inc})");
+    wait_until(
+        || rex.block_label("block:beta").as_deref() == Some(beta_old.as_str()),
+        "beta block relabeled",
+    );
+    assert_eq!(
+        rex.window_label("window:block:beta").as_deref(),
+        Some("Keep Window")
+    );
+
+    // 3. Custom operator block label is never overwritten on handoff.
+    let _ = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:delta")],
+        &["adopt", "--name", "delta", "--backend", "codex"],
+    );
+    rex.set_seat("block:delta", "Custom User Tab", &repo);
+    let _ = run_json(
+        &daemon,
+        &[],
+        &[
+            "handoff",
+            "--replace",
+            "delta",
+            "--cwd",
+            &repo,
+            "--backend",
+            "agy",
+            "--placement",
+            "window",
+        ],
+    );
+    let _ = run_json(&daemon, &[], &["who", "delta", "--refresh"]);
+    assert_eq!(
+        rex.block_label("block:delta").as_deref(),
+        Some("Custom User Tab")
+    );
+}
+
+#[test]
+fn handoff_preserves_multipane_window_label_when_relabeling_predecessor() {
+    let dir = tempdir().expect("tempdir");
+    let repo = dir.path().to_str().expect("utf8 cwd").to_string();
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:gamma", "", &repo);
+    rex.add_block("session:main", "block:side", "", &repo);
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon.wait_socket_ready();
+
+    let gamma = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:gamma")],
+        &["adopt", "--name", "gamma", "--backend", "codex"],
+    );
+    let gamma_inc = gamma["incarnation_id"].as_i64().expect("gamma_inc");
+    rex.set_block_window("block:side", "window:block:gamma");
+    rex.set_window_label("window:block:gamma", "gamma");
+    let _ = run_json(
+        &daemon,
+        &[],
+        &[
+            "handoff",
+            "--replace",
+            "gamma",
+            "--cwd",
+            &repo,
+            "--backend",
+            "agy",
+            "--placement",
+            "window",
+        ],
+    );
+    let gamma_old = format!("gamma (old #{gamma_inc})");
+    wait_until(
+        || rex.block_label("block:gamma").as_deref() == Some(gamma_old.as_str()),
+        "gamma block relabeled",
+    );
+    assert_eq!(
+        rex.window_label("window:block:gamma").as_deref(),
+        Some("gamma")
+    );
+}
+
+#[test]
+fn retire_if_idle_closes_superseded_predecessor_without_blocking_on_successor_asks() {
+    let dir = tempdir().expect("tempdir");
+    let repo = dir.path().to_str().expect("utf8 cwd").to_string();
+    let rex_sock = dir.path().join("rex.sock");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "", &repo);
+    rex.add_block("session:main", "block:w1", "", &repo);
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon.wait_socket_ready();
+
+    let coord = [("REX_BLOCK", "block:coord")];
+    run_json(&daemon, &coord, &["adopt", "--name", "coord"]);
+    let old = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:w1")],
+        &["adopt", "--name", "worker", "--backend", "codex"],
+    );
+    let old_inc = old["incarnation_id"].as_i64().expect("old_inc").to_string();
+
+    let handed = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:w1")],
+        &[
+            "handoff",
+            "--replace",
+            "worker",
+            "--cwd",
+            &repo,
+            "--backend",
+            "agy",
+            "--placement",
+            "window",
+        ],
+    );
+    let new_blk = handed["rex_block_id"]
+        .as_str()
+        .expect("new_blk")
+        .to_string();
+    let expected_old = format!("worker (old #{old_inc})");
+    wait_until(
+        || rex.block_label("block:w1").as_deref() == Some(expected_old.as_str()),
+        "old block relabeled to superseded marker",
+    );
+
+    // Give the live replacement incarnation an open ask.
+    let ask = run_json(
+        &daemon,
+        &coord,
+        &["ask", "worker", "--body", "keep working"],
+    );
+    let ask_id = ask["message_id"].as_i64().expect("ask_id").to_string();
+
+    // While the superseded block itself is working, --if-idle refuses.
+    rex.set_osc_status("block:w1", "working", None, false);
+    let (busy_ok, _, busy_err) = run_crest(
+        &daemon,
+        &[],
+        &[
+            "retire",
+            "--incarnation",
+            &old_inc,
+            "--close-block",
+            "--if-idle",
+        ],
+    );
+    assert!(
+        !busy_ok && busy_err.contains("retire_guard_failed"),
+        "{busy_err}"
+    );
+    assert!(rex.block_exists("block:w1"));
+
+    // Once the superseded block is idle, --if-idle succeeds despite the successor's open ask.
+    rex.set_osc_status("block:w1", "idle", None, false);
+    let closed = run_json(
+        &daemon,
+        &[],
+        &[
+            "retire",
+            "--incarnation",
+            &old_inc,
+            "--close-block",
+            "--if-idle",
+        ],
+    );
+    assert_eq!(closed["closed_block"], true);
+    assert_eq!(closed["state"], "superseded");
+    assert!(!rex.block_exists("block:w1"));
+    assert!(rex.block_exists(&new_blk));
+
+    let ask_info = run_json(&daemon, &coord, &["ask-info", &ask_id]);
+    assert_eq!(ask_info["state"], "open");
+}
