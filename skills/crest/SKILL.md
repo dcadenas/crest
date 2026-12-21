@@ -26,6 +26,7 @@ If the recipient is missing from `crest who`, check `crest who --all` and `rex l
 - **After a Rex restart** · [Check the original thread](references/lifecycle.md#after-a-rex-restart) before resuming or adopting. Even the same block ID can now lead to a shell.
 - **Your own block** · Check `crest whoami`. If unbound, `crest adopt` uses `$REX_BLOCK`. Choose `--name NAME` for a default label.
 - **New worker** · `crest start` registers the worker at launch. Known coding harnesses launched directly in Rex register automatically by default; see [automatic registration](references/lifecycle.md#automatic-registration) and reserve `crestd --auto-adopt-session SID` for custom programs in a dedicated session.
+- **Remote peer** · For an agent on another machine, check `crest peer list` and `crest who --host LABEL`, then address it as `LABEL:ALIAS` (or `--host LABEL`). See [messaging](references/messaging.md#cross-host-peers-peer).
 
 Keep your own sender identity when contacting the peer. An operator outside Rex can use `crest tell NAME --from-operator --file ./update.md`. For a durable answer outside Rex use a [socket waiter](references/socket-waiters.md).
 
