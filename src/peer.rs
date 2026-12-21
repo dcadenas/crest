@@ -105,6 +105,7 @@ impl PeerTunnels {
             PeerCallError::Unreachable(format!("cannot create {}: {e}", self.dir.display()))
         })?;
         let _ = std::fs::remove_file(&local);
+        let session_id = resolve_remote_session(&self.rex_bin, &peer.endpoint)?;
         let child = Command::new(&self.rex_bin)
             .args([
                 "--autostart=false",
@@ -112,6 +113,8 @@ impl PeerTunnels {
                 &peer.endpoint,
                 "forward",
                 "new",
+                "-s",
+                &session_id,
                 "-L",
                 &spec,
             ])
@@ -288,6 +291,36 @@ impl Drop for PeerExec {
     }
 }
 
+fn resolve_remote_session(rex_bin: &str, endpoint: &str) -> Result<String, PeerCallError> {
+    let output = Command::new(rex_bin)
+        .args(["--autostart=false", "-S", endpoint, "ls", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| PeerCallError::Unreachable(format!("cannot run `{rex_bin} ls`: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(PeerCallError::Unreachable(format!(
+            "`{rex_bin} -S {endpoint} ls --json` failed: {}",
+            stderr.trim()
+        )));
+    }
+    first_session_id(&output.stdout).ok_or_else(|| {
+        PeerCallError::Unreachable(format!("no Rex sessions available on `{endpoint}`"))
+    })
+}
+
+fn first_session_id(raw: &[u8]) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    parsed
+        .get("sessions")?
+        .as_array()?
+        .first()?
+        .get("session_id")?
+        .as_str()
+        .map(str::to_owned)
+}
+
 fn run_job(tunnels: &Arc<Mutex<PeerTunnels>>, job: &PeerJob) -> Result<RpcResponse, PeerCallError> {
     // Resolving the socket may start a tunnel, which can take seconds. Hold the
     // lock only for that step so calls to other peers proceed in parallel.
@@ -305,4 +338,17 @@ fn run_job(tunnels: &Arc<Mutex<PeerTunnels>>, job: &PeerJob) -> Result<RpcRespon
         guard.reset(&job.peer.label);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_session_id;
+
+    #[test]
+    fn picks_first_session_id_from_rex_ls_json() {
+        let sample = br#"{"sessions":[{"session_id":"session:a","label":"one"},{"session_id":"session:b","label":"two"}]}"#;
+        assert_eq!(first_session_id(sample).as_deref(), Some("session:a"));
+        assert_eq!(first_session_id(br#"{"sessions":[]}"#), None);
+        assert_eq!(first_session_id(b"not json"), None);
+    }
 }
