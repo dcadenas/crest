@@ -959,6 +959,7 @@ impl CrestService {
             "peer_list" => Some(self.handle_peer_list()),
             "peer_remove" => Some(self.handle_peer_remove(&req.params)),
             "peer.hello" => Some(self.handle_peer_hello()),
+            "peer.register" => Some(self.handle_peer_register(&req.params, now_ms)),
             "replies_claim" => Some(self.handle_replies_claim(&req.caller, &req.params, now_ms)),
             "replies_ack" => Some(self.handle_replies_ack(&req.caller, &req.params, now_ms)),
             "session_report" | "renew" | "clear" | "who" | "recover" | "adopt" | "start"

@@ -68,6 +68,12 @@ struct PeerRemoveParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct PeerRegisterParams {
+    origin: Origin,
+    reverse_socket: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct InboundTell {
     origin: Origin,
     key: String,
@@ -429,6 +435,36 @@ impl CrestService {
             "host_id": host.host_id,
             "host_label": host.host_label,
             "version": env!("CARGO_PKG_VERSION"),
+        }))
+    }
+
+    /// `peer.register`: register the dialing peer back over its reverse `-R` tunnel socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] if the origin label/host is invalid or conflicts with a pinned peer.
+    pub fn handle_peer_register(
+        &mut self,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        let p: PeerRegisterParams = parse_params(params)?;
+        check_remote_name(&p.origin.host_label)?;
+        if p.reverse_socket.trim().is_empty() {
+            return Err(invalid("invalid_params", "reverse_socket is required"));
+        }
+        let peer = self.store.register_reverse_peer(
+            &p.origin.host_id,
+            &p.origin.host_label,
+            p.reverse_socket.trim(),
+            now_ms,
+        )?;
+        let local = self.store.local_host()?;
+        Ok(json!({
+            "host_id": local.host_id,
+            "host_label": local.host_label,
+            "version": env!("CARGO_PKG_VERSION"),
+            "peer": peer,
         }))
     }
 

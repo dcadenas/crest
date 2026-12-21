@@ -281,6 +281,88 @@ impl Store {
         }
     }
 
+    /// Register or update a peer that dialed us over a bidirectional `rex forward -R` tunnel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] if the origin matches this host or collides with a
+    /// different pinned `remote_host_id`.
+    pub fn register_reverse_peer(
+        &mut self,
+        origin_host_id: &str,
+        origin_label: &str,
+        reverse_socket: &str,
+        now_ms: i64,
+    ) -> Result<PeerRecord, StoreError> {
+        let local = self.local_host()?;
+        if origin_host_id == local.host_id || origin_label == local.host_label {
+            return Err(StoreError::Conflict {
+                code: "invalid_peer",
+                message: format!("cannot register self (`{origin_label}`) as a peer"),
+            });
+        }
+        let by_id: Option<PeerRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, label, remote_host_id, transport, endpoint, remote_socket, source,
+                        created_at_ms, updated_at_ms FROM peers
+                 WHERE remote_host_id = ?1 AND label NOT LIKE '%~%'",
+                params![origin_host_id],
+                map_peer,
+            )
+            .optional()?;
+        if let Some(peer) = by_id {
+            self.conn.execute(
+                "UPDATE peers SET transport = 'unix_socket', endpoint = ?1, updated_at_ms = ?2
+                 WHERE id = ?3",
+                params![reverse_socket, now_ms, peer.peer_id],
+            )?;
+            return self.get_peer(peer.peer_id);
+        }
+        let by_label: Option<PeerRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, label, remote_host_id, transport, endpoint, remote_socket, source,
+                        created_at_ms, updated_at_ms FROM peers
+                 WHERE label = ?1 AND label NOT LIKE '%~%'",
+                params![origin_label],
+                map_peer,
+            )
+            .optional()?;
+        if let Some(peer) = by_label {
+            if let Some(existing) = peer.remote_host_id.as_deref()
+                && existing != origin_host_id
+            {
+                return Err(StoreError::Conflict {
+                    code: "peer_host_mismatch",
+                    message: format!(
+                        "peer `{}` is bound to `{existing}`, refusing `{origin_host_id}`",
+                        peer.label
+                    ),
+                });
+            }
+            self.conn.execute(
+                "UPDATE peers SET remote_host_id = ?1, transport = 'unix_socket', endpoint = ?2,
+                        updated_at_ms = ?3 WHERE id = ?4",
+                params![origin_host_id, reverse_socket, now_ms, peer.peer_id],
+            )?;
+            return self.get_peer(peer.peer_id);
+        }
+        self.conn.execute(
+            "INSERT INTO peers (label, remote_host_id, transport, endpoint, remote_socket, source,
+                                created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, 'unix_socket', ?3, ?4, 'manual', ?5, ?5)",
+            params![
+                origin_label,
+                origin_host_id,
+                reverse_socket,
+                reverse_socket,
+                now_ms
+            ],
+        )?;
+        self.get_peer_by_label(origin_label)
+    }
+
     /// Record the remote host id of a peer the first time it is learned.
     ///
     /// # Errors
@@ -1155,6 +1237,42 @@ mod tests {
         let removed = store.remove_peer("mac").expect("remove");
         assert_eq!(removed.label, "mac");
         assert!(store.list_peers().unwrap().is_empty());
+    }
+
+    #[test]
+    fn register_reverse_peer_inserts_updates_and_rejects_mismatch() {
+        let dir = tempdir().expect("tempdir");
+        let mut store = Store::open(dir.path().join("crest.sqlite3")).expect("open");
+        store.ensure_local_host(Some("mac"), "mac").unwrap();
+
+        let p1 = store
+            .register_reverse_peer(
+                "host-linux-1",
+                "locota",
+                "~/.local/state/crest/peers/locota.sock",
+                100,
+            )
+            .expect("insert");
+        assert_eq!(p1.label, "locota");
+        assert_eq!(p1.transport, PeerTransportKind::UnixSocket);
+        assert_eq!(p1.remote_host_id.as_deref(), Some("host-linux-1"));
+
+        let p2 = store
+            .register_reverse_peer("host-linux-1", "locota", "/tmp/updated.sock", 200)
+            .expect("update");
+        assert_eq!(p2.peer_id, p1.peer_id);
+        assert_eq!(p2.endpoint, "/tmp/updated.sock");
+
+        let err = store
+            .register_reverse_peer("host-other", "locota", "/tmp/evil.sock", 300)
+            .expect_err("mismatch");
+        assert_eq!(err.code(), "peer_host_mismatch");
+
+        assert!(
+            store
+                .register_reverse_peer("host-other", "mac", "/tmp/self.sock", 400)
+                .is_err()
+        );
     }
 
     #[test]

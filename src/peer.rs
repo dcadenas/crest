@@ -59,10 +59,30 @@ pub struct PeerEvent {
     pub result: Result<RpcResponse, PeerCallError>,
 }
 
+/// Remote Unix socket path that a `rex forward -R` tunnel exposes to the peer.
+#[must_use]
+pub fn reverse_socket_for(local_host_label: &str) -> String {
+    format!("~/.local/state/crest/peers/{local_host_label}.sock")
+}
+
+/// Expand a leading `~/` against `$HOME`.
+#[must_use]
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
 /// `rex forward` tunnels this daemon keeps open, one per rex-forward peer.
 #[derive(Debug)]
 pub struct PeerTunnels {
     dir: PathBuf,
+    local_socket: PathBuf,
+    local_host_label: String,
     rex_bin: String,
     children: HashMap<String, Tunnel>,
 }
@@ -77,9 +97,11 @@ struct Tunnel {
 impl PeerTunnels {
     /// Keep tunnel sockets under `dir`. `CREST_REX_BIN` overrides the `rex` binary.
     #[must_use]
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(dir: PathBuf, local_socket: PathBuf, local_host_label: String) -> Self {
         Self {
             dir,
+            local_socket,
+            local_host_label,
             rex_bin: std::env::var("CREST_REX_BIN").unwrap_or_else(|_| "rex".to_owned()),
             children: HashMap::new(),
         }
@@ -88,10 +110,13 @@ impl PeerTunnels {
     /// Return the local socket that reaches `peer`, starting a tunnel when needed.
     fn socket_for(&mut self, peer: &PeerRecord) -> Result<PathBuf, PeerCallError> {
         if peer.transport == PeerTransportKind::UnixSocket {
-            return Ok(PathBuf::from(&peer.endpoint));
+            return Ok(expand_tilde(&peer.endpoint));
         }
         let local = self.dir.join(format!("{}.sock", peer.label));
-        let spec = format!("{}:{}", local.display(), peer.remote_socket);
+        let fwd_spec = format!("{}:{}", local.display(), peer.remote_socket);
+        let rev_remote = reverse_socket_for(&self.local_host_label);
+        let rev_spec = format!("{rev_remote}:{}", self.local_socket.display());
+        let spec = format!("{fwd_spec}|{rev_spec}");
         if let Some(tunnel) = self.children.get_mut(&peer.label) {
             let alive = matches!(tunnel.child.try_wait(), Ok(None));
             if alive && tunnel.spec == spec && UnixStream::connect(&tunnel.local_socket).is_ok() {
@@ -116,7 +141,9 @@ impl PeerTunnels {
                 "-s",
                 &session_id,
                 "-L",
-                &spec,
+                &fwd_spec,
+                "-R",
+                &rev_spec,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -227,14 +254,23 @@ impl std::fmt::Debug for PeerExec {
 }
 
 impl PeerExec {
-    /// Start workers. Tunnel sockets live in `tunnel_dir`.
+    /// Start workers. Tunnel sockets live in `tunnel_dir`; reverse `-R` tunnels point back to `local_socket`.
     #[must_use]
     #[allow(clippy::needless_pass_by_value)]
-    pub(crate) fn spawn(tunnel_dir: PathBuf, wakeup: Option<WakeupSender>) -> Self {
+    pub(crate) fn spawn(
+        tunnel_dir: PathBuf,
+        local_socket: PathBuf,
+        local_host_label: String,
+        wakeup: Option<WakeupSender>,
+    ) -> Self {
         let (job_tx, job_rx) = mpsc::channel::<PeerJob>();
         let (event_tx, event_rx) = mpsc::channel();
         let job_rx = Arc::new(Mutex::new(job_rx));
-        let tunnels = Arc::new(Mutex::new(PeerTunnels::new(tunnel_dir)));
+        let tunnels = Arc::new(Mutex::new(PeerTunnels::new(
+            tunnel_dir,
+            local_socket,
+            local_host_label,
+        )));
         let mut workers = Vec::with_capacity(WORKERS);
         for _ in 0..WORKERS {
             let job_rx = Arc::clone(&job_rx);
@@ -342,6 +378,8 @@ fn run_job(tunnels: &Arc<Mutex<PeerTunnels>>, job: &PeerJob) -> Result<RpcRespon
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::first_session_id;
 
     #[test]
@@ -350,5 +388,23 @@ mod tests {
         assert_eq!(first_session_id(sample).as_deref(), Some("session:a"));
         assert_eq!(first_session_id(br#"{"sessions":[]}"#), None);
         assert_eq!(first_session_id(b"not json"), None);
+    }
+
+    #[test]
+    fn reverse_socket_and_tilde_expansion() {
+        assert_eq!(
+            super::reverse_socket_for("locota"),
+            "~/.local/state/crest/peers/locota.sock"
+        );
+        let abs = super::expand_tilde("/tmp/a.sock");
+        assert_eq!(abs, PathBuf::from("/tmp/a.sock"));
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            assert_eq!(
+                super::expand_tilde("~/.local/state/crest/peers/locota.sock"),
+                PathBuf::from(home).join(".local/state/crest/peers/locota.sock")
+            );
+        }
     }
 }

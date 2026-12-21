@@ -2754,15 +2754,33 @@ impl DaemonState {
         let job_id = self.alloc_peer_job_id();
         self.pending_peer_jobs
             .insert(job_id, PendingPeerJob::Hello { peer: peer.clone() });
-        self.peer_exec.submit(PeerJob {
-            job_id,
-            peer,
-            rpc: RpcRequest {
+        let rpc = if peer.transport == crate::domain::PeerTransportKind::RexForward
+            && let Ok(local) = self.service.local_host()
+        {
+            RpcRequest {
+                method: "peer.register".to_owned(),
+                idempotency_key: None,
+                caller: CallerContext::default(),
+                params: serde_json::json!({
+                    "origin": {
+                        "host_id": local.host_id,
+                        "host_label": local.host_label,
+                    },
+                    "reverse_socket": crate::peer::reverse_socket_for(&local.host_label),
+                }),
+            }
+        } else {
+            RpcRequest {
                 method: "peer.hello".to_owned(),
                 idempotency_key: None,
                 caller: CallerContext::default(),
                 params: Value::Object(serde_json::Map::new()),
-            },
+            }
+        };
+        self.peer_exec.submit(PeerJob {
+            job_id,
+            peer,
+            rpc,
             io_timeout: Duration::from_secs(10),
         });
     }
@@ -3238,7 +3256,7 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     let rex = RexClient::new(&config.rex_socket_path, Duration::from_secs(5));
     let mut service = CrestService::new(store, config.observe_timeout);
     let default_label = default_host_label();
-    service.init_local_host(config.host_label.as_deref(), &default_label)?;
+    let local_host = service.init_local_host(config.host_label.as_deref(), &default_label)?;
     if env::var_os("CREST_TEST_FAULT_SOCKET").is_some()
         || env::var("CREST_DISABLE_WORKSPACE_TRUST").ok().as_deref() == Some("1")
     {
@@ -3260,7 +3278,12 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
         .parent()
         .unwrap_or_else(|| Path::new("/tmp"))
         .join("peers");
-    let peer_exec = PeerExec::spawn(tunnel_dir, Some(wakeup_tx.clone()));
+    let peer_exec = PeerExec::spawn(
+        tunnel_dir,
+        config.socket_path.clone(),
+        local_host.host_label,
+        Some(wakeup_tx.clone()),
+    );
     let exec = RexExec::spawn_with_wakeup(rex, Some(wakeup_tx));
     let mut state = DaemonState::new(service, exec, peer_exec, config);
     state.request_tick_snapshot();
