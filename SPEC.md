@@ -215,3 +215,29 @@ The daemon holds exclusive sibling locks for the database and socket before migr
 - `retire --incarnation ID --close-block --if-idle` rechecks the exact session and terminal block, current label, home directory, exit status and root OSC 7501 state on the same Rex connection in the block's FIFO lane. Guarded admission requires a ready incarnation and no open asks in either direction. A submitted retirement prevents new asks on the retiring agent until it settles. Only a unique OSC root with an omitted or empty string ID and the explicit state idle or done permits closing. An unrecognized OSC state is an unavailable observation. A preflight failure returns `retire_guard_failed` and sends no close. Ambiguous writes still become unknown. Rex does not provide an atomic compare-and-close, so external changes can still occur between the final observation and the write.
 
 - Pull reply events snapshot the sender's public name, incarnation and selection method (`rex_block`, `native_session` or `sender_id`) in the same transaction as the message. An old event lacking these fields must never be attributed to a later incarnation. These are local routing facts, not authentication of a person. Once a final is queued, further replies return `final_pending` until the waiting agent acknowledges it. Non-destructive polling remains available for verification.
+
+## Cross-Host Federation
+
+Each machine runs its own `rex` server, `crestd`, and SQLite database; no single daemon or database spans hosts.
+
+1. **Local host identity & peer registry (`local_meta`, `peers`):**
+   - `crestd` persists a random `host_id` and advertised `host_label` (`--host-label LABEL` or `CREST_HOST_LABEL`, defaulting to the sanitized short hostname).
+   - `crest peer add <LABEL> (<REX_ENDPOINT> | --unix-socket PATH) [--remote-socket PATH]`, `crest peer list`, `crest peer remove <LABEL>`, and `crest peer sync-rex [--remote-socket PATH]` (importing from `rex hosts list --json`) manage peer records.
+   - `crestd` maintains a convenience symlink `<db_dir>/crest.sock -> <socket_path>` when the paths differ and `<db_dir>/crest.sock` is absent or already a symlink.
+   - Default transport `rex_forward` lazily supervises `rex --autostart=false -S <endpoint> forward new -L <tunnel_dir>/<label>.sock:<remote_socket>`, delegating cross-host networking, authentication, and encryption to Rex (SSH, Tailscale, Tailcat pairing, or `rex-net-*` plugins). `unix_socket` connects directly to a local Unix socket path.
+   - On first contact (`peer.hello` or first inbound request matching an unbound label), a peer learns and pins the remote `host_id`; a subsequent mismatch fails closed (`peer_host_mismatch`).
+2. **Host-scoped addressing:**
+   - Bare aliases (`reviewer`) resolve locally. Remote agents are addressed as `host:alias` (e.g. `mac:reviewer`) or via `--host LABEL`. Conflicting inline host and `--host` fail with `invalid_target` (`ambiguous_target`).
+   - Envelope attributes permit `:` so remote senders render as `<crest from=linux:coord msg=17 reply-to=17>`.
+   - Local proxy agents (`delivery_transport = 'peer_remote'`) represent remote counterparties in SQLite and **MUST NOT** appear in local `who`, `who --all`, `report`, or local alias resolution.
+3. **Paired shadow obligations & reminders:**
+   - Outbound `ask host:target` creates a local `outbound` obligation linked via `federated_obligations` and a `peer_federation` delivery, with `reminders_disabled = 0` omitted (`remind_interval_ms = NULL`). Inbound `peer.ask` creates a local `inbound` shadow obligation on the owing host using that host's local idle-gated OSC 7501 reminder loop.
+   - Federated asks support `--reply-delivery inject` only (`pull` is refused with `unsupported_federated`). Delayed and repeating `tell`s to peers are refused with `unsupported_federated` in v1.
+   - Replies to an inbound federated ask stay open until the `peer.reply` RPC is accepted by the origin host; `peer.cancel` never echoes back to the peer that sent it.
+4. **Delivery ledger, idempotency, and crash recovery:**
+   - Every outbound peer message carries a deterministic key `<origin_host_id>:<local_message_id>`. Receivers deduplicate atomically in `peer_inbound_ledger` and return the stored response on replay.
+   - Transport failures (unreachable or dropped before response) requeue the `peer_federation` delivery (`hold_reason = 'peer_unreachable'`) with bounded backoff (2s, 5s, 15s, 30s) rather than dropping messages.
+   - `crestd` crash recovery (`recover`) transitions any `submitted` `peer_federation` delivery to `unknown` with an operator notice without automatic resend.
+5. **Remote inspection & launch:**
+   - `who --host LABEL` forwards `who` to the peer and annotates returned agents with `host`.
+   - `start --host LABEL` requires an explicit `--cwd` on the remote host and forwards `start` with `parentless: true`. When `--tell` or `--ask` is supplied, the local daemon orchestrates a two-step flow: spawn the remote agent first, then dispatch a normal federated `tell`/`ask` to `<host>:<public_name>`.

@@ -118,6 +118,7 @@ fn check_documented_commands(docs: &str) {
         "crest notice",
         "crest notices",
         "crest recover",
+        "crest peer",
         "crest session-report",
     ] {
         let name = cmd.trim_start_matches("crest ");

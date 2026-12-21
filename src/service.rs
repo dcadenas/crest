@@ -35,8 +35,10 @@ use crate::test_fault;
 use crate::workspace_trust;
 
 mod auto_adopt;
+mod federation;
 
 pub use auto_adopt::AutoAdoptPolicy;
+pub use federation::{InboundAction, PreparedInbound, RecipientRoute};
 
 /// Caller identity hints passed on NDJSON RPC requests.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -214,6 +216,8 @@ pub struct PreparedCancel {
     pub socket_agent_id: Option<AgentId>,
     pub pull_ask_id: Option<MessageId>,
     pub notification_receipt: Option<Value>,
+    /// Queued notice to the peer host when the cancelled ask crosses hosts.
+    pub peer_delivery_id: Option<DeliveryId>,
 }
 
 /// Result of preparing `retire`.
@@ -242,6 +246,11 @@ pub enum PreparedTell {
         response_json: Value,
     },
     Deferred(Value),
+    /// Queued for another host; the daemon sends it to the peer.
+    Peer {
+        delivery_id: DeliveryId,
+        response_json: Value,
+    },
 }
 
 /// Result of preparing an `ask`.
@@ -250,6 +259,11 @@ pub enum PreparedAsk {
     RexInject(QueuedDelivery, String),
     SocketInbox {
         agent_id: AgentId,
+        response_json: Value,
+    },
+    /// Queued for another host; the daemon sends it to the peer.
+    Peer {
+        delivery_id: DeliveryId,
         response_json: Value,
     },
 }
@@ -267,6 +281,11 @@ pub enum PreparedReply {
     },
     AskPull {
         ask_id: MessageId,
+        response_json: Value,
+    },
+    /// Queued for the host that asked; the daemon sends it to the peer.
+    Peer {
+        delivery_id: DeliveryId,
         response_json: Value,
     },
 }
@@ -482,6 +501,8 @@ struct TellParams {
     recipient: Option<String>,
     #[serde(default)]
     recipient_id: Option<AgentId>,
+    #[serde(default)]
+    host: Option<String>,
     body: String,
     #[serde(default)]
     from_operator: bool,
@@ -557,6 +578,8 @@ struct AskParams {
     recipient: Option<String>,
     #[serde(default)]
     recipient_id: Option<AgentId>,
+    #[serde(default)]
+    host: Option<String>,
     body: String,
     #[serde(default)]
     remind_after_ms: Option<i64>,
@@ -792,6 +815,8 @@ impl CrestService {
                 | "replies.poll"
                 | "inbox_claim"
                 | "inbox.claim"
+                | "peer_list"
+                | "peer.hello"
         )
     }
 
@@ -931,13 +956,15 @@ impl CrestService {
             }
             "renew_cancel" => Some(self.handle_renew_cancel(&req.caller, &req.params, now_ms)),
             "waiter_register" => Some(self.handle_waiter_register(&req.params, now_ms)),
+            "peer_list" => Some(self.handle_peer_list()),
+            "peer_remove" => Some(self.handle_peer_remove(&req.params)),
+            "peer.hello" => Some(self.handle_peer_hello()),
             "replies_claim" => Some(self.handle_replies_claim(&req.caller, &req.params, now_ms)),
             "replies_ack" => Some(self.handle_replies_ack(&req.caller, &req.params, now_ms)),
             "session_report" | "renew" | "clear" | "who" | "recover" | "adopt" | "start"
             | "handoff" | "rename" | "tell" | "ask" | "reply" | "cancel" | "retire"
-            | "waiter_retire" | "replies_poll" | "replies.poll" | "inbox_claim" | "inbox.claim" => {
-                None
-            }
+            | "waiter_retire" | "replies_poll" | "replies.poll" | "inbox_claim" | "inbox.claim"
+            | "peer_add" | "peer.tell" | "peer.ask" | "peer.reply" | "peer.cancel" => None,
             other => Some(Err(ServiceError::Invalid {
                 code: "unknown_method",
                 message: format!("unknown Crest method `{other}`"),
@@ -1997,6 +2024,7 @@ impl CrestService {
     /// # Errors
     ///
     /// Returns [`ServiceError`] on validation, target lookup, or SQLite failure.
+    #[allow(clippy::too_many_lines)]
     pub fn prepare_tell(
         &mut self,
         caller: &CallerContext,
@@ -2014,7 +2042,30 @@ impl CrestService {
         let sender_name = sender
             .as_ref()
             .map_or_else(|| "operator".to_string(), |a| a.public_name.clone());
-        let recipient = self.resolve_target(p.recipient.as_deref(), p.recipient_id)?;
+        let route =
+            self.route_recipient(p.recipient.as_deref(), p.recipient_id, p.host.as_deref())?;
+        if let RecipientRoute::Peer { host, name } = &route {
+            let scheduled =
+                p.every_ms.is_some() || p.due_in_ms.or(p.due_at_ms).is_some_and(|due| due > 0);
+            let (delivery_id, response_json) = self.prepare_peer_tell(
+                sender.as_ref(),
+                &sender_name,
+                host,
+                name,
+                &p.body,
+                scheduled,
+                now_ms,
+            )?;
+            return Ok(PreparedTell::Peer {
+                delivery_id,
+                response_json,
+            });
+        }
+        let local_alias = match route {
+            RecipientRoute::Local(name) => name,
+            RecipientRoute::Peer { .. } => unreachable!(),
+        };
+        let recipient = self.resolve_target(local_alias.as_deref(), p.recipient_id)?;
 
         if let Some(every_ms) = p.every_ms {
             let first_due = p
@@ -2129,7 +2180,21 @@ impl CrestService {
                 message: "socket_inbox agents cannot request --reply-delivery pull".into(),
             });
         }
-        let recipient = self.resolve_target(p.recipient.as_deref(), p.recipient_id)?;
+        let route =
+            self.route_recipient(p.recipient.as_deref(), p.recipient_id, p.host.as_deref())?;
+        if let RecipientRoute::Peer { host, name } = &route {
+            let (delivery_id, response_json) =
+                self.prepare_peer_ask(&sender, host, name, &p.body, p.reply_delivery, now_ms)?;
+            return Ok(PreparedAsk::Peer {
+                delivery_id,
+                response_json,
+            });
+        }
+        let local_alias = match route {
+            RecipientRoute::Local(name) => name,
+            RecipientRoute::Peer { .. } => unreachable!(),
+        };
+        let recipient = self.resolve_target(local_alias.as_deref(), p.recipient_id)?;
 
         let remind_interval = if p.no_remind {
             None
@@ -2179,6 +2244,7 @@ impl CrestService {
     /// # Errors
     ///
     /// Returns [`ServiceError`] if caller is not the owing agent, obligation is terminal, or SQLite fails.
+    #[allow(clippy::too_many_lines)]
     pub fn prepare_reply(
         &mut self,
         caller: &CallerContext,
@@ -2219,6 +2285,21 @@ impl CrestService {
         }
 
         let recipient = self.store.resolve_by_id(ob.waiting_agent_id, true)?;
+        if Self::is_peer_proxy(&recipient) {
+            let (delivery_id, response_json) = self.prepare_peer_reply(
+                &sender,
+                reply_source(caller),
+                &recipient,
+                ob.ask_message_id,
+                p.r#final,
+                &p.body,
+                now_ms,
+            )?;
+            return Ok(PreparedReply::Peer {
+                delivery_id,
+                response_json,
+            });
+        }
         let kind = if p.r#final {
             MessageKind::FinalReply
         } else {
@@ -2432,13 +2513,30 @@ impl CrestService {
                     "delivery_transport": "ask_pull",
                     "outcome": "queued",
                 })),
+                peer_delivery_id: None,
             });
         }
 
         let mut delivery = None;
         let mut socket_agent_id = None;
         let mut notification_receipt = None;
-        if let Ok(counterparty) = self.store.resolve_by_id(counterparty_id, true) {
+        let mut peer_delivery_id = None;
+        let counterparty = self.store.resolve_by_id(counterparty_id, true).ok();
+        if let Some(proxy) = counterparty.as_ref().filter(|c| Self::is_peer_proxy(c)) {
+            // The counterparty lives on another host: tell that host's daemon.
+            // A cancel that arrived from the peer must not be echoed back.
+            if !Self::is_peer_proxy(&caller_rec) {
+                let delivery_id =
+                    self.queue_peer_cancel(&caller_rec, proxy, p.ask_id, &p.reason, now_ms)?;
+                notification_receipt = Some(json!({
+                    "delivery_id": delivery_id,
+                    "recipient": proxy.public_name,
+                    "delivery_transport": "peer_federation",
+                    "outcome": "queued",
+                }));
+                peer_delivery_id = Some(delivery_id);
+            }
+        } else if let Some(counterparty) = counterparty {
             let ask_str = updated.ask_message_id.to_string();
             let queued = self.store.create_message_and_delivery(
                 NewMessageSpec {
@@ -2489,6 +2587,7 @@ impl CrestService {
             socket_agent_id,
             pull_ask_id: None,
             notification_receipt,
+            peer_delivery_id,
         })
     }
 

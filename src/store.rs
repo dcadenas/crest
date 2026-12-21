@@ -13,8 +13,8 @@ use thiserror::Error;
 use crate::domain::{
     AgentId, ClearId, DeliveryId, DeliveryOutcome, DeliveryRowTransport, DeliveryTransport,
     IncarnationId, IncarnationState, MessageId, MessageKind, NoticeId, ObligationState,
-    OperationId, OperationOutcome, RenewId, ReplyDelivery, ScheduleClock, ScheduleFiringOutcome,
-    ScheduleId, ScheduleKind, ScheduleState, SubmissionEvidence,
+    OperationId, OperationOutcome, PeerId, RenewId, ReplyDelivery, ScheduleClock,
+    ScheduleFiringOutcome, ScheduleId, ScheduleKind, ScheduleState, SubmissionEvidence,
 };
 use crate::envelope;
 use crate::rex::RexSnapshot;
@@ -34,6 +34,7 @@ const MIGRATION_007: &str = include_str!("../migrations/007_persistent_waiters.s
 const MIGRATION_006: &str = include_str!("../migrations/006_reply_provenance.sql");
 const MIGRATION_005: &str = include_str!("../migrations/005_waiters_and_pull.sql");
 const MIGRATION_010: &str = include_str!("../migrations/010_performance_indexes.sql");
+const MIGRATION_011: &str = include_str!("../migrations/011_federation.sql");
 
 macro_rules! agent_select_latest {
     () => {
@@ -42,7 +43,7 @@ macro_rules! agent_select_latest {
         i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
         i.native_session_id, i.pending_rename_name, i.backend_args_json,
         i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id,
-        i.bound_foreground_pid
+        i.bound_foreground_pid, a.peer_id, a.remote_agent_name
  FROM agents a
  LEFT JOIN incarnations i ON i.id = (
      SELECT id FROM incarnations WHERE agent_id = a.id ORDER BY id DESC LIMIT 1
@@ -191,6 +192,12 @@ pub struct AgentRecord {
     pub requested_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_effort: Option<String>,
+    /// Federation peer this proxy agent lives on (`peer_remote` agents only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<PeerId>,
+    /// Agent alias on the peer host (`peer_remote` agents only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_agent_name: Option<String>,
 }
 
 /// Requested launch attribution for an incarnation.
@@ -1942,9 +1949,10 @@ impl Store {
         if !include_all {
             return load_live_ready(&self.conn);
         }
-        let mut stmt = self
-            .conn
-            .prepare_cached(concat!(agent_select_latest!(), " ORDER BY a.id ASC"))?;
+        let mut stmt = self.conn.prepare_cached(concat!(
+            agent_select_latest!(),
+            " WHERE a.delivery_transport != 'peer_remote' ORDER BY a.id ASC"
+        ))?;
         let rows = stmt.query_map([], map_agent_record)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -2019,7 +2027,7 @@ impl Store {
                     i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
                     i.native_session_id, i.pending_rename_name, i.backend_args_json,
                     i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id,
-                    i.bound_foreground_pid
+                    i.bound_foreground_pid, a.peer_id, a.remote_agent_name
              FROM incarnations i
              JOIN agents a ON a.id = i.agent_id
              WHERE i.id = ?1",
@@ -2048,7 +2056,7 @@ impl Store {
                     i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
                     i.native_session_id, i.pending_rename_name, i.backend_args_json,
                     i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id,
-                    i.bound_foreground_pid
+                    i.bound_foreground_pid, a.peer_id, a.remote_agent_name
              FROM agents a
              JOIN incarnations i ON i.agent_id = a.id
              WHERE i.rex_block_id = ?1 AND i.state = 'ready'",
@@ -2088,7 +2096,7 @@ impl Store {
                         i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
                         i.native_session_id, i.pending_rename_name, i.backend_args_json,
                         i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id,
-                        i.bound_foreground_pid
+                        i.bound_foreground_pid, a.peer_id, a.remote_agent_name
                  FROM agents a
                  JOIN incarnations i ON i.agent_id = a.id
                  WHERE i.rex_session_id = ?1 AND i.rex_block_id = ?2 AND i.state = 'ready'",
@@ -2119,7 +2127,7 @@ impl Store {
                         i.id, i.state, i.rex_session_id, i.rex_block_id, i.backend_kind,
                         i.native_session_id, i.pending_rename_name, i.backend_args_json,
                         i.requested_model, i.requested_provider, i.requested_effort, i.rex_instance_id,
-                        i.bound_foreground_pid
+                        i.bound_foreground_pid, a.peer_id, a.remote_agent_name
                  FROM agents a
                  JOIN incarnations i ON i.agent_id = a.id
                  WHERE i.native_session_id = ?1 AND i.state = 'ready'",
@@ -2371,7 +2379,7 @@ impl Store {
                  AND a.waiter_retired_at_ms IS NULL
              )"
         } else {
-            ""
+            "WHERE a.delivery_transport != 'peer_remote'"
         };
         let mut agent_stmt = self.conn.prepare(&format!(
             "SELECT a.id, a.public_name, a.home_cwd, a.parent_agent_id, a.parentless,
@@ -4473,6 +4481,7 @@ where
             })?;
             (DeliveryRowTransport::RexPrompt, Some(inc_id))
         }
+        DeliveryTransport::PeerRemote => (DeliveryRowTransport::PeerFederation, None),
     };
 
     tx.execute(
@@ -4708,6 +4717,8 @@ fn agent_present_in_tx(tx: &Transaction<'_>, agent_id: AgentId) -> Result<bool, 
              SELECT 1 FROM renews WHERE agent_id = ?1 AND phase IN ('preparing', 'ready', 'clearing', 'injected', 'timed_out')
          ) OR EXISTS(
              SELECT 1 FROM agents WHERE id = ?1 AND delivery_transport = 'socket_inbox' AND archived_at_ms IS NULL
+         ) OR EXISTS(
+             SELECT 1 FROM agents WHERE id = ?1 AND delivery_transport = 'peer_remote'
          )",
         params![agent_id],
         |r| r.get(0),
@@ -4727,6 +4738,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         (8, MIGRATION_008, false),
         (9, MIGRATION_009, false),
         (10, MIGRATION_010, false),
+        (11, MIGRATION_011, true),
     ];
 
     let has_table: bool = conn.query_row(
@@ -4828,7 +4840,8 @@ fn map_agent_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     let addressable = inc_state == Some(IncarnationState::Ready)
-        || (transport == DeliveryTransport::SocketInbox && archived_at_ms.is_none());
+        || (transport == DeliveryTransport::SocketInbox && archived_at_ms.is_none())
+        || transport == DeliveryTransport::PeerRemote;
     Ok(AgentRecord {
         agent_id: row.get(0)?,
         public_name: row.get(1)?,
@@ -4851,6 +4864,8 @@ fn map_agent_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
         requested_effort: row.get(17)?,
         rex_instance_id: row.get(18)?,
         bound_foreground_pid: row.get(19)?,
+        peer_id: row.get(20)?,
+        remote_agent_name: row.get(21)?,
     })
 }
 
@@ -5102,7 +5117,7 @@ mod tests {
                 r.get(0)
             })
             .expect("max ver");
-        assert_eq!(max_ver, 10);
+        assert_eq!(max_ver, 11);
         let fk_violations = store
             .conn
             .prepare("PRAGMA foreign_key_check")

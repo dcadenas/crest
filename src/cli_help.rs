@@ -28,11 +28,12 @@ const COMMANDS: &[CommandHelp] = &[
         group: "Messaging",
         summary: "Send one-way information; no reply is owed.",
         usage: &[
-            "tell <TARGET> (--body TEXT | --file PATH | --stdin) [--from-operator]",
+            "tell <TARGET> [--host LABEL] (--body TEXT | --file PATH | --stdin) [--from-operator]",
             "     [--due-in DUR | --due-at RFC3339 | --due-at-ms MS] [--every DUR]",
         ],
         notes: &[
             "Use `ask` instead when you need an answer.",
+            "TARGET may be `alias` (local) or `host:alias` (peer host). Or pass --host LABEL.",
             "--due-* and --every create a scheduled tell; list them with `crest schedules`.",
             "--from-operator sends without a calling agent (operator shells outside Rex).",
         ],
@@ -42,10 +43,11 @@ const COMMANDS: &[CommandHelp] = &[
         group: "Messaging",
         summary: "Send a question or task that the target must answer.",
         usage: &[
-            "ask <TARGET> (--body TEXT | --file PATH | --stdin)",
+            "ask <TARGET> [--host LABEL] (--body TEXT | --file PATH | --stdin)",
             "    [--reply-delivery inject|pull] [--remind-after-ms MS | --no-remind]",
         ],
         notes: &[
+            "TARGET may be `alias` (local) or `host:alias` (peer host). Or pass --host LABEL.",
             "Keep the returned message_id: it is the ask id for reply, cancel, and ask-info.",
             "The target answers with `crest reply <ask-id> --final`; the reply wakes your block.",
             "Reminders default to every 45m and fire only while the owing block is idle.",
@@ -361,6 +363,22 @@ const COMMANDS: &[CommandHelp] = &[
         summary: "Reconcile durable state after a crash; never resends anything.",
         usage: &["recover"],
         notes: &[],
+    },
+    CommandHelp {
+        name: "peer",
+        group: "Operations",
+        summary: "Manage federated peer hosts (another machine's crestd over rex forward).",
+        usage: &[
+            "peer add <LABEL> (<REX_ENDPOINT> | --unix-socket PATH) [--remote-socket PATH]",
+            "peer list",
+            "peer remove <LABEL>",
+            "peer sync-rex [--remote-socket PATH]",
+        ],
+        notes: &[
+            "Default transport tunnels the peer's crestd socket through `rex -S <endpoint> forward`.",
+            "--unix-socket connects directly to a local socket path (tests or manual forwards).",
+            "sync-rex imports hosts from `rex hosts list --json`.",
+        ],
     },
 ];
 

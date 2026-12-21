@@ -42,12 +42,25 @@ enum ParsedAction {
     },
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_cli(
     args: impl IntoIterator<Item = String>,
     paths: CrestPaths,
 ) -> Result<ParsedAction, String> {
     let mut config =
         DaemonConfig::with_defaults(paths.socket_path, paths.db_path, paths.rex_socket_path);
+    config.host_label = match env::var("CREST_HOST_LABEL") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim().to_string();
+            if !crest::name::valid_crest_name(&trimmed) {
+                return Err(format!(
+                    "invalid CREST_HOST_LABEL `{trimmed}`: must match ^[a-z][a-z0-9_-]{{0,31}}$"
+                ));
+            }
+            Some(trimmed)
+        }
+        _ => None,
+    };
     let mut migrate_only = false;
     let mut rex_wait_ms: u64 = 0;
 
@@ -71,6 +84,17 @@ fn parse_cli(
                     iter.next()
                         .ok_or_else(|| "--rex-socket requires a path".to_string())?,
                 );
+            }
+            "--host-label" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--host-label requires a label".to_string())?;
+                if !crest::name::valid_crest_name(&raw) {
+                    return Err(format!(
+                        "invalid host label `{raw}`: must match ^[a-z][a-z0-9_-]{{0,31}}$"
+                    ));
+                }
+                config.host_label = Some(raw);
             }
             "--auto-adopt-session" => {
                 let sid = parse_session_id(&mut iter, "--auto-adopt-session")?;
@@ -212,7 +236,7 @@ fn main() -> ExitCode {
         }
         ParsedAction::Help => {
             println!(
-                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--auto-adopt-session SID] [--exclude-auto-adopt-session SID] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--ask-orphan-grace-ms MS] [--archive-grace-ms MS] [--clear-settle-ms MS] [--renew-silence-ms MS] [--renew-abandon-ms MS] [--waiter-grace-ms MS] [--migrate-only]\n\n\
+                "crestd [--socket PATH] [--db PATH] [--rex-socket PATH] [--host-label LABEL] [--auto-adopt-session SID] [--exclude-auto-adopt-session SID] [--tick-ms MS] [--observe-ms MS] [--rex-wait-ms MS] [--ask-orphan-grace-ms MS] [--archive-grace-ms MS] [--clear-settle-ms MS] [--renew-silence-ms MS] [--renew-abandon-ms MS] [--waiter-grace-ms MS] [--migrate-only]\n\n\
                  Live operations require Rex control API {}. Check with rex api call server.version.\n\
                  Known coding harnesses (agy, claude, codex, opencode, pi, grok) register automatically by default.\n\
                  --auto-adopt-session SID          Also register new, custom-labelled arbitrary agents in a dedicated Rex session.\n\

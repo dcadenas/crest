@@ -95,3 +95,23 @@ Reminders only fire when a fresh Rex check observes that the owing block's root 
 - `cancel <ask-id> --reason TEXT`: owing or waiting participant. Marks the obligation `cancelled`, stops reminders, and delivers `<crest-system cancellation …>` to the counterparty if that counterparty still has a `ready` binding (otherwise surfaces once in `pending --mine` → `unseen_cancellations`):
   - Waiting agent cancels -> owing agent receives `<crest-system cancellation owing=… cancelled-ask=ID>`. Stop working; no reply is owed.
   - Owing agent cancels -> waiting agent receives `<crest-system cancellation waiting=… cancelled-ask=ID>`. Stop waiting for an answer from that agent.
+
+## Cross-host peers (`peer`)
+
+Each machine runs its own `crestd` and Rex server. Reach another host's agents via `host:alias` or `--host LABEL` on `tell`, `ask`, `who`, and `start` (after `start --host` includes an explicit `--cwd`):
+
+```sh
+crest peer add mac ssh://alice@mac.local
+crest peer sync-rex
+crest peer list
+crest peer remove mac
+
+crest who --host mac
+crest tell mac:reviewer --file ./update.md
+crest ask mac:reviewer --file ./task.md
+crest start --host mac --cwd /Users/alice/code/app --backend codex --ask --file ./task.md
+```
+
+- `peer add` defaults to `rex_forward`, which tunnels the remote daemon's Unix socket over `rex -S <endpoint> forward new`. Pass `--unix-socket PATH` for a direct local socket path.
+- Incoming asks appear as ordinary local asks (`<crest from=linux:coord msg=17 reply-to=17>`); answer them with the normal `crest reply 17 --final`.
+- Federated asks use `inject` replies only; delayed/repeating `tell`s to peers are not supported yet.

@@ -89,7 +89,7 @@ Crest IDs (`agent_id`, `incarnation_id`, `message_id`, `delivery_id`, `operation
 ## Read only the procedure being used
 
 - Before `adopt`, `start`, `handoff`, `rename`, `retire`, `session-report`, `report`, or `recover`, or when you hit `caller_unknown`, read [lifecycle](references/lifecycle.md).
-- When a delivery is `queued`, `stalled`, or `unknown`, or before you snooze, lengthen, disable, or cancel a reminder, read [messaging](references/messaging.md).
+- For `tell`, `ask`, `reply`, `cancel`, reminders, or cross-host `peer` hosts (`host:alias` / `--host`), read [messaging](references/messaging.md).
 - Before you send a delayed or repeating `tell` (`--due-*`, `--every`), or run `schedules` or `schedule-cancel`, read [scheduling](references/scheduling.md).
 - Before you send an ask with `--reply-delivery pull`, or run `replies-claim`, `replies`, or `replies-ack`, read [pull-replies](references/pull-replies.md).
 - Before you register or retire a socket waiter, or speak `inbox.claim` on the Crest socket, read [socket-waiters](references/socket-waiters.md).

@@ -217,7 +217,7 @@ fn validated_attr(value: &str) -> Result<&str, EnvelopeError> {
     }
     if value
         .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':'))
     {
         Ok(value)
     } else {
@@ -240,6 +240,8 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_attributes() {
+        assert!(render_ask("linux:coord", "17", "hi").is_ok());
+        assert!(render_final("mac:reviewer", "42", "43", "done").is_ok());
         assert_eq!(
             render_tell("", "1", "hi"),
             Err(EnvelopeError::EmptyAttribute)

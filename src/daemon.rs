@@ -17,20 +17,23 @@ use thiserror::Error;
 
 use crate::domain::{
     AgentId, ClearId, ClearState, DeliveryId, DeliveryOutcome, IncarnationId, LeaseId, MessageId,
-    OperationId, OscState,
+    OperationId, OscState, PeerId, ReplyDelivery,
 };
-use crate::name::rex_window_label_for_cwd;
+use crate::name::{rex_window_label_for_cwd, sanitize_crest_name};
+use crate::peer::{PeerEvent, PeerExec, PeerJob};
 use crate::rex::{PromptInjectionResult, RexClient, RexError, RexSnapshot};
 use crate::rex_exec::{RexEvent, RexExec, RexJob, RexJobResult};
 use crate::service::{
-    AutoAdoptPolicy, CrestService, DeliveryReceipt, InboxAckParams, PreparedAdopt, PreparedAsk,
-    PreparedCancel, PreparedClear, PreparedRename, PreparedReply, PreparedRetire, PreparedStart,
-    PreparedTell, RpcRequest, RpcResponse, ServiceError,
+    AutoAdoptPolicy, CallerContext, CrestService, DeliveryReceipt, InboundAction, InboxAckParams,
+    PreparedAdopt, PreparedAsk, PreparedCancel, PreparedClear, PreparedInbound, PreparedRename,
+    PreparedReply, PreparedRetire, PreparedStart, PreparedTell, RpcRequest, RpcResponse,
+    ServiceError,
 };
 use crate::store::{
     DEFAULT_ARCHIVE_GRACE_MS, DEFAULT_ASK_ORPHAN_GRACE_MS, DeclaredLaunch, QueuedDelivery,
     RecoveryReport, Store, StoreError,
 };
+use crate::store_peer::{PeerDeliveryJob, PeerRecord};
 use crate::store_renew::{
     ClearRecord, DEFAULT_CLEAR_SETTLE_MS, DEFAULT_RENEW_ABANDON_MS, DEFAULT_RENEW_SILENCE_MS,
     RenewClearWork, RenewInjectWork,
@@ -59,6 +62,8 @@ pub struct DaemonConfig {
     pub socket_path: std::path::PathBuf,
     pub db_path: std::path::PathBuf,
     pub rex_socket_path: std::path::PathBuf,
+    /// Optional federation host label advertised to peers.
+    pub host_label: Option<String>,
     /// Exact Rex session IDs whose custom-labelled agent terminals may register automatically.
     pub auto_adopt_sessions: Vec<String>,
     /// Exact Rex session IDs excluded from automatic known-agent registration.
@@ -85,6 +90,7 @@ impl DaemonConfig {
             socket_path,
             db_path,
             rex_socket_path,
+            host_label: None,
             auto_adopt_sessions: Vec::new(),
             auto_adopt_excluded_sessions: Vec::new(),
             tick_interval: Duration::from_millis(100),
@@ -342,9 +348,34 @@ enum DaemonTimer {
     },
 }
 
+enum PendingPeerJob {
+    Hello {
+        peer: PeerRecord,
+    },
+    Delivery {
+        job: PeerDeliveryJob,
+    },
+    Who {
+        client_id: u64,
+        req: RpcRequest,
+        host: String,
+    },
+    Start {
+        client_id: u64,
+        req: RpcRequest,
+        host: String,
+        initial: Option<(String, String, Option<AgentId>, String, ReplyDelivery)>,
+    },
+}
+
 struct DaemonState {
     service: CrestService,
     exec: RexExec,
+    peer_exec: PeerExec,
+    pending_peer_jobs: HashMap<u64, PendingPeerJob>,
+    active_peer_deliveries: HashSet<DeliveryId>,
+    active_peers: HashSet<PeerId>,
+    next_peer_job_id: u64,
     clients: Vec<ClientConn>,
     next_client_id: u64,
     next_job_id: u64,
@@ -378,10 +409,20 @@ struct DaemonState {
 }
 
 impl DaemonState {
-    fn new(service: CrestService, exec: RexExec, config: &DaemonConfig) -> Self {
+    fn new(
+        service: CrestService,
+        exec: RexExec,
+        peer_exec: PeerExec,
+        config: &DaemonConfig,
+    ) -> Self {
         Self {
             service,
             exec,
+            peer_exec,
+            pending_peer_jobs: HashMap::new(),
+            active_peer_deliveries: HashSet::new(),
+            active_peers: HashSet::new(),
+            next_peer_job_id: 1,
             clients: Vec::new(),
             next_client_id: 1,
             next_job_id: 1,
@@ -417,6 +458,12 @@ impl DaemonState {
     fn alloc_job_id(&mut self) -> u64 {
         let id = self.next_job_id;
         self.next_job_id += 1;
+        id
+    }
+
+    fn alloc_peer_job_id(&mut self) -> u64 {
+        let id = self.next_peer_job_id;
+        self.next_peer_job_id += 1;
         id
     }
 
@@ -497,16 +544,101 @@ impl DaemonState {
         self.dispatch_request(client_id, req, now_ms);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn dispatch_request(&mut self, client_id: u64, req: RpcRequest, now_ms: i64) {
         match req.method.as_str() {
-            "who" => {
-                if CrestService::who_needs_snapshot(&req.params) {
-                    self.submit_snapshot_job(PendingJob::Who { client_id, req });
-                } else {
-                    let res = self.service.finish_who(&req.params);
-                    self.send_client_result(client_id, &req, res);
+            "peer_add" => match self.service.handle_peer_add(&req.params, now_ms) {
+                Ok(peer) => {
+                    let value = serde_json::to_value(&peer).unwrap_or(Value::Null);
+                    self.send_client_result(client_id, &req, Ok(value));
+                    self.submit_peer_hello(peer);
+                }
+                Err(err) => self.send_client_result(client_id, &req, Err(err)),
+            },
+            "peer.tell" | "peer.ask" | "peer.reply" => {
+                match self
+                    .service
+                    .handle_inbound_peer(&req.method, &req.params, now_ms)
+                {
+                    Ok(PreparedInbound { response, action }) => {
+                        self.send_client_result(client_id, &req, Ok(response));
+                        match action {
+                            InboundAction::None => {}
+                            InboundAction::RexInject(item, recipient_name) => {
+                                self.enqueue_delivery(DeliveryTask {
+                                    client_id: None,
+                                    req: None,
+                                    item,
+                                    recipient_name,
+                                    reply_mode: DeliveryReplyMode::Receipt,
+                                });
+                            }
+                            InboundAction::SocketInbox(agent_id) => {
+                                self.push_socket_inbox(agent_id, now_ms);
+                            }
+                        }
+                    }
+                    Err(err) => self.send_client_result(client_id, &req, Err(err)),
                 }
             }
+            "peer.cancel" => match self.service.inbound_cancel_request(&req.params, now_ms) {
+                Ok(Err(replay)) => self.send_client_result(client_id, &req, Ok(replay)),
+                Ok(Ok(cancel_req)) => {
+                    let peer_id = cancel_req
+                        .params
+                        .get("_peer_id")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| PeerId::new(v).ok());
+                    let peer_key = cancel_req
+                        .params
+                        .get("_peer_key")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    self.dispatch_inbound_cancel(
+                        client_id,
+                        &req,
+                        &cancel_req,
+                        peer_id,
+                        peer_key.as_deref(),
+                        now_ms,
+                    );
+                }
+                Err(err) => self.send_client_result(client_id, &req, Err(err)),
+            },
+            "who" => match self.service.remote_who_target(&req.params) {
+                Ok(Some((peer, params))) => {
+                    let host = peer.label.clone();
+                    let job_id = self.alloc_peer_job_id();
+                    self.pending_peer_jobs.insert(
+                        job_id,
+                        PendingPeerJob::Who {
+                            client_id,
+                            req,
+                            host,
+                        },
+                    );
+                    self.peer_exec.submit(PeerJob {
+                        job_id,
+                        peer,
+                        rpc: RpcRequest {
+                            method: "who".to_owned(),
+                            idempotency_key: None,
+                            caller: CallerContext::default(),
+                            params,
+                        },
+                        io_timeout: Duration::from_secs(15),
+                    });
+                }
+                Ok(None) => {
+                    if CrestService::who_needs_snapshot(&req.params) {
+                        self.submit_snapshot_job(PendingJob::Who { client_id, req });
+                    } else {
+                        let res = self.service.finish_who(&req.params);
+                        self.send_client_result(client_id, &req, res);
+                    }
+                }
+                Err(err) => self.send_client_result(client_id, &req, Err(err)),
+            },
             "attribution" => {
                 self.submit_snapshot_job(PendingJob::Attribution { client_id, req });
             }
@@ -528,12 +660,40 @@ impl DaemonState {
                 req,
                 now_ms,
             }),
-            "start" => self.submit_snapshot_job(PendingJob::StartSnapshot {
-                client_id,
-                req,
-                is_handoff: false,
-                now_ms,
-            }),
+            "start" => match self.service.prepare_remote_start(&req.caller, &req.params) {
+                Ok(Some((peer, forwarded, initial))) => {
+                    let host = peer.label.clone();
+                    let idem = req.idempotency_key.clone();
+                    let job_id = self.alloc_peer_job_id();
+                    self.pending_peer_jobs.insert(
+                        job_id,
+                        PendingPeerJob::Start {
+                            client_id,
+                            req,
+                            host,
+                            initial,
+                        },
+                    );
+                    self.peer_exec.submit(PeerJob {
+                        job_id,
+                        peer,
+                        rpc: RpcRequest {
+                            method: "start".to_owned(),
+                            idempotency_key: idem,
+                            caller: CallerContext::default(),
+                            params: forwarded,
+                        },
+                        io_timeout: Duration::from_secs(60),
+                    });
+                }
+                Ok(None) => self.submit_snapshot_job(PendingJob::StartSnapshot {
+                    client_id,
+                    req,
+                    is_handoff: false,
+                    now_ms,
+                }),
+                Err(err) => self.send_client_result(client_id, &req, Err(err)),
+            },
             "handoff" => self.submit_snapshot_job(PendingJob::StartSnapshot {
                 client_id,
                 req,
@@ -790,6 +950,7 @@ impl DaemonState {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn dispatch_message_rpc(&mut self, client_id: u64, req: RpcRequest, now_ms: i64) {
         match req.method.as_str() {
             "tell" => match self.service.prepare_tell(
@@ -817,6 +978,13 @@ impl DaemonState {
                 Ok(PreparedTell::Deferred(val)) => {
                     self.send_client_result(client_id, &req, Ok(val));
                 }
+                Ok(PreparedTell::Peer {
+                    delivery_id: _,
+                    response_json,
+                }) => {
+                    self.send_client_result(client_id, &req, Ok(response_json));
+                    self.drain_peer_deliveries(now_ms);
+                }
                 Err(err) => self.send_client_result(client_id, &req, Err(err)),
             },
             "ask" => match self.service.prepare_ask(&req.caller, &req.params, now_ms) {
@@ -835,6 +1003,13 @@ impl DaemonState {
                 }) => {
                     self.send_client_result(client_id, &req, Ok(response_json));
                     self.push_socket_inbox(agent_id, now_ms);
+                }
+                Ok(PreparedAsk::Peer {
+                    delivery_id: _,
+                    response_json,
+                }) => {
+                    self.send_client_result(client_id, &req, Ok(response_json));
+                    self.drain_peer_deliveries(now_ms);
                 }
                 Err(err) => self.send_client_result(client_id, &req, Err(err)),
             },
@@ -866,6 +1041,13 @@ impl DaemonState {
                     self.send_client_result(client_id, &req, Ok(response_json));
                     self.wake_parked_reply_polls(ask_id);
                 }
+                Ok(PreparedReply::Peer {
+                    delivery_id: _,
+                    response_json,
+                }) => {
+                    self.send_client_result(client_id, &req, Ok(response_json));
+                    self.drain_peer_deliveries(now_ms);
+                }
                 Err(err) => self.send_client_result(client_id, &req, Err(err)),
             },
             "cancel" => self.dispatch_cancel_rpc(client_id, req, now_ms),
@@ -895,6 +1077,7 @@ impl DaemonState {
                 socket_agent_id,
                 pull_ask_id,
                 notification_receipt,
+                peer_delivery_id,
             }) => {
                 let value = serde_json::json!({
                     "obligation": updated_json,
@@ -906,6 +1089,9 @@ impl DaemonState {
                 }
                 if let Some(ask_id) = pull_ask_id {
                     self.wake_parked_reply_polls(ask_id);
+                }
+                if peer_delivery_id.is_some() {
+                    self.drain_peer_deliveries(now_ms);
                 }
             }
             Err(err) => self.send_client_result(client_id, &req, Err(err)),
@@ -2063,6 +2249,7 @@ impl DaemonState {
         );
         self.dispatch_due_renew_work(now_ms);
         self.drain_queued_deliveries(now_ms);
+        self.drain_peer_deliveries(now_ms);
 
         let connected_waiters: Vec<AgentId> = self
             .clients
@@ -2513,6 +2700,230 @@ impl DaemonState {
         }
     }
 
+    fn dispatch_inbound_cancel(
+        &mut self,
+        client_id: u64,
+        outer_req: &RpcRequest,
+        cancel_req: &RpcRequest,
+        peer_id: Option<PeerId>,
+        peer_key: Option<&str>,
+        now_ms: i64,
+    ) {
+        match self
+            .service
+            .prepare_cancel(&cancel_req.caller, &cancel_req.params, now_ms)
+        {
+            Ok(PreparedCancel {
+                updated_json,
+                delivery,
+                socket_agent_id,
+                pull_ask_id,
+                notification_receipt,
+                peer_delivery_id: _,
+            }) => {
+                let value = serde_json::json!({
+                    "obligation": updated_json,
+                    "notification_receipt": notification_receipt,
+                    "outcome": "cancelled",
+                });
+                if let (Some(pid), Some(key)) = (peer_id, peer_key) {
+                    self.service.record_inbound_cancel(pid, key, &value, now_ms);
+                }
+                self.send_client_result(client_id, outer_req, Ok(value));
+                if let Some((item, recipient_name)) = delivery {
+                    self.enqueue_delivery(DeliveryTask {
+                        client_id: None,
+                        req: None,
+                        item,
+                        recipient_name,
+                        reply_mode: DeliveryReplyMode::Receipt,
+                    });
+                }
+                if let Some(aid) = socket_agent_id {
+                    self.push_socket_inbox(aid, now_ms);
+                }
+                if let Some(ask_id) = pull_ask_id {
+                    self.wake_parked_reply_polls(ask_id);
+                }
+            }
+            Err(err) => self.send_client_result(client_id, outer_req, Err(err)),
+        }
+    }
+
+    fn submit_peer_hello(&mut self, peer: PeerRecord) {
+        let job_id = self.alloc_peer_job_id();
+        self.pending_peer_jobs
+            .insert(job_id, PendingPeerJob::Hello { peer: peer.clone() });
+        self.peer_exec.submit(PeerJob {
+            job_id,
+            peer,
+            rpc: RpcRequest {
+                method: "peer.hello".to_owned(),
+                idempotency_key: None,
+                caller: CallerContext::default(),
+                params: Value::Object(serde_json::Map::new()),
+            },
+            io_timeout: Duration::from_secs(10),
+        });
+    }
+
+    fn drain_peer_deliveries(&mut self, now_ms: i64) {
+        for (delivery_id, peer_id) in self.service.due_peer_deliveries(now_ms) {
+            if self.active_peer_deliveries.contains(&delivery_id)
+                || self.active_peers.contains(&peer_id)
+            {
+                continue;
+            }
+            let Ok(Some(job)) = self.service.claim_peer_delivery(delivery_id, now_ms) else {
+                continue;
+            };
+            let rpc = CrestService::build_peer_rpc(&job);
+            let peer = job.peer.clone();
+            self.active_peer_deliveries.insert(delivery_id);
+            self.active_peers.insert(peer_id);
+            let job_id = self.alloc_peer_job_id();
+            self.pending_peer_jobs
+                .insert(job_id, PendingPeerJob::Delivery { job });
+            self.peer_exec.submit(PeerJob {
+                job_id,
+                peer,
+                rpc,
+                io_timeout: Duration::from_secs(15),
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_peer_event(&mut self, ev: PeerEvent) {
+        let Some(pending) = self.pending_peer_jobs.remove(&ev.job_id) else {
+            return;
+        };
+        let now_ms = Store::now_ms();
+        match pending {
+            PendingPeerJob::Hello { peer } => {
+                if let Ok(resp) = ev.result
+                    && resp.ok
+                    && let Some(host_id) = resp
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.get("host_id"))
+                        .and_then(Value::as_str)
+                {
+                    let _ = self.service.learn_peer_host(&peer, host_id, now_ms);
+                }
+            }
+            PendingPeerJob::Delivery { job } => {
+                self.active_peer_deliveries.remove(&job.delivery_id);
+                self.active_peers.remove(&job.peer.peer_id);
+                self.service.finish_peer_delivery(&job, &ev.result, now_ms);
+                // Immediately dispatch the next queued delivery for this peer if ready.
+                self.drain_peer_deliveries(now_ms);
+            }
+            PendingPeerJob::Who {
+                client_id,
+                req,
+                host,
+            } => {
+                let res = match ev.result {
+                    Ok(resp) if resp.ok => {
+                        let mut val = resp.result.unwrap_or(Value::Null);
+                        if let Some(agents) = val.get_mut("agents").and_then(Value::as_array_mut) {
+                            for agent in agents {
+                                if let Some(obj) = agent.as_object_mut() {
+                                    obj.insert("host".into(), Value::String(host.clone()));
+                                }
+                            }
+                        } else if let Some(obj) = val.as_object_mut() {
+                            obj.insert("host".into(), Value::String(host));
+                        }
+                        Ok(val)
+                    }
+                    Ok(resp) => {
+                        let msg = resp.error.map_or_else(
+                            || format!("peer `{host}` rejected who"),
+                            |e| format!("{}: {}", e.code, e.message),
+                        );
+                        Err(ServiceError::Invalid {
+                            code: "peer_error",
+                            message: msg,
+                        })
+                    }
+                    Err(err) => Err(ServiceError::Invalid {
+                        code: "peer_unreachable",
+                        message: format!("peer `{host}` unreachable: {err}"),
+                    }),
+                };
+                self.send_client_result(client_id, &req, res);
+            }
+            PendingPeerJob::Start {
+                client_id,
+                req,
+                host,
+                initial,
+            } => {
+                let res = match ev.result {
+                    Ok(resp) if resp.ok => {
+                        let mut val = resp.result.unwrap_or(Value::Null);
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("host".into(), Value::String(host.clone()));
+                        }
+                        if let Some((kind, body, sender_id, sender_name, reply_delivery)) = initial
+                            && let Some(remote_name) = val
+                                .get("public_name")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        {
+                            match self.service.finish_remote_start_initial(
+                                &host,
+                                &remote_name,
+                                &kind,
+                                &body,
+                                sender_id,
+                                &sender_name,
+                                reply_delivery,
+                                now_ms,
+                            ) {
+                                Ok((_, receipt)) => {
+                                    if let Some(obj) = val.as_object_mut() {
+                                        obj.insert("initial_message".into(), receipt);
+                                    }
+                                    self.drain_peer_deliveries(now_ms);
+                                }
+                                Err(err) => {
+                                    if let Some(obj) = val.as_object_mut() {
+                                        obj.insert(
+                                            "initial_message_error".into(),
+                                            serde_json::json!({
+                                                "code": err.code(),
+                                                "message": err.to_string(),
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Ok(val)
+                    }
+                    Ok(resp) => {
+                        let msg = resp.error.map_or_else(
+                            || format!("peer `{host}` rejected start"),
+                            |e| format!("{}: {}", e.code, e.message),
+                        );
+                        Err(ServiceError::Invalid {
+                            code: "peer_error",
+                            message: msg,
+                        })
+                    }
+                    Err(err) => Err(ServiceError::Invalid {
+                        code: "peer_unreachable",
+                        message: format!("peer `{host}` unreachable: {err}"),
+                    }),
+                };
+                self.send_client_result(client_id, &req, res);
+            }
+        }
+    }
+
     fn accept_new_clients(&mut self, listener: &UnixListener) -> bool {
         let mut did_work = false;
         loop {
@@ -2826,6 +3237,8 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     let store = Store::open(&config.db_path)?;
     let rex = RexClient::new(&config.rex_socket_path, Duration::from_secs(5));
     let mut service = CrestService::new(store, config.observe_timeout);
+    let default_label = default_host_label();
+    service.init_local_host(config.host_label.as_deref(), &default_label)?;
     if env::var_os("CREST_TEST_FAULT_SOCKET").is_some()
         || env::var("CREST_DISABLE_WORKSPACE_TRUST").ok().as_deref() == Some("1")
     {
@@ -2835,14 +3248,21 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
 
     let listener = UnixListener::bind(&config.socket_path)?;
     listener.set_nonblocking(true)?;
+    let convenience_link = ensure_convenience_socket_symlink(&config.db_path, &config.socket_path);
     test_fault::pause("daemon_bound");
 
     let (wakeup_tx, wakeup_rx) = crate::wakeup::pipe()?;
     let auto_adopt_policy = config.auto_adopt_policy();
     let mut watch =
         crate::rex::watch::Watch::start(rex.clone(), auto_adopt_policy, Some(wakeup_tx.clone()));
+    let tunnel_dir = config
+        .socket_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join("peers");
+    let peer_exec = PeerExec::spawn(tunnel_dir, Some(wakeup_tx.clone()));
     let exec = RexExec::spawn_with_wakeup(rex, Some(wakeup_tx));
-    let mut state = DaemonState::new(service, exec, config);
+    let mut state = DaemonState::new(service, exec, peer_exec, config);
     state.request_tick_snapshot();
     let mut last_tick = Instant::now();
     let mut pollfds: Vec<libc::pollfd> = Vec::new();
@@ -2856,6 +3276,11 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
         while let Some(ev) = state.exec.try_recv() {
             did_work = true;
             state.handle_rex_event(ev);
+        }
+
+        while let Some(ev) = state.peer_exec.try_recv() {
+            did_work = true;
+            state.handle_peer_event(ev);
         }
 
         did_work |= state.process_due_timers();
@@ -2900,6 +3325,9 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     }
 
     let _ = fs::remove_file(&config.socket_path);
+    if let Some(link) = convenience_link {
+        remove_symlink_if_pointing_to(&link, &config.socket_path);
+    }
     Ok(())
 }
 
@@ -2983,6 +3411,59 @@ fn poll_wait(
     let nfds = libc::nfds_t::try_from(pollfds.len()).unwrap_or(libc::nfds_t::MAX);
     // SAFETY: `pollfds` is valid for `nfds` elements for the duration of `poll(2)`.
     let _ = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds, timeout_ms) };
+}
+
+fn default_host_label() -> String {
+    let mut buf = [0_u8; 256];
+    // SAFETY: `buf` is valid for `buf.len()` writable bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if rc == 0 {
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(raw) = std::str::from_utf8(&buf[..nul]) {
+            let short = raw.split('.').next().unwrap_or(raw);
+            if let Some(clean) = sanitize_crest_name(short) {
+                return clean;
+            }
+        }
+    }
+    "local".to_owned()
+}
+
+fn ensure_convenience_socket_symlink(
+    db_path: &Path,
+    socket_path: &Path,
+) -> Option<std::path::PathBuf> {
+    let db_dir = db_path.parent()?;
+    if db_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let link = db_dir.join("crest.sock");
+    let target = std::path::absolute(socket_path).unwrap_or_else(|_| socket_path.to_path_buf());
+    let link_abs = std::path::absolute(&link).unwrap_or_else(|_| link.clone());
+    if link_abs == target {
+        return None;
+    }
+    match fs::symlink_metadata(&link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if fs::read_link(&link).ok().as_ref() == Some(&target) {
+                return Some(link);
+            }
+            let _ = fs::remove_file(&link);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) | Err(_) => return None,
+    }
+    std::os::unix::fs::symlink(&target, &link).ok()?;
+    Some(link)
+}
+
+fn remove_symlink_if_pointing_to(link: &Path, socket_path: &Path) {
+    let target = std::path::absolute(socket_path).unwrap_or_else(|_| socket_path.to_path_buf());
+    if fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink())
+        && fs::read_link(link).ok().as_ref() == Some(&target)
+    {
+        let _ = fs::remove_file(link);
+    }
 }
 
 /// Ensure the parent directory exists and no live `crestd` already owns `socket_path`.

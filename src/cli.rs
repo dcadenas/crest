@@ -110,6 +110,14 @@ pub enum CliAction {
         json_output: bool,
         rpc_json: bool,
     },
+    PeerSyncRex {
+        socket_path: PathBuf,
+        receipt_path: PathBuf,
+        caller: CallerContext,
+        remote_socket: Option<String>,
+        json_output: bool,
+        rpc_json: bool,
+    },
 }
 
 fn ambient_caller() -> Result<CallerContext, CliError> {
@@ -160,6 +168,7 @@ fn skill_reference(topic: &str) -> Result<String, CliError> {
 /// # Errors
 ///
 /// Returns [`CliError::Usage`] on invalid flags or missing required parameters.
+#[allow(clippy::too_many_lines)]
 pub fn parse_args<I>(args: I) -> Result<CliAction, CliError>
 where
     I: IntoIterator<Item = String>,
@@ -252,6 +261,17 @@ where
             idempotency_key,
             caller,
             start_params,
+            json_output,
+            rpc_json,
+        });
+    }
+    if sub == "peer" && tail.first().map(String::as_str) == Some("sync-rex") {
+        let remote_socket = parse_peer_sync_rex(&tail[1..])?;
+        return Ok(CliAction::PeerSyncRex {
+            socket_path,
+            receipt_path,
+            caller,
+            remote_socket,
             json_output,
             rpc_json,
         });
@@ -358,6 +378,7 @@ fn dispatch_subcommand(sub: &str, tail: &[String]) -> Result<(&'static str, Valu
         "replies-ack" => Ok(("replies_ack", parse_replies_ack(tail)?)),
         "notices" => Ok(("notices", parse_notices(tail)?)),
         "recover" => Ok(("recover", json!({}))),
+        "peer" => parse_peer(tail),
         other => Err(CliError::Usage(format!(
             "unknown subcommand `{other}`; run `crest --help`"
         ))),
@@ -461,6 +482,21 @@ pub fn execute(action: CliAction) -> Result<String, CliError> {
             };
             execute_rpc(&socket_path, &receipt_path, &req, json_output, rpc_json)
         }
+        CliAction::PeerSyncRex {
+            socket_path,
+            receipt_path,
+            caller,
+            remote_socket,
+            json_output,
+            rpc_json,
+        } => execute_peer_sync_rex(
+            &socket_path,
+            &receipt_path,
+            &caller,
+            remote_socket.as_deref(),
+            json_output,
+            rpc_json,
+        ),
     }
 }
 
@@ -697,6 +733,7 @@ fn parse_handoff(args: &[String]) -> Result<(String, Value), CliError> {
 fn parse_start(args: &[String]) -> Result<Value, CliError> {
     let mut name: Option<String> = None;
     let mut cwd: Option<String> = None;
+    let mut host: Option<String> = None;
     let mut backend = "codex".to_string();
     let mut executable = None;
     let mut rex_session_id: Option<String> = None;
@@ -736,6 +773,10 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
             "--cwd" => {
                 i += 1;
                 cwd = Some(take_arg(args, i, "--cwd")?);
+            }
+            "--host" => {
+                i += 1;
+                host = Some(take_arg(args, i, "--host")?);
             }
             "--backend" => {
                 i += 1;
@@ -926,7 +967,13 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
         Some(c) if c.trim().is_empty() => {
             return Err(CliError::Usage("--cwd must not be empty".into()));
         }
+        Some(c) if host.is_some() => c,
         Some(c) => std::path::absolute(c)?.to_string_lossy().into_owned(),
+        None if host.is_some() => {
+            return Err(CliError::Usage(
+                "start --host requires an explicit --cwd on the remote host".into(),
+            ));
+        }
         None => env::current_dir()?.to_string_lossy().into_owned(),
     };
 
@@ -939,6 +986,7 @@ fn parse_start(args: &[String]) -> Result<Value, CliError> {
     Ok(json!({
         "name": name,
         "cwd": cwd,
+        "host": host,
         "backend": backend,
         "args": backend_args,
         "environment": environment,
@@ -1113,6 +1161,7 @@ fn parse_session_report(args: &[String]) -> Result<Value, CliError> {
 
 fn parse_who(args: &[String]) -> Result<Value, CliError> {
     let mut name: Option<String> = None;
+    let mut host: Option<String> = None;
     let mut rex_block_id: Option<String> = None;
     let mut agent_id: Option<AgentId> = None;
     let mut incarnation_id: Option<IncarnationId> = None;
@@ -1128,6 +1177,10 @@ fn parse_who(args: &[String]) -> Result<Value, CliError> {
             "--history" => history = true,
             "--resolve" => resolve = true,
             "--refresh" => refresh = true,
+            "--host" => {
+                i += 1;
+                host = Some(take_arg(args, i, "--host")?);
+            }
             "--rex-block" => {
                 i += 1;
                 rex_block_id = Some(take_arg(args, i, "--rex-block")?);
@@ -1165,6 +1218,7 @@ fn parse_who(args: &[String]) -> Result<Value, CliError> {
     }
     Ok(json!({
         "name": name,
+        "host": host,
         "rex_block_id": rex_block_id,
         "agent_id": agent_id,
         "incarnation_id": incarnation_id,
@@ -1280,9 +1334,11 @@ fn parse_notice(args: &[String]) -> Result<Value, CliError> {
     Ok(json!({ "body": text }))
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_tell(args: &[String]) -> Result<Value, CliError> {
     let mut recipient: Option<String> = None;
     let mut recipient_id: Option<AgentId> = None;
+    let mut host: Option<String> = None;
     let mut body = BodySource::default();
     let mut from_operator = false;
     let mut due_in_ms: Option<i64> = None;
@@ -1301,6 +1357,10 @@ fn parse_tell(args: &[String]) -> Result<Value, CliError> {
                 );
             }
             "--from-operator" => from_operator = true,
+            "--host" => {
+                i += 1;
+                host = Some(take_arg(args, i, "--host")?);
+            }
             "--reply-delivery" => {
                 return Err(CliError::Usage(
                     "tell does not accept --reply-delivery".into(),
@@ -1373,6 +1433,7 @@ fn parse_tell(args: &[String]) -> Result<Value, CliError> {
     Ok(json!({
         "recipient": recipient,
         "recipient_id": recipient_id,
+        "host": host,
         "body": body_text,
         "from_operator": from_operator,
         "due_in_ms": due_in_ms,
@@ -1476,6 +1537,7 @@ fn parse_schedule_cancel(args: &[String]) -> Result<Value, CliError> {
 fn parse_ask(args: &[String]) -> Result<Value, CliError> {
     let mut recipient: Option<String> = None;
     let mut recipient_id: Option<AgentId> = None;
+    let mut host: Option<String> = None;
     let mut body = BodySource::default();
     let mut remind_after_ms: Option<i64> = None;
     let mut no_remind = false;
@@ -1501,6 +1563,10 @@ fn parse_ask(args: &[String]) -> Result<Value, CliError> {
                 );
             }
             "--no-remind" => no_remind = true,
+            "--host" => {
+                i += 1;
+                host = Some(take_arg(args, i, "--host")?);
+            }
             "--reply-delivery" => {
                 i += 1;
                 let val = take_arg(args, i, "--reply-delivery")?;
@@ -1540,11 +1606,172 @@ fn parse_ask(args: &[String]) -> Result<Value, CliError> {
     Ok(json!({
         "recipient": recipient,
         "recipient_id": recipient_id,
+        "host": host,
         "body": body_text,
         "remind_after_ms": remind_after_ms,
         "no_remind": no_remind,
         "reply_delivery": reply_delivery,
     }))
+}
+
+fn parse_peer_sync_rex(args: &[String]) -> Result<Option<String>, CliError> {
+    let mut remote_socket: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--remote-socket" => {
+                i += 1;
+                remote_socket = Some(take_arg(args, i, "--remote-socket")?);
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected `peer sync-rex` arg `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(remote_socket)
+}
+
+fn parse_peer(args: &[String]) -> Result<(&'static str, Value), CliError> {
+    let Some((sub, rest)) = args.split_first() else {
+        return Err(CliError::Usage(
+            "peer requires a subcommand: add, list, remove, or sync-rex".into(),
+        ));
+    };
+    match sub.as_str() {
+        "list" if rest.is_empty() => Ok(("peer_list", json!({}))),
+        "list" => Err(CliError::Usage("peer list takes no arguments".into())),
+        "remove" => {
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err(CliError::Usage("peer remove requires <LABEL>".into()));
+            }
+            Ok(("peer_remove", json!({ "label": rest[0] })))
+        }
+        "add" => {
+            let mut label: Option<String> = None;
+            let mut endpoint: Option<String> = None;
+            let mut transport = "rex_forward";
+            let mut remote_socket: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--unix-socket" => {
+                        transport = "unix_socket";
+                        i += 1;
+                        endpoint = Some(take_arg(rest, i, "--unix-socket")?);
+                    }
+                    "--endpoint" => {
+                        i += 1;
+                        endpoint = Some(take_arg(rest, i, "--endpoint")?);
+                    }
+                    "--remote-socket" => {
+                        i += 1;
+                        remote_socket = Some(take_arg(rest, i, "--remote-socket")?);
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(CliError::Usage(format!(
+                            "unexpected `peer add` flag `{other}`"
+                        )));
+                    }
+                    pos if label.is_none() => label = Some(pos.to_string()),
+                    pos if endpoint.is_none() => endpoint = Some(pos.to_string()),
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "unexpected `peer add` arg `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let label = label.ok_or_else(|| {
+                CliError::Usage(
+                    "peer add requires <LABEL> (<REX_ENDPOINT> | --unix-socket PATH)".into(),
+                )
+            })?;
+            let endpoint = endpoint.ok_or_else(|| {
+                CliError::Usage("peer add requires <REX_ENDPOINT> (or --unix-socket PATH)".into())
+            })?;
+            Ok((
+                "peer_add",
+                json!({
+                    "label": label,
+                    "transport": transport,
+                    "endpoint": endpoint,
+                    "remote_socket": remote_socket,
+                    "source": "manual",
+                }),
+            ))
+        }
+        other => Err(CliError::Usage(format!(
+            "unknown `peer` subcommand `{other}`; expected add, list, remove, or sync-rex"
+        ))),
+    }
+}
+
+fn execute_peer_sync_rex(
+    socket_path: &Path,
+    receipt_path: &Path,
+    caller: &CallerContext,
+    remote_socket: Option<&str>,
+    json_output: bool,
+    rpc_json: bool,
+) -> Result<String, CliError> {
+    let rex_bin = env::var("CREST_REX_BIN").unwrap_or_else(|_| "rex".to_owned());
+    let output = std::process::Command::new(&rex_bin)
+        .args(["--autostart=false", "hosts", "list", "--json"])
+        .output()
+        .map_err(|e| CliError::Usage(format!("failed running `{rex_bin} hosts list`: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CliError::Usage(format!(
+            "`{rex_bin} hosts list --json` failed: {}",
+            stderr.trim()
+        )));
+    }
+    let parsed: Value = serde_json::from_slice(&output.stdout)?;
+    let hosts = parsed
+        .get("hosts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut synced = Vec::new();
+    let mut skipped = Vec::new();
+    for entry in hosts {
+        let Some(raw_label) = entry.get("label").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(label) = crate::name::sanitize_crest_name(raw_label) else {
+            skipped.push(json!({ "label": raw_label, "reason": "invalid_crest_name" }));
+            continue;
+        };
+        let req = RpcRequest {
+            method: "peer_add".into(),
+            idempotency_key: None,
+            caller: caller.clone(),
+            params: json!({
+                "label": label,
+                "transport": "rex_forward",
+                "endpoint": raw_label,
+                "remote_socket": remote_socket,
+                "source": "rex_hosts",
+            }),
+        };
+        let resp = send_rpc(socket_path, &req)?;
+        if resp.ok {
+            synced.push(resp.result.unwrap_or(Value::Null));
+        } else {
+            let reason = resp.error.map_or_else(
+                || "rejected".to_owned(),
+                |e| format!("{}: {}", e.code, e.message),
+            );
+            skipped.push(json!({ "label": label, "reason": reason }));
+        }
+    }
+    let response = RpcResponse::success(json!({ "synced": synced, "skipped": skipped }));
+    persist_receipt(receipt_path, &response)?;
+    format_response(response, json_output, rpc_json)
 }
 
 fn parse_reply(args: &[String]) -> Result<Value, CliError> {

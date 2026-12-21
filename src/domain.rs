@@ -121,6 +121,7 @@ define_id!(ScheduleId, "schedule");
 define_id!(RenewId, "renew");
 define_id!(ClearId, "clear");
 define_id!(LeaseId, "lease");
+define_id!(PeerId, "peer");
 
 macro_rules! define_enum {
     ($name:ident, $label:literal, { $($variant:ident => $wire:literal),+ $(,)? }) => {
@@ -239,11 +240,14 @@ define_enum!(OperationOutcome, "operation_outcome", {
 pub enum DeliveryTransport {
     RexPrompt,
     SocketInbox,
+    /// Proxy for an agent that lives on a federated peer host.
+    PeerRemote,
 }
 
 define_enum!(DeliveryTransport, "delivery_transport", {
     RexPrompt => "rex_prompt",
     SocketInbox => "socket_inbox",
+    PeerRemote => "peer_remote",
 });
 
 /// Per-delivery transport path recorded on each `deliveries` row.
@@ -253,12 +257,44 @@ pub enum DeliveryRowTransport {
     RexPrompt,
     SocketInbox,
     AskPull,
+    PeerFederation,
 }
 
 define_enum!(DeliveryRowTransport, "delivery_row_transport", {
     RexPrompt => "rex_prompt",
     SocketInbox => "socket_inbox",
     AskPull => "ask_pull",
+    PeerFederation => "peer_federation",
+});
+
+/// How a federation peer's `crestd` is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerTransportKind {
+    /// Tunnel the peer's Crest socket through `rex forward`.
+    RexForward,
+    /// Connect directly to a local Unix socket path (tests, manual forwards).
+    UnixSocket,
+}
+
+define_enum!(PeerTransportKind, "peer_transport", {
+    RexForward => "rex_forward",
+    UnixSocket => "unix_socket",
+});
+
+/// Which side of a federated ask this host holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FederationDirection {
+    /// The local agent asked a remote agent.
+    Outbound,
+    /// A remote agent asked a local agent.
+    Inbound,
+}
+
+define_enum!(FederationDirection, "federation_direction", {
+    Outbound => "outbound",
+    Inbound => "inbound",
 });
 
 /// Ask reply delivery mode chosen by the waiting agent at ask creation.

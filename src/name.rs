@@ -22,6 +22,57 @@ pub fn valid_crest_name(name: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '_'))
 }
 
+/// Address of a Crest agent, optionally qualified by a federation host label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedTarget {
+    /// Peer host label, or `None` for the local host.
+    pub host: Option<String>,
+    /// Agent public alias on that host.
+    pub name: String,
+}
+
+/// Parse a recipient written as `name`, `host:name`, or `name` plus an explicit `--host`.
+///
+/// # Errors
+///
+/// Returns [`NameError`] when either part is not a legal alias, when the name
+/// has more than one `:`, or when an inline host disagrees with `explicit_host`.
+pub fn parse_target_address(
+    raw: &str,
+    explicit_host: Option<&str>,
+) -> Result<ParsedTarget, NameError> {
+    let (inline_host, name) = match raw.split_once(':') {
+        Some((host, name)) => (Some(host), name),
+        None => (None, raw),
+    };
+    if name.contains(':') {
+        return Err(NameError(format!(
+            "invalid agent address `{raw}`: use `name` or `host:name`"
+        )));
+    }
+    let host = match (inline_host, explicit_host) {
+        (Some(inline), Some(explicit)) if inline != explicit => {
+            return Err(NameError(format!(
+                "ambiguous_target: `{raw}` names host `{inline}` but --host is `{explicit}`"
+            )));
+        }
+        (Some(host), _) | (None, Some(host)) => Some(host),
+        (None, None) => None,
+    };
+    if let Some(host) = host
+        && !valid_crest_name(host)
+    {
+        return Err(NameError(format!("invalid host label `{host}`")));
+    }
+    if !valid_crest_name(name) {
+        return Err(NameError(format!("invalid agent alias `{name}`")));
+    }
+    Ok(ParsedTarget {
+        host: host.map(str::to_owned),
+        name: name.to_owned(),
+    })
+}
+
 /// Sanitize raw text into a Crest-legal alias, or `None` if nothing valid remains.
 #[must_use]
 pub fn sanitize_crest_name(raw: &str) -> Option<String> {
@@ -247,6 +298,24 @@ mod tests {
             aligned_live_name("/tmp/demo-repo", block_b, ["demo-repo", &alias_a]).expect("second");
         assert_eq!(alias_a, "demo-repo-bcd173072");
         assert_eq!(alias_b, "demo-repo-bd90c1aed");
+    }
+
+    #[test]
+    fn parses_host_qualified_targets() {
+        let bare = parse_target_address("reviewer", None).expect("bare");
+        assert_eq!((bare.host, bare.name.as_str()), (None, "reviewer"));
+        let inline = parse_target_address("mac:reviewer", None).expect("inline");
+        assert_eq!(inline.host.as_deref(), Some("mac"));
+        assert_eq!(inline.name, "reviewer");
+        let flag = parse_target_address("reviewer", Some("mac")).expect("flag");
+        assert_eq!(flag.host.as_deref(), Some("mac"));
+        let same = parse_target_address("mac:reviewer", Some("mac")).expect("same");
+        assert_eq!(same.host.as_deref(), Some("mac"));
+        assert!(parse_target_address("mac:reviewer", Some("linux")).is_err());
+        assert!(parse_target_address("a:b:c", None).is_err());
+        assert!(parse_target_address("Mac:reviewer", None).is_err());
+        assert!(parse_target_address("mac:", None).is_err());
+        assert!(parse_target_address(":x", None).is_err());
     }
 
     #[test]
