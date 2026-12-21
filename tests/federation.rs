@@ -612,3 +612,230 @@ fn inbound_peer_ask_and_reply_are_idempotent() {
     let pending_b = run_json(&pair.daemon_b, &[], &["pending"]);
     assert_eq!(pending_b["obligations"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn federated_ask_forwards_reminder_policy_and_keeps_origin_disabled() {
+    let pair = FedPair::start("coord", "reviewer");
+    let env_a = [("REX_SESSION", "session:a"), ("REX_BLOCK", "block:a1")];
+    let env_b = [("REX_SESSION", "session:b"), ("REX_BLOCK", "block:b1")];
+
+    let ask_custom = run_json(
+        &pair.daemon_a,
+        &env_a,
+        &[
+            "ask",
+            "mac:reviewer",
+            "--remind-after-ms",
+            "12345",
+            "--body",
+            "custom remind",
+        ],
+    );
+    let ask_custom_a = ask_custom["message_id"].as_i64().unwrap();
+    let ask_none = run_json(
+        &pair.daemon_a,
+        &env_a,
+        &["ask", "mac:reviewer", "--no-remind", "--body", "no remind"],
+    );
+    let ask_none_a = ask_none["message_id"].as_i64().unwrap();
+
+    wait_for("both asks landed on mac", Duration::from_secs(5), || {
+        run_json(&pair.daemon_b, &env_b, &["pending", "--mine"])["obligations"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 2
+    });
+
+    // Origin host keeps local reminders disabled for both outbound asks.
+    let info_custom_a = run_json(
+        &pair.daemon_a,
+        &[],
+        &["ask-info", &ask_custom_a.to_string()],
+    );
+    assert_eq!(info_custom_a["reminders_disabled"], true);
+    assert_eq!(info_custom_a["remind_interval_ms"], 12345);
+
+    let info_none_a = run_json(&pair.daemon_a, &[], &["ask-info", &ask_none_a.to_string()]);
+    assert_eq!(info_none_a["reminders_disabled"], true);
+    assert!(info_none_a["remind_interval_ms"].is_null());
+
+    // Owing host receives the forwarded policy.
+    let pending_b = run_json(&pair.daemon_b, &env_b, &["pending", "--mine"]);
+    let obs = pending_b["obligations"].as_array().unwrap();
+    assert!(
+        obs.iter()
+            .any(|o| o["remind_interval_ms"] == 12345 && o["reminders_disabled"] == false),
+        "expected custom remind policy on mac, got: {obs:?}"
+    );
+    assert!(
+        obs.iter()
+            .any(|o| o["remind_interval_ms"].is_null() && o["reminders_disabled"] == true),
+        "expected no-remind policy on mac, got: {obs:?}"
+    );
+}
+
+#[test]
+fn peer_rename_preserves_open_asks_and_rejects_conflicts() {
+    let pair = FedPair::start("coord", "reviewer");
+    let env_a = [("REX_SESSION", "session:a"), ("REX_BLOCK", "block:a1")];
+    let env_b = [("REX_SESSION", "session:b"), ("REX_BLOCK", "block:b1")];
+
+    let ask = run_json(
+        &pair.daemon_a,
+        &env_a,
+        &["ask", "mac:reviewer", "--body", "survives rename"],
+    );
+    let ask_a = ask["message_id"].as_i64().unwrap();
+    wait_for("ask landed on mac", Duration::from_secs(5), || {
+        run_json(&pair.daemon_b, &env_b, &["pending", "--mine"])["obligations"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 1
+    });
+    let ask_b = run_json(&pair.daemon_b, &env_b, &["pending", "--mine"])["obligations"][0]
+        ["ask_message_id"]
+        .as_i64()
+        .unwrap();
+
+    // Reject self label.
+    let (ok_self, _, err_self) =
+        run_crest(&pair.daemon_a, &[], &["peer", "rename", "mac", "linux"]);
+    assert!(!ok_self, "expected self-label rename to fail: {err_self}");
+
+    // Add a second peer to test collision refusal.
+    run_json(
+        &pair.daemon_a,
+        &[],
+        &["peer", "add", "other", "--unix-socket", "/tmp/other.sock"],
+    );
+    let (ok_dup, _, err_dup) = run_crest(&pair.daemon_a, &[], &["peer", "rename", "mac", "other"]);
+    assert!(!ok_dup, "expected colliding rename to fail: {err_dup}");
+
+    // Rename mac -> studio while ask is open.
+    let renamed = run_json(&pair.daemon_a, &[], &["peer", "rename", "mac", "studio"]);
+    assert_eq!(renamed["peer"]["label"], "studio");
+    let peer_list = run_json(&pair.daemon_a, &[], &["peer", "list"]);
+    assert!(
+        peer_list["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["label"] == "studio")
+    );
+    assert!(
+        peer_list["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["label"] != "mac")
+    );
+
+    // Reply from B still routes back and resolves the open ask on A with updated proxy name.
+    run_json(
+        &pair.daemon_b,
+        &env_b,
+        &["reply", &ask_b.to_string(), "--final", "--body", "done"],
+    );
+    wait_for(
+        "reply resolved after rename",
+        Duration::from_secs(5),
+        || {
+            let info = run_json(&pair.daemon_a, &[], &["ask-info", &ask_a.to_string()]);
+            info["state"] == "resolved"
+        },
+    );
+    let info = run_json(&pair.daemon_a, &[], &["ask-info", &ask_a.to_string()]);
+    assert_eq!(info["owing_name"], "studio:reviewer");
+
+    // Subsequent tell works using the new label.
+    run_json(
+        &pair.daemon_a,
+        &env_a,
+        &["tell", "studio:reviewer", "--body", "after rename"],
+    );
+    wait_for(
+        "tell delivered after rename",
+        Duration::from_secs(5),
+        || {
+            pair.rex_b
+                .pastes("block:b1")
+                .iter()
+                .any(|p| p.contains("after rename"))
+        },
+    );
+}
+
+#[test]
+fn peer_add_reports_pending_and_list_reports_live_status() {
+    let pair = FedPair::start("coord", "reviewer");
+    let env_a = [("REX_SESSION", "session:a"), ("REX_BLOCK", "block:a1")];
+
+    // Online peer should be paired and direct.
+    wait_for("mac paired on linux", Duration::from_secs(5), || {
+        let list = run_json(&pair.daemon_a, &[], &["peer", "list"]);
+        list["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["label"] == "mac" && p["tunnel"] == "direct" && p["pair_state"] == "paired")
+    });
+
+    // Offline peer returns pairing=pending immediately, then transitions to failed with last_error.
+    let missing_sock = pair
+        .daemon_a
+        .socket_path
+        .parent()
+        .unwrap()
+        .join("does-not-exist.sock");
+    let added = run_json(
+        &pair.daemon_a,
+        &[],
+        &[
+            "peer",
+            "add",
+            "ghost",
+            "--unix-socket",
+            missing_sock.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(added["pairing"], "pending");
+
+    wait_for(
+        "ghost transitions to failed with last_error",
+        Duration::from_secs(5),
+        || {
+            let list = run_json(&pair.daemon_a, &[], &["peer", "list"]);
+            list["peers"].as_array().unwrap().iter().any(|p| {
+                p["label"] == "ghost"
+                    && p["pair_state"] == "failed"
+                    && p["last_error"].is_string()
+                    && p["tunnel"] == "direct"
+            })
+        },
+    );
+
+    // Queued delivery count increments for offline peer.
+    run_json(
+        &pair.daemon_a,
+        &env_a,
+        &["tell", "ghost:worker", "--body", "queued msg"],
+    );
+    wait_for(
+        "ghost shows queued_deliveries >= 1",
+        Duration::from_secs(5),
+        || {
+            let list = run_json(&pair.daemon_a, &[], &["peer", "list"]);
+            list["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["label"] == "ghost" && p["queued_deliveries"].as_i64().unwrap_or(0) >= 1)
+        },
+    );
+
+    // Cannot remove while queued, and removing an idle peer cleans up runtime state.
+    let (ok_busy, _, _) = run_crest(&pair.daemon_a, &[], &["peer", "remove", "ghost"]);
+    assert!(!ok_busy, "removing peer with queued delivery should fail");
+}

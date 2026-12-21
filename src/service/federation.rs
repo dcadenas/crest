@@ -1,12 +1,14 @@
 //! Cross-host federation: addressing remote agents, outbound peer messages, and
 //! inbound peer requests from other hosts' daemons.
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{CallerContext, CrestService, RpcRequest, ServiceError, envelope, parse_params};
 use crate::domain::{
-    AgentId, DeliveryId, DeliveryTransport, FederationDirection, MessageId, MessageKind,
+    AgentId, DeliveryId, DeliveryTransport, FederationDirection, MessageId, MessageKind, PeerId,
     PeerTransportKind, ReplyDelivery,
 };
 use crate::name::{parse_target_address, valid_crest_name};
@@ -60,6 +62,24 @@ struct PeerAddParams {
     remote_socket: Option<String>,
     #[serde(default)]
     source: Option<String>,
+}
+
+/// Follow-up initial message queued after a remote `start --host` succeeds.
+#[derive(Debug, Clone)]
+pub struct RemoteStartInitial {
+    pub kind: String,
+    pub body: String,
+    pub sender_id: Option<AgentId>,
+    pub sender_name: String,
+    pub reply_delivery: ReplyDelivery,
+    pub remind_after_ms: Option<i64>,
+    pub no_remind: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PeerRenameParams {
+    label: String,
+    new_label: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,6 +247,8 @@ impl CrestService {
         name: &str,
         body: &str,
         reply_delivery: ReplyDelivery,
+        remind_after_ms: Option<i64>,
+        no_remind: bool,
         now_ms: i64,
     ) -> Result<(DeliveryId, Value), ServiceError> {
         if reply_delivery != ReplyDelivery::Inject {
@@ -237,6 +259,15 @@ impl CrestService {
         }
         let peer = self.store.get_peer_by_label(host)?;
         let proxy = self.store.ensure_peer_agent(&peer, name, now_ms)?;
+        let remind_interval_ms = if no_remind {
+            None
+        } else {
+            Some(
+                remind_after_ms
+                    .unwrap_or(crate::store::DEFAULT_REMIND_INTERVAL_MS)
+                    .max(1),
+            )
+        };
         let queued = self.store.create_outbound_peer_message(
             NewMessageSpec {
                 kind: MessageKind::Ask,
@@ -244,8 +275,9 @@ impl CrestService {
                 recipient: &proxy,
                 reply_to_message_id: None,
                 body,
-                // Reminders run on the host whose agent owes the answer.
-                remind_interval_ms: None,
+                // Stored for forwarding to the owing host; `create_outbound_peer_message`
+                // keeps origin-side reminders disabled.
+                remind_interval_ms,
                 reply_delivery: ReplyDelivery::Inject,
                 now_ms,
             },
@@ -375,6 +407,24 @@ impl CrestService {
         )?)
     }
 
+    /// List every configured peer record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn list_peers(&self) -> Result<Vec<PeerRecord>, StoreError> {
+        self.store.list_peers()
+    }
+
+    /// Queued or submitted `peer_federation` delivery counts per peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn peer_queued_delivery_counts(&self) -> Result<HashMap<PeerId, i64>, StoreError> {
+        self.store.peer_queued_delivery_counts()
+    }
+
     /// `peer_list`.
     ///
     /// # Errors
@@ -388,15 +438,38 @@ impl CrestService {
         }))
     }
 
+    /// `peer_rename`: update a peer's local Crest label without touching Rex or its tunnel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on invalid label, missing peer, or conflict.
+    pub fn handle_peer_rename(
+        &mut self,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        let p: PeerRenameParams = parse_params(params)?;
+        if !valid_crest_name(&p.new_label) {
+            return Err(invalid(
+                "invalid_name",
+                format!(
+                    "peer label `{}` must be a Crest alias (lowercase letters, digits, - and _)",
+                    p.new_label
+                ),
+            ));
+        }
+        let updated = self.store.rename_peer(&p.label, &p.new_label, now_ms)?;
+        Ok(json!({ "peer": updated }))
+    }
+
     /// `peer_remove`.
     ///
     /// # Errors
     ///
     /// Returns [`ServiceError`] if the peer is unknown or still in use.
-    pub fn handle_peer_remove(&mut self, params: &Value) -> Result<Value, ServiceError> {
+    pub fn handle_peer_remove(&mut self, params: &Value) -> Result<PeerRecord, ServiceError> {
         let p: PeerRemoveParams = parse_params(params)?;
-        let removed = self.store.remove_peer(&p.label)?;
-        Ok(json!({ "removed": removed }))
+        Ok(self.store.remove_peer(&p.label)?)
     }
 
     /// Record what a peer told us about itself after `peer.hello`.
@@ -508,6 +581,8 @@ impl CrestService {
                     "origin": origin, "key": job.idempotency_key,
                     "from": job.sender_name, "to": job.remote_agent_name, "body": job.body,
                     "remote_ask_message_id": job.message_id,
+                    "remind_after_ms": job.remind_after_ms,
+                    "no_remind": job.no_remind,
                 }),
             ),
             MessageKind::ProgressReply | MessageKind::FinalReply => (
@@ -919,19 +994,11 @@ impl CrestService {
     /// # Errors
     ///
     /// Returns [`ServiceError`] on unknown peer or missing/invalid sender for `--ask`.
-    #[allow(clippy::type_complexity)]
     pub fn prepare_remote_start(
         &self,
         caller: &CallerContext,
         params: &Value,
-    ) -> Result<
-        Option<(
-            PeerRecord,
-            Value,
-            Option<(String, String, Option<AgentId>, String, ReplyDelivery)>,
-        )>,
-        ServiceError,
-    > {
+    ) -> Result<Option<(PeerRecord, Value, Option<RemoteStartInitial>)>, ServiceError> {
         let Some(host) = params.get("host").and_then(Value::as_str) else {
             return Ok(None);
         };
@@ -965,8 +1032,11 @@ impl CrestService {
                 .remove("reply_delivery")
                 .and_then(|v| serde_json::from_value::<ReplyDelivery>(v).ok())
                 .unwrap_or(ReplyDelivery::Inject);
-            map.remove("remind_after_ms");
-            map.remove("no_remind");
+            let remind_after_ms = map.remove("remind_after_ms").and_then(|v| v.as_i64());
+            let no_remind = map
+                .remove("no_remind")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             map.remove("settle_ms");
             if let (Some(kind), Some(body)) = (kind, body) {
                 match kind.as_str() {
@@ -984,13 +1054,15 @@ impl CrestService {
                             ));
                         }
                         let sender = self.resolve_required_caller(caller)?;
-                        initial = Some((
+                        initial = Some(RemoteStartInitial {
                             kind,
                             body,
-                            Some(sender.agent_id),
-                            sender.public_name,
+                            sender_id: Some(sender.agent_id),
+                            sender_name: sender.public_name,
                             reply_delivery,
-                        ));
+                            remind_after_ms,
+                            no_remind,
+                        });
                     }
                     "tell" => {
                         let sender = if from_op {
@@ -1001,13 +1073,15 @@ impl CrestService {
                         let sender_name = sender
                             .as_ref()
                             .map_or_else(|| "operator".to_owned(), |a| a.public_name.clone());
-                        initial = Some((
+                        initial = Some(RemoteStartInitial {
                             kind,
                             body,
-                            sender.map(|a| a.agent_id),
+                            sender_id: sender.map(|a| a.agent_id),
                             sender_name,
-                            ReplyDelivery::Inject,
-                        ));
+                            reply_delivery: ReplyDelivery::Inject,
+                            remind_after_ms: None,
+                            no_remind: false,
+                        });
                     }
                     other => {
                         return Err(invalid(
@@ -1026,33 +1100,37 @@ impl CrestService {
     /// # Errors
     ///
     /// Returns [`ServiceError`] on persistence or validation error.
-    #[allow(clippy::too_many_arguments)]
     pub fn finish_remote_start_initial(
         &mut self,
         host: &str,
         remote_name: &str,
-        kind: &str,
-        body: &str,
-        sender_id: Option<AgentId>,
-        sender_name: &str,
-        reply_delivery: ReplyDelivery,
+        initial: &RemoteStartInitial,
         now_ms: i64,
     ) -> Result<(DeliveryId, Value), ServiceError> {
-        let sender = match sender_id {
+        let sender = match initial.sender_id {
             Some(id) => Some(self.store.resolve_by_id(id, false)?),
             None => None,
         };
-        if kind == "ask" {
+        if initial.kind == "ask" {
             let sender =
                 sender.ok_or_else(|| invalid("sender_required", "ask requires an agent sender"))?;
-            self.prepare_peer_ask(&sender, host, remote_name, body, reply_delivery, now_ms)
+            self.prepare_peer_ask(
+                &sender,
+                host,
+                remote_name,
+                &initial.body,
+                initial.reply_delivery,
+                initial.remind_after_ms,
+                initial.no_remind,
+                now_ms,
+            )
         } else {
             self.prepare_peer_tell(
                 sender.as_ref(),
-                sender_name,
+                &initial.sender_name,
                 host,
                 remote_name,
-                body,
+                &initial.body,
                 false,
                 now_ms,
             )

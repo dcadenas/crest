@@ -371,12 +371,15 @@ const COMMANDS: &[CommandHelp] = &[
         usage: &[
             "peer add <LABEL> (<REX_ENDPOINT> | --unix-socket PATH) [--remote-socket PATH]",
             "peer list",
+            "peer rename <OLD> <NEW>",
             "peer remove <LABEL>",
             "peer sync-rex [--remote-socket PATH]",
         ],
         notes: &[
             "Default transport tunnels the peer's crestd socket through `rex -S <endpoint> forward`.",
             "--unix-socket connects directly to a local socket path (tests or manual forwards).",
+            "peer rename only changes Crest's local label; it does not edit Rex's host list or drop the live tunnel.",
+            "peer list reports live tunnel state, pair_state, queued_deliveries, and any last_error.",
             "sync-rex imports hosts from `rex hosts list --json`.",
         ],
     },

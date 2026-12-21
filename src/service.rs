@@ -38,7 +38,7 @@ mod auto_adopt;
 mod federation;
 
 pub use auto_adopt::AutoAdoptPolicy;
-pub use federation::{InboundAction, PreparedInbound, RecipientRoute};
+pub use federation::{InboundAction, PreparedInbound, RecipientRoute, RemoteStartInitial};
 
 /// Caller identity hints passed on NDJSON RPC requests.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -816,6 +816,7 @@ impl CrestService {
                 | "inbox_claim"
                 | "inbox.claim"
                 | "peer_list"
+                | "peer_rename"
                 | "peer.hello"
         )
     }
@@ -956,8 +957,7 @@ impl CrestService {
             }
             "renew_cancel" => Some(self.handle_renew_cancel(&req.caller, &req.params, now_ms)),
             "waiter_register" => Some(self.handle_waiter_register(&req.params, now_ms)),
-            "peer_list" => Some(self.handle_peer_list()),
-            "peer_remove" => Some(self.handle_peer_remove(&req.params)),
+            "peer_rename" => Some(self.handle_peer_rename(&req.params, now_ms)),
             "peer.hello" => Some(self.handle_peer_hello()),
             "peer.register" => Some(self.handle_peer_register(&req.params, now_ms)),
             "replies_claim" => Some(self.handle_replies_claim(&req.caller, &req.params, now_ms)),
@@ -965,7 +965,8 @@ impl CrestService {
             "session_report" | "renew" | "clear" | "who" | "recover" | "adopt" | "start"
             | "handoff" | "rename" | "tell" | "ask" | "reply" | "cancel" | "retire"
             | "waiter_retire" | "replies_poll" | "replies.poll" | "inbox_claim" | "inbox.claim"
-            | "peer_add" | "peer.tell" | "peer.ask" | "peer.reply" | "peer.cancel" => None,
+            | "peer_add" | "peer_list" | "peer_remove" | "peer.tell" | "peer.ask"
+            | "peer.reply" | "peer.cancel" => None,
             other => Some(Err(ServiceError::Invalid {
                 code: "unknown_method",
                 message: format!("unknown Crest method `{other}`"),
@@ -2184,8 +2185,16 @@ impl CrestService {
         let route =
             self.route_recipient(p.recipient.as_deref(), p.recipient_id, p.host.as_deref())?;
         if let RecipientRoute::Peer { host, name } = &route {
-            let (delivery_id, response_json) =
-                self.prepare_peer_ask(&sender, host, name, &p.body, p.reply_delivery, now_ms)?;
+            let (delivery_id, response_json) = self.prepare_peer_ask(
+                &sender,
+                host,
+                name,
+                &p.body,
+                p.reply_delivery,
+                p.remind_after_ms,
+                p.no_remind,
+                now_ms,
+            )?;
             return Ok(PreparedAsk::Peer {
                 delivery_id,
                 response_json,

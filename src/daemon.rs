@@ -7,17 +7,17 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::domain::{
     AgentId, ClearId, ClearState, DeliveryId, DeliveryOutcome, IncarnationId, LeaseId, MessageId,
-    OperationId, OscState, PeerId, ReplyDelivery,
+    OperationId, OscState, PeerId, PeerTransportKind,
 };
 use crate::name::{rex_window_label_for_cwd, sanitize_crest_name};
 use crate::peer::{PeerEvent, PeerExec, PeerJob};
@@ -26,8 +26,8 @@ use crate::rex_exec::{RexEvent, RexExec, RexJob, RexJobResult};
 use crate::service::{
     AutoAdoptPolicy, CallerContext, CrestService, DeliveryReceipt, InboundAction, InboxAckParams,
     PreparedAdopt, PreparedAsk, PreparedCancel, PreparedClear, PreparedInbound, PreparedRename,
-    PreparedReply, PreparedRetire, PreparedStart, PreparedTell, RpcRequest, RpcResponse,
-    ServiceError,
+    PreparedReply, PreparedRetire, PreparedStart, PreparedTell, RemoteStartInitial, RpcRequest,
+    RpcResponse, ServiceError,
 };
 use crate::store::{
     DEFAULT_ARCHIVE_GRACE_MS, DEFAULT_ASK_ORPHAN_GRACE_MS, DeclaredLaunch, QueuedDelivery,
@@ -348,6 +348,29 @@ enum DaemonTimer {
     },
 }
 
+const PEER_PROBE_BACKOFF_MS: [i64; 5] = [2_000, 5_000, 15_000, 30_000, 60_000];
+
+#[derive(Debug)]
+struct PeerRuntimeState {
+    pair_state: &'static str,
+    last_error: Option<String>,
+    next_probe_at_ms: i64,
+    probe_attempts: u32,
+    probe_in_flight: bool,
+}
+
+impl Default for PeerRuntimeState {
+    fn default() -> Self {
+        Self {
+            pair_state: "pending",
+            last_error: None,
+            next_probe_at_ms: 0,
+            probe_attempts: 0,
+            probe_in_flight: false,
+        }
+    }
+}
+
 enum PendingPeerJob {
     Hello {
         peer: PeerRecord,
@@ -364,7 +387,7 @@ enum PendingPeerJob {
         client_id: u64,
         req: RpcRequest,
         host: String,
-        initial: Option<(String, String, Option<AgentId>, String, ReplyDelivery)>,
+        initial: Option<RemoteStartInitial>,
     },
 }
 
@@ -373,6 +396,7 @@ struct DaemonState {
     exec: RexExec,
     peer_exec: PeerExec,
     pending_peer_jobs: HashMap<u64, PendingPeerJob>,
+    peer_runtime: HashMap<PeerId, PeerRuntimeState>,
     active_peer_deliveries: HashSet<DeliveryId>,
     active_peers: HashSet<PeerId>,
     next_peer_job_id: u64,
@@ -420,6 +444,7 @@ impl DaemonState {
             exec,
             peer_exec,
             pending_peer_jobs: HashMap::new(),
+            peer_runtime: HashMap::new(),
             active_peer_deliveries: HashSet::new(),
             active_peers: HashSet::new(),
             next_peer_job_id: 1,
@@ -549,9 +574,30 @@ impl DaemonState {
         match req.method.as_str() {
             "peer_add" => match self.service.handle_peer_add(&req.params, now_ms) {
                 Ok(peer) => {
-                    let value = serde_json::to_value(&peer).unwrap_or(Value::Null);
+                    let mut value = serde_json::to_value(&peer).unwrap_or(Value::Null);
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("pairing".into(), Value::String("pending".into()));
+                    }
+                    let rt = self.peer_runtime.entry(peer.peer_id).or_default();
+                    rt.pair_state = "pending";
+                    rt.last_error = None;
+                    rt.next_probe_at_ms = 0;
+                    rt.probe_attempts = 0;
+                    rt.probe_in_flight = true;
                     self.send_client_result(client_id, &req, Ok(value));
                     self.submit_peer_hello(peer);
+                }
+                Err(err) => self.send_client_result(client_id, &req, Err(err)),
+            },
+            "peer_list" => {
+                let res = self.build_peer_list();
+                self.send_client_result(client_id, &req, res);
+            }
+            "peer_remove" => match self.service.handle_peer_remove(&req.params) {
+                Ok(removed) => {
+                    self.peer_exec.drop_tunnel(removed.peer_id);
+                    self.peer_runtime.remove(&removed.peer_id);
+                    self.send_client_result(client_id, &req, Ok(json!({ "removed": removed })));
                 }
                 Err(err) => self.send_client_result(client_id, &req, Err(err)),
             },
@@ -2250,6 +2296,7 @@ impl DaemonState {
         self.dispatch_due_renew_work(now_ms);
         self.drain_queued_deliveries(now_ms);
         self.drain_peer_deliveries(now_ms);
+        self.ensure_rex_forward_tunnels(now_ms);
 
         let connected_waiters: Vec<AgentId> = self
             .clients
@@ -2750,11 +2797,80 @@ impl DaemonState {
         }
     }
 
+    fn build_peer_list(&self) -> Result<Value, ServiceError> {
+        let local = self.service.local_host().ok();
+        let peers = self.service.list_peers()?;
+        let queued = self.service.peer_queued_delivery_counts()?;
+        let enriched: Vec<Value> = peers
+            .into_iter()
+            .map(|peer| {
+                let rt = self.peer_runtime.get(&peer.peer_id);
+                let tunnel = match peer.transport {
+                    PeerTransportKind::UnixSocket => "direct",
+                    PeerTransportKind::RexForward => {
+                        if self.peer_exec.tunnel_is_alive(peer.peer_id) {
+                            "up"
+                        } else {
+                            "down"
+                        }
+                    }
+                };
+                let pair_state = if let Some(rt) = rt {
+                    rt.pair_state
+                } else if peer.remote_host_id.is_some() {
+                    "paired"
+                } else {
+                    "pending"
+                };
+                let queued_deliveries = queued.get(&peer.peer_id).copied().unwrap_or(0);
+                let mut val = serde_json::to_value(&peer).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("tunnel".into(), Value::String(tunnel.into()));
+                    obj.insert("pair_state".into(), Value::String(pair_state.into()));
+                    obj.insert("queued_deliveries".into(), json!(queued_deliveries));
+                    if let Some(err) = rt.and_then(|r| r.last_error.as_deref()) {
+                        obj.insert("last_error".into(), Value::String(err.to_owned()));
+                    }
+                }
+                val
+            })
+            .collect();
+        Ok(json!({
+            "local": local,
+            "peers": enriched,
+        }))
+    }
+
+    fn ensure_rex_forward_tunnels(&mut self, now_ms: i64) {
+        let Ok(peers) = self.service.list_peers() else {
+            return;
+        };
+        for peer in peers {
+            if peer.transport != PeerTransportKind::RexForward {
+                continue;
+            }
+            if self.active_peers.contains(&peer.peer_id)
+                || self.peer_exec.tunnel_is_alive(peer.peer_id)
+            {
+                continue;
+            }
+            let rt = self.peer_runtime.entry(peer.peer_id).or_default();
+            if rt.probe_in_flight || now_ms < rt.next_probe_at_ms {
+                continue;
+            }
+            rt.probe_in_flight = true;
+            if rt.pair_state != "paired" {
+                rt.pair_state = "pending";
+            }
+            self.submit_peer_hello(peer);
+        }
+    }
+
     fn submit_peer_hello(&mut self, peer: PeerRecord) {
         let job_id = self.alloc_peer_job_id();
         self.pending_peer_jobs
             .insert(job_id, PendingPeerJob::Hello { peer: peer.clone() });
-        let rpc = if peer.transport == crate::domain::PeerTransportKind::RexForward
+        let rpc = if peer.transport == PeerTransportKind::RexForward
             && let Ok(local) = self.service.local_host()
         {
             RpcRequest {
@@ -2819,20 +2935,72 @@ impl DaemonState {
         let now_ms = Store::now_ms();
         match pending {
             PendingPeerJob::Hello { peer } => {
-                if let Ok(resp) = ev.result
-                    && resp.ok
-                    && let Some(host_id) = resp
-                        .result
-                        .as_ref()
-                        .and_then(|r| r.get("host_id"))
-                        .and_then(Value::as_str)
-                {
-                    let _ = self.service.learn_peer_host(&peer, host_id, now_ms);
+                let rt = self.peer_runtime.entry(peer.peer_id).or_default();
+                rt.probe_in_flight = false;
+                match ev.result {
+                    Ok(resp) if resp.ok => {
+                        let learn_res = if let Some(host_id) = resp
+                            .result
+                            .as_ref()
+                            .and_then(|r| r.get("host_id"))
+                            .and_then(Value::as_str)
+                        {
+                            self.service
+                                .learn_peer_host(&peer, host_id, now_ms)
+                                .map(|_| ())
+                        } else {
+                            Ok(())
+                        };
+                        match learn_res {
+                            Ok(()) => {
+                                rt.pair_state = "paired";
+                                rt.last_error = None;
+                                rt.probe_attempts = 0;
+                                rt.next_probe_at_ms = 0;
+                            }
+                            Err(err) => {
+                                rt.pair_state = "failed";
+                                rt.last_error = Some(err.to_string());
+                                let step = (rt.probe_attempts as usize)
+                                    .min(PEER_PROBE_BACKOFF_MS.len() - 1);
+                                rt.next_probe_at_ms =
+                                    now_ms.saturating_add(PEER_PROBE_BACKOFF_MS[step]);
+                                rt.probe_attempts = rt.probe_attempts.saturating_add(1);
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        let msg = resp.error.map_or_else(
+                            || "peer rejected handshake".to_owned(),
+                            |e| format!("{}: {}", e.code, e.message),
+                        );
+                        rt.pair_state = "failed";
+                        rt.last_error = Some(msg);
+                        let step =
+                            (rt.probe_attempts as usize).min(PEER_PROBE_BACKOFF_MS.len() - 1);
+                        rt.next_probe_at_ms = now_ms.saturating_add(PEER_PROBE_BACKOFF_MS[step]);
+                        rt.probe_attempts = rt.probe_attempts.saturating_add(1);
+                    }
+                    Err(err) => {
+                        rt.pair_state = "failed";
+                        rt.last_error = Some(err.to_string());
+                        let step =
+                            (rt.probe_attempts as usize).min(PEER_PROBE_BACKOFF_MS.len() - 1);
+                        rt.next_probe_at_ms = now_ms.saturating_add(PEER_PROBE_BACKOFF_MS[step]);
+                        rt.probe_attempts = rt.probe_attempts.saturating_add(1);
+                    }
                 }
             }
             PendingPeerJob::Delivery { job } => {
                 self.active_peer_deliveries.remove(&job.delivery_id);
                 self.active_peers.remove(&job.peer.peer_id);
+                if matches!(&ev.result, Ok(resp) if resp.ok) {
+                    let rt = self.peer_runtime.entry(job.peer.peer_id).or_default();
+                    rt.pair_state = "paired";
+                    rt.last_error = None;
+                    rt.probe_attempts = 0;
+                    rt.next_probe_at_ms = 0;
+                }
                 self.service.finish_peer_delivery(&job, &ev.result, now_ms);
                 // Immediately dispatch the next queued delivery for this peer if ready.
                 self.drain_peer_deliveries(now_ms);
@@ -2885,7 +3053,7 @@ impl DaemonState {
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert("host".into(), Value::String(host.clone()));
                         }
-                        if let Some((kind, body, sender_id, sender_name, reply_delivery)) = initial
+                        if let Some(ref init) = initial
                             && let Some(remote_name) = val
                                 .get("public_name")
                                 .and_then(Value::as_str)
@@ -2894,11 +3062,7 @@ impl DaemonState {
                             match self.service.finish_remote_start_initial(
                                 &host,
                                 &remote_name,
-                                &kind,
-                                &body,
-                                sender_id,
-                                &sender_name,
-                                reply_delivery,
+                                init,
                                 now_ms,
                             ) {
                                 Ok((_, receipt)) => {
@@ -3266,7 +3430,8 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
 
     let listener = UnixListener::bind(&config.socket_path)?;
     listener.set_nonblocking(true)?;
-    let convenience_link = ensure_convenience_socket_symlink(&config.db_path, &config.socket_path);
+    let convenience_links =
+        ensure_convenience_socket_symlinks(&config.db_path, &config.socket_path);
     test_fault::pause("daemon_bound");
 
     let (wakeup_tx, wakeup_rx) = crate::wakeup::pipe()?;
@@ -3286,6 +3451,7 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     );
     let exec = RexExec::spawn_with_wakeup(rex, Some(wakeup_tx));
     let mut state = DaemonState::new(service, exec, peer_exec, config);
+    state.ensure_rex_forward_tunnels(Store::now_ms());
     state.request_tick_snapshot();
     let mut last_tick = Instant::now();
     let mut pollfds: Vec<libc::pollfd> = Vec::new();
@@ -3348,7 +3514,7 @@ pub fn run(config: &DaemonConfig, shutdown: &Arc<AtomicBool>) -> Result<(), Daem
     }
 
     let _ = fs::remove_file(&config.socket_path);
-    if let Some(link) = convenience_link {
+    for link in convenience_links {
         remove_symlink_if_pointing_to(&link, &config.socket_path);
     }
     Ok(())
@@ -3452,32 +3618,82 @@ fn default_host_label() -> String {
     "local".to_owned()
 }
 
-fn ensure_convenience_socket_symlink(
+fn ensure_convenience_socket_symlinks(db_path: &Path, socket_path: &Path) -> Vec<PathBuf> {
+    let lookup = |key: &str| {
+        if matches!(key, "CREST_SOCKET_PATH" | "CREST_DB_PATH") {
+            return None;
+        }
+        env::var(key).ok().filter(|v| !v.trim().is_empty())
+    };
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let defaults = crate::paths::CrestPaths::resolve_with(&lookup, uid, cfg!(target_os = "macos"));
+    let state_socket = defaults.db_path.parent().map(|dir| dir.join("crest.sock"));
+    ensure_convenience_socket_symlinks_with(
+        db_path,
+        socket_path,
+        &defaults.socket_path,
+        state_socket.as_deref(),
+    )
+}
+
+fn ensure_convenience_socket_symlinks_with(
     db_path: &Path,
     socket_path: &Path,
-) -> Option<std::path::PathBuf> {
-    let db_dir = db_path.parent()?;
-    if db_dir.as_os_str().is_empty() {
-        return None;
-    }
-    let link = db_dir.join("crest.sock");
+    default_socket_path: &Path,
+    state_socket_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut created = Vec::new();
     let target = std::path::absolute(socket_path).unwrap_or_else(|_| socket_path.to_path_buf());
-    let link_abs = std::path::absolute(&link).unwrap_or_else(|_| link.clone());
+    let default_abs = std::path::absolute(default_socket_path)
+        .unwrap_or_else(|_| default_socket_path.to_path_buf());
+    if let Some(db_dir) = db_path.parent()
+        && !db_dir.as_os_str().is_empty()
+    {
+        let db_link = db_dir.join("crest.sock");
+        if let Some(link) = ensure_single_symlink(&db_link, &target) {
+            created.push(link);
+        }
+    }
+    if target == default_abs
+        && let Some(state_link) = state_socket_path
+    {
+        let state_abs =
+            std::path::absolute(state_link).unwrap_or_else(|_| state_link.to_path_buf());
+        let already_managed = created
+            .iter()
+            .any(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()) == state_abs);
+        if !already_managed && state_abs != target {
+            if let Some(parent) = state_link.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Some(link) = ensure_single_symlink(state_link, &target) {
+                created.push(link);
+            }
+        }
+    }
+    created
+}
+
+fn ensure_single_symlink(link: &Path, target: &Path) -> Option<PathBuf> {
+    let link_abs = std::path::absolute(link).unwrap_or_else(|_| link.to_path_buf());
     if link_abs == target {
         return None;
     }
-    match fs::symlink_metadata(&link) {
+    match fs::symlink_metadata(link) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            if fs::read_link(&link).ok().as_ref() == Some(&target) {
-                return Some(link);
+            if fs::read_link(link).ok().as_deref() == Some(target) {
+                return Some(link.to_path_buf());
             }
-            let _ = fs::remove_file(&link);
+            let _ = fs::remove_file(link);
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Ok(_) | Err(_) => return None,
     }
-    std::os::unix::fs::symlink(&target, &link).ok()?;
-    Some(link)
+    std::os::unix::fs::symlink(target, link).ok()?;
+    Some(link.to_path_buf())
 }
 
 fn remove_symlink_if_pointing_to(link: &Path, socket_path: &Path) {
@@ -3524,4 +3740,49 @@ pub fn prepare_socket_path(socket_path: &Path) -> Result<(), DaemonError> {
         Err(err) => return Err(err.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::ensure_convenience_socket_symlinks_with;
+
+    #[test]
+    fn convenience_symlinks_include_state_dir_only_for_default_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("custom-db");
+        fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("crest.sqlite3");
+        let default_sock = dir.path().join("runtime/crest/crest.sock");
+        let state_sock = dir.path().join("state/crest/crest.sock");
+        let custom_sock = dir.path().join("other/crest.sock");
+
+        // Custom socket: only <db_dir>/crest.sock is created; state dir is untouched.
+        let custom_links = ensure_convenience_socket_symlinks_with(
+            &db_path,
+            &custom_sock,
+            &default_sock,
+            Some(&state_sock),
+        );
+        assert_eq!(custom_links, vec![db_dir.join("crest.sock")]);
+        assert!(!state_sock.exists());
+
+        // Default socket: both <db_dir>/crest.sock and state/crest/crest.sock point to it.
+        let default_links = ensure_convenience_socket_symlinks_with(
+            &db_path,
+            &default_sock,
+            &default_sock,
+            Some(&state_sock),
+        );
+        assert_eq!(
+            default_links,
+            vec![db_dir.join("crest.sock"), state_sock.clone()]
+        );
+        assert_eq!(fs::read_link(&state_sock).unwrap(), default_sock);
+        assert_eq!(
+            fs::read_link(db_dir.join("crest.sock")).unwrap(),
+            default_sock
+        );
+    }
 }

@@ -1,6 +1,8 @@
 //! Cross-host federation storage: local host identity, peer registry, proxy agents
 //! for remote peers, paired obligations, and the peer delivery ledger.
 
+use std::collections::HashMap;
+
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -70,6 +72,10 @@ pub struct PeerDeliveryJob {
     pub attempts: i64,
     /// For reply/cancel: the ask id on the peer.
     pub remote_ask_message_id: Option<MessageId>,
+    /// For asks: reminder interval to forward to the owing host (`None` when disabled or non-ask).
+    pub remind_after_ms: Option<i64>,
+    /// For asks: whether reminders were explicitly disabled (`--no-remind`).
+    pub no_remind: bool,
     pub local_host: LocalHost,
     /// Stable key so the peer can drop a duplicate of this exact delivery.
     pub idempotency_key: String,
@@ -394,6 +400,86 @@ impl Store {
         }
     }
 
+    /// Rename a peer locally without touching Rex or any live tunnel keyed by `PeerId`.
+    ///
+    /// Updates both the peer registry row and every `peer_remote` proxy agent label so
+    /// existing open asks, replies, and cancels keep routing seamlessly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `old_label` is absent, or [`StoreError::Conflict`]
+    /// if `new_label` matches this host or another active peer.
+    pub fn rename_peer(
+        &mut self,
+        old_label: &str,
+        new_label: &str,
+        now_ms: i64,
+    ) -> Result<PeerRecord, StoreError> {
+        let peer = self.get_peer_by_label(old_label)?;
+        if old_label == new_label {
+            return Ok(peer);
+        }
+        if self
+            .local_host()
+            .is_ok_and(|host| host.host_label == new_label)
+        {
+            return Err(StoreError::Conflict {
+                code: "invalid_name",
+                message: format!("`{new_label}` is this host's own label"),
+            });
+        }
+        let taken: bool = self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM peers
+                 WHERE label = ?1 AND id != ?2 AND label NOT LIKE '%~%'
+             )",
+            params![new_label, peer.peer_id],
+            |r| r.get(0),
+        )?;
+        if taken {
+            return Err(StoreError::Conflict {
+                code: "label_taken",
+                message: format!("peer label `{new_label}` is already in use"),
+            });
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE peers SET label = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![new_label, now_ms, peer.peer_id],
+        )?;
+        tx.execute(
+            "UPDATE agents
+             SET public_name = ?1 || ':' || remote_agent_name,
+                 home_cwd = 'peer:' || ?1
+             WHERE peer_id = ?2
+               AND delivery_transport = 'peer_remote'
+               AND remote_agent_name IS NOT NULL",
+            params![new_label, peer.peer_id],
+        )?;
+        let updated = get_peer_conn(&tx, peer.peer_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Count queued or submitted `peer_federation` deliveries per peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn peer_queued_delivery_counts(&self) -> Result<HashMap<PeerId, i64>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT a.peer_id, COUNT(*)
+             FROM deliveries d
+             JOIN agents a ON a.id = d.target_agent_id
+             WHERE d.delivery_transport = 'peer_federation'
+               AND d.outcome IN ('queued', 'submitted')
+               AND a.peer_id IS NOT NULL
+             GROUP BY a.peer_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, PeerId>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
+    }
+
     /// Remove a peer. Refuses while asks or deliveries still depend on it.
     ///
     /// # Errors
@@ -547,6 +633,14 @@ impl Store {
             crate::store::record_reply_sender(&tx, queued.message_id, sender, source)?;
         }
         if spec.kind == MessageKind::Ask {
+            // Keep `remind_interval_ms` so `claim_peer_delivery` forwards the caller's
+            // reminder policy to the owing host, while disabling origin-side reminders.
+            tx.execute(
+                "UPDATE obligations
+                 SET reminders_disabled = 1, next_reminder_at_ms = NULL
+                 WHERE ask_message_id = ?1",
+                params![queued.message_id],
+            )?;
             let host = local_host_tx(&tx)?;
             tx.execute(
                 "INSERT INTO federated_obligations (
@@ -840,6 +934,7 @@ impl Store {
             tx.commit()?;
             return Ok(None);
         }
+        let (remind_after_ms, no_remind) = load_ask_remind_policy_tx(&tx, kind, message_id)?;
         tx.execute(
             "UPDATE deliveries SET outcome = 'submitted', hold_reason = NULL, updated_at_ms = ?1
              WHERE id = ?2",
@@ -857,6 +952,8 @@ impl Store {
             body,
             attempts,
             remote_ask_message_id: remote_ask,
+            remind_after_ms,
+            no_remind,
             idempotency_key: outbound_key(&host.host_id, message_id),
             local_host: host,
         }))
@@ -1109,6 +1206,25 @@ fn local_host_conn(conn: &rusqlite::Connection) -> Result<LocalHost, StoreError>
 
 fn local_host_tx(tx: &Transaction<'_>) -> Result<LocalHost, StoreError> {
     local_host_conn(tx)
+}
+
+fn load_ask_remind_policy_tx(
+    tx: &Transaction<'_>,
+    kind: MessageKind,
+    message_id: MessageId,
+) -> Result<(Option<i64>, bool), StoreError> {
+    if kind != MessageKind::Ask {
+        return Ok((None, false));
+    }
+    let interval: Option<i64> = tx
+        .query_row(
+            "SELECT remind_interval_ms FROM obligations WHERE ask_message_id = ?1",
+            params![message_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok((interval, interval.is_none()))
 }
 
 fn get_peer_conn(conn: &rusqlite::Connection, peer_id: PeerId) -> Result<PeerRecord, StoreError> {

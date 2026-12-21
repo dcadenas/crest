@@ -7,16 +7,16 @@
 //! encryption (SSH, Tailscale, pairing, or any Rex network plugin).
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::domain::PeerTransportKind;
+use crate::domain::{PeerId, PeerTransportKind};
 use crate::service::{RpcRequest, RpcResponse};
 use crate::store_peer::PeerRecord;
 use crate::test_fault;
@@ -25,6 +25,7 @@ use crate::wakeup::WakeupSender;
 const WORKERS: usize = 4;
 const TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(8);
 const TUNNEL_POLL: Duration = Duration::from_millis(50);
+const MAX_TUNNEL_STDERR_BYTES: usize = 4096;
 
 /// Why a peer request did not produce a response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +85,7 @@ pub struct PeerTunnels {
     local_socket: PathBuf,
     local_host_label: String,
     rex_bin: String,
-    children: HashMap<String, Tunnel>,
+    children: HashMap<PeerId, Tunnel>,
 }
 
 #[derive(Debug)]
@@ -107,31 +108,47 @@ impl PeerTunnels {
         }
     }
 
+    /// Return whether `peer_id`'s tunnel subprocess is currently alive, reaping dead entries.
+    pub fn is_alive(&mut self, peer_id: PeerId) -> bool {
+        let Some(tunnel) = self.children.get_mut(&peer_id) else {
+            return false;
+        };
+        if matches!(tunnel.child.try_wait(), Ok(None)) {
+            true
+        } else {
+            if let Some(mut dead) = self.children.remove(&peer_id) {
+                let _ = dead.child.kill();
+                let _ = dead.child.wait();
+            }
+            false
+        }
+    }
+
     /// Return the local socket that reaches `peer`, starting a tunnel when needed.
     fn socket_for(&mut self, peer: &PeerRecord) -> Result<PathBuf, PeerCallError> {
         if peer.transport == PeerTransportKind::UnixSocket {
             return Ok(expand_tilde(&peer.endpoint));
         }
-        let local = self.dir.join(format!("{}.sock", peer.label));
+        let local = self.dir.join(format!("peer-{}.sock", peer.peer_id));
         let fwd_spec = format!("{}:{}", local.display(), peer.remote_socket);
         let rev_remote = reverse_socket_for(&self.local_host_label);
         let rev_spec = format!("{rev_remote}:{}", self.local_socket.display());
         let spec = format!("{fwd_spec}|{rev_spec}");
-        if let Some(tunnel) = self.children.get_mut(&peer.label) {
+        if let Some(tunnel) = self.children.get_mut(&peer.peer_id) {
             let alive = matches!(tunnel.child.try_wait(), Ok(None));
             if alive && tunnel.spec == spec && UnixStream::connect(&tunnel.local_socket).is_ok() {
                 return Ok(tunnel.local_socket.clone());
             }
             let _ = tunnel.child.kill();
             let _ = tunnel.child.wait();
-            self.children.remove(&peer.label);
+            self.children.remove(&peer.peer_id);
         }
         std::fs::create_dir_all(&self.dir).map_err(|e| {
             PeerCallError::Unreachable(format!("cannot create {}: {e}", self.dir.display()))
         })?;
         let _ = std::fs::remove_file(&local);
         let session_id = resolve_remote_session(&self.rex_bin, &peer.endpoint)?;
-        let child = Command::new(&self.rex_bin)
+        let mut child = Command::new(&self.rex_bin)
             .args([
                 "--autostart=false",
                 "-S",
@@ -147,13 +164,14 @@ impl PeerTunnels {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
                 PeerCallError::Unreachable(format!("cannot run `{} forward`: {e}", self.rex_bin))
             })?;
+        let stderr_buf = spawn_stderr_drainer(child.stderr.take());
         self.children.insert(
-            peer.label.clone(),
+            peer.peer_id,
             Tunnel {
                 child,
                 local_socket: local.clone(),
@@ -167,15 +185,16 @@ impl PeerTunnels {
             }
             let exited = self
                 .children
-                .get_mut(&peer.label)
+                .get_mut(&peer.peer_id)
                 .is_some_and(|t| matches!(t.child.try_wait(), Ok(Some(_))));
             if exited || Instant::now() >= deadline {
-                if let Some(mut t) = self.children.remove(&peer.label) {
+                if let Some(mut t) = self.children.remove(&peer.peer_id) {
                     let _ = t.child.kill();
                     let _ = t.child.wait();
                 }
+                let detail = stderr_snippet(&stderr_buf);
                 return Err(PeerCallError::Unreachable(format!(
-                    "rex tunnel to `{}` ({}) did not come up",
+                    "rex tunnel to `{}` ({}) did not come up{detail}",
                     peer.label, peer.endpoint
                 )));
             }
@@ -183,12 +202,50 @@ impl PeerTunnels {
         }
     }
 
-    /// Drop a tunnel so the next call rebuilds it (after a failed call).
-    fn reset(&mut self, label: &str) {
-        if let Some(mut t) = self.children.remove(label) {
+    /// Drop a tunnel so the next call rebuilds it (after a failed call or removal).
+    fn reset(&mut self, peer_id: PeerId) {
+        if let Some(mut t) = self.children.remove(&peer_id) {
             let _ = t.child.kill();
             let _ = t.child.wait();
         }
+    }
+}
+
+fn spawn_stderr_drainer(stderr: Option<ChildStderr>) -> Arc<Mutex<String>> {
+    let buf = Arc::new(Mutex::new(String::new()));
+    let Some(mut pipe) = stderr else {
+        return buf;
+    };
+    let buf_clone = Arc::clone(&buf);
+    thread::spawn(move || {
+        let mut chunk = [0_u8; 1024];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = buf_clone.lock()
+                        && guard.len() < MAX_TUNNEL_STDERR_BYTES
+                    {
+                        let remaining = MAX_TUNNEL_STDERR_BYTES - guard.len();
+                        let take = n.min(remaining);
+                        guard.push_str(&String::from_utf8_lossy(&chunk[..take]));
+                    }
+                }
+            }
+        }
+    });
+    buf
+}
+
+fn stderr_snippet(buf: &Arc<Mutex<String>>) -> String {
+    let Ok(guard) = buf.lock() else {
+        return String::new();
+    };
+    let trimmed = guard.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(": {trimmed}")
     }
 }
 
@@ -242,6 +299,7 @@ pub fn call_socket(
 pub struct PeerExec {
     job_tx: Option<Sender<PeerJob>>,
     event_rx: Receiver<PeerEvent>,
+    tunnels: Arc<Mutex<PeerTunnels>>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -300,7 +358,24 @@ impl PeerExec {
         Self {
             job_tx: Some(job_tx),
             event_rx,
+            tunnels,
             workers,
+        }
+    }
+
+    /// Return whether `peer_id`'s tunnel subprocess is currently alive without blocking the loop.
+    #[must_use]
+    pub fn tunnel_is_alive(&self, peer_id: PeerId) -> bool {
+        let Ok(mut guard) = self.tunnels.try_lock() else {
+            return false;
+        };
+        guard.is_alive(peer_id)
+    }
+
+    /// Kill and drop any live tunnel for `peer_id`.
+    pub fn drop_tunnel(&self, peer_id: PeerId) {
+        if let Ok(mut guard) = self.tunnels.lock() {
+            guard.reset(peer_id);
         }
     }
 
@@ -371,16 +446,20 @@ fn run_job(tunnels: &Arc<Mutex<PeerTunnels>>, job: &PeerJob) -> Result<RpcRespon
         && job.peer.transport == PeerTransportKind::RexForward
         && let Ok(mut guard) = tunnels.lock()
     {
-        guard.reset(&job.peer.label);
+        guard.reset(job.peer.peer_id);
     }
     result
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
-    use super::first_session_id;
+    use crate::domain::{PeerId, PeerTransportKind};
+    use crate::store_peer::PeerRecord;
+
+    use super::{PeerTunnels, first_session_id};
 
     #[test]
     fn picks_first_session_id_from_rex_ls_json() {
@@ -406,5 +485,43 @@ mod tests {
                 PathBuf::from(home).join(".local/state/crest/peers/locota.sock")
             );
         }
+    }
+
+    #[test]
+    fn rex_forward_failure_surfaces_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_rex = dir.path().join("fake-rex");
+        std::fs::write(
+            &fake_rex,
+            "#!/bin/sh\nif [ \"$4\" = \"ls\" ]; then\n  echo '{\"sessions\":[{\"session_id\":\"session:s1\"}]}'\n  exit 0\nfi\necho 'permission denied (publickey)' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_rex).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_rex, perms).unwrap();
+
+        let mut tunnels = PeerTunnels::new(
+            dir.path().join("peers"),
+            dir.path().join("local.sock"),
+            "linux".to_owned(),
+        );
+        tunnels.rex_bin = fake_rex.to_string_lossy().into_owned();
+        let peer = PeerRecord {
+            peer_id: PeerId::new(1).unwrap(),
+            label: "mac".to_owned(),
+            remote_host_id: None,
+            transport: PeerTransportKind::RexForward,
+            endpoint: "ssh://bad".to_owned(),
+            remote_socket: "~/.local/state/crest/crest.sock".to_owned(),
+            source: "manual".to_owned(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let err = tunnels.socket_for(&peer).expect_err("should fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("permission denied (publickey)"),
+            "expected stderr in error, got: {msg}"
+        );
     }
 }

@@ -104,14 +104,17 @@ Each machine runs its own `crestd` and Rex server. Reach another host's agents v
 crest peer add mac ssh://alice@mac.local
 crest peer sync-rex
 crest peer list
-crest peer remove mac
+crest peer rename mac studio
+crest peer remove studio
 
-crest who --host mac
-crest tell mac:reviewer --file ./update.md
-crest ask mac:reviewer --file ./task.md
-crest start --host mac --cwd /Users/alice/code/app --backend codex --ask --file ./task.md
+crest who --host studio
+crest tell studio:reviewer --file ./update.md
+crest ask studio:reviewer --file ./task.md
+crest start --host studio --cwd /Users/alice/code/app --backend codex --ask --file ./task.md
 ```
 
-- `peer add` defaults to `rex_forward`, which tunnels the remote daemon's Unix socket over `rex -S <endpoint> forward new`. Pass `--unix-socket PATH` for a direct local socket path.
+- `peer add` defaults to `rex_forward`, which tunnels the remote daemon's Unix socket over `rex -S <endpoint> forward new` and returns `"pairing": "pending"` while the handshake runs. Pass `--unix-socket PATH` for a direct local socket path.
+- `peer list` includes live `tunnel` (`up`/`down`/`direct`), `pair_state` (`pending`/`paired`/`failed`), `queued_deliveries`, and any `last_error`.
+- `peer rename <OLD> <NEW>` changes only Crest's local label without editing Rex's host list or dropping the live tunnel.
 - Incoming asks appear as ordinary local asks (`<crest from=linux:coord msg=17 reply-to=17>`); answer them with the normal `crest reply 17 --final`.
 - Federated asks use `inject` replies only; delayed/repeating `tell`s to peers are not supported yet.

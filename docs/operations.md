@@ -182,6 +182,16 @@ systemctl --user daemon-reload
 systemctl --user enable --now crestd.service
 ```
 
+For cross-host federation over `rex forward` (SSH/Tailscale/Rex plugins), allow network address families, disable `PrivateTmp` (so OpenSSH can read `/etc/ssh/ssh_config.d/*`), and expose `PATH` and `SSH_AUTH_SOCK` in a drop-in (`systemctl --user edit crestd.service` or `~/.config/systemd/user/crestd.service.d/federation.conf`):
+
+```ini
+[Service]
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateTmp=no
+Environment="PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="SSH_AUTH_SOCK=%t/ssh-agent.socket"
+```
+
 ## Remote access (Mac & iOS via Rex)
 
 - **Mac (`Rex.app`):** Add the Linux host over SSH:

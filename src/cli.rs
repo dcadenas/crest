@@ -1637,12 +1637,21 @@ fn parse_peer_sync_rex(args: &[String]) -> Result<Option<String>, CliError> {
 fn parse_peer(args: &[String]) -> Result<(&'static str, Value), CliError> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(CliError::Usage(
-            "peer requires a subcommand: add, list, remove, or sync-rex".into(),
+            "peer requires a subcommand: add, list, rename, remove, or sync-rex".into(),
         ));
     };
     match sub.as_str() {
         "list" if rest.is_empty() => Ok(("peer_list", json!({}))),
         "list" => Err(CliError::Usage("peer list takes no arguments".into())),
+        "rename" => {
+            if rest.len() != 2 || rest.iter().any(|arg| arg.starts_with('-')) {
+                return Err(CliError::Usage("peer rename requires <OLD> <NEW>".into()));
+            }
+            Ok((
+                "peer_rename",
+                json!({ "label": rest[0], "new_label": rest[1] }),
+            ))
+        }
         "remove" => {
             if rest.len() != 1 || rest[0].starts_with('-') {
                 return Err(CliError::Usage("peer remove requires <LABEL>".into()));
@@ -1705,9 +1714,37 @@ fn parse_peer(args: &[String]) -> Result<(&'static str, Value), CliError> {
             ))
         }
         other => Err(CliError::Usage(format!(
-            "unknown `peer` subcommand `{other}`; expected add, list, remove, or sync-rex"
+            "unknown `peer` subcommand `{other}`; expected add, list, rename, remove, or sync-rex"
         ))),
     }
+}
+
+fn select_rex_host_endpoint(entry: &Value) -> Option<&str> {
+    if let Some(first) = entry
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+        })
+    {
+        return Some(first);
+    }
+    if let Some(id) = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id);
+    }
+    entry
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn execute_peer_sync_rex(
@@ -1746,6 +1783,10 @@ fn execute_peer_sync_rex(
             skipped.push(json!({ "label": raw_label, "reason": "invalid_crest_name" }));
             continue;
         };
+        let Some(endpoint) = select_rex_host_endpoint(&entry) else {
+            skipped.push(json!({ "label": label, "reason": "missing_endpoint" }));
+            continue;
+        };
         let req = RpcRequest {
             method: "peer_add".into(),
             idempotency_key: None,
@@ -1753,7 +1794,7 @@ fn execute_peer_sync_rex(
             params: json!({
                 "label": label,
                 "transport": "rex_forward",
-                "endpoint": raw_label,
+                "endpoint": endpoint,
                 "remote_socket": remote_socket,
                 "source": "rex_hosts",
             }),
@@ -2555,5 +2596,52 @@ impl BodySource {
                 Ok(buf)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{parse_peer, select_rex_host_endpoint};
+
+    #[test]
+    fn select_rex_host_endpoint_prefers_endpoints_then_id_then_label() {
+        assert_eq!(
+            select_rex_host_endpoint(&json!({
+                "label": "mac",
+                "id": "host:123",
+                "endpoints": ["  ", "ssh://loca", "backup.local"]
+            })),
+            Some("ssh://loca")
+        );
+        assert_eq!(
+            select_rex_host_endpoint(&json!({
+                "label": "mac",
+                "id": "host:123",
+                "endpoints": []
+            })),
+            Some("host:123")
+        );
+        assert_eq!(
+            select_rex_host_endpoint(&json!({
+                "label": "mac",
+                "endpoints": null
+            })),
+            Some("mac")
+        );
+        assert_eq!(select_rex_host_endpoint(&json!({})), None);
+    }
+
+    #[test]
+    fn parse_peer_supports_rename() {
+        let args = ["rename", "mac", "studio"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let (method, params) = parse_peer(&args).expect("parse rename");
+        assert_eq!(method, "peer_rename");
+        assert_eq!(params["label"], "mac");
+        assert_eq!(params["new_label"], "studio");
     }
 }
