@@ -186,7 +186,7 @@ fn peer_add_list_remove_and_local_who_isolation() {
     let removed = run_json(&daemon_a, &[], &["peer", "remove", "mac"]);
     assert_eq!(removed["removed"]["label"], "mac");
     let list_after = run_json(&daemon_a, &[], &["peer", "list"]);
-    assert!(list_after["peers"].as_array().unwrap().is_empty());
+    assert_eq!(list_after["peers"], json!([]));
 }
 
 #[test]

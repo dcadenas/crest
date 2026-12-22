@@ -401,3 +401,229 @@ fn a_wrong_launch_result_never_gets_the_initial_message() {
         ("unknown".into(), "block:spawned-1".into(), "unknown".into())
     );
 }
+
+#[test]
+fn guarded_close_falls_back_to_pwd_and_rejects_mismatch() {
+    let (dir, rex, d) = setup();
+    let other_dir = dir.path().join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let other_cwd = other_dir.to_str().unwrap();
+
+    // Case 1: process omits cwd, pwd matches -> succeeds.
+    rex.add_block("session:a", "block:ok", "ok-peer", cwd);
+    let ok_agent = call(
+        &d,
+        &[
+            "adopt",
+            "--rex-block",
+            "block:ok",
+            "--rex-session",
+            "session:a",
+            "--backend",
+            "codex",
+        ],
+    );
+    let ok_inc = ok_agent["incarnation_id"].to_string();
+    rex.set_reply(
+        "block:ok",
+        "process",
+        Some(json!({
+            "child": {"pid": 100, "name": "zsh", "cwd": null},
+            "foreground": {"pid": 123, "name": "codex", "cwd": null},
+            "last_exit": null
+        })),
+    );
+    rex.set_reply(
+        "block:ok",
+        "pwd",
+        Some(json!({ "pwd": format!("file://localhost{cwd}") })),
+    );
+    rex.set_reply(
+        "block:ok",
+        "program_status",
+        Some(json!({ "records": [{"state": "idle"}] })),
+    );
+    let closed = call(
+        &d,
+        &[
+            "retire",
+            "--incarnation",
+            &ok_inc,
+            "--close-block",
+            "--if-idle",
+        ],
+    );
+    assert_eq!(closed["closed_block"], true);
+
+    // Case 2: process omits cwd, pwd mismatches (even for codex) -> rejected.
+    rex.add_block("session:a", "block:bad", "bad-peer", cwd);
+    let bad_agent = call(
+        &d,
+        &[
+            "adopt",
+            "--rex-block",
+            "block:bad",
+            "--rex-session",
+            "session:a",
+            "--backend",
+            "codex",
+        ],
+    );
+    let bad_inc = bad_agent["incarnation_id"].to_string();
+    rex.set_reply(
+        "block:bad",
+        "process",
+        Some(json!({
+            "child": {"pid": 100, "name": "zsh", "cwd": null},
+            "foreground": {"pid": 123, "name": "codex", "cwd": null},
+            "last_exit": null
+        })),
+    );
+    rex.set_reply(
+        "block:bad",
+        "pwd",
+        Some(json!({ "pwd": format!("file://localhost{other_cwd}") })),
+    );
+    rex.set_reply(
+        "block:bad",
+        "program_status",
+        Some(json!({ "records": [{"state": "idle"}] })),
+    );
+    let (ok, _, err) = run_crest(
+        &d,
+        &[],
+        &[
+            "retire",
+            "--incarnation",
+            &bad_inc,
+            "--close-block",
+            "--if-idle",
+        ],
+    );
+    assert!(!ok && err.contains("retire_guard_failed"), "{err}");
+    assert!(rex.block_exists("block:bad"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn guarded_close_allows_linux_codex_absent_cwd_and_fails_closed_otherwise() {
+    let (dir, rex, d) = setup();
+    let cwd = dir.path().to_str().unwrap();
+
+    // Allowed: codex backend, absent cwd in both process and pwd, live codex fg, idle OSC.
+    rex.add_block("session:a", "block:cx-ok", "cx-ok", cwd);
+    let ok_agent = call(
+        &d,
+        &[
+            "adopt",
+            "--rex-block",
+            "block:cx-ok",
+            "--rex-session",
+            "session:a",
+            "--backend",
+            "codex",
+        ],
+    );
+    let ok_inc = ok_agent["incarnation_id"].to_string();
+    rex.set_reply(
+        "block:cx-ok",
+        "process",
+        Some(json!({
+            "child": {"pid": 100, "name": "zsh", "cwd": null},
+            "foreground": {"pid": 123, "name": "codex", "cwd": null},
+            "last_exit": null
+        })),
+    );
+    rex.set_reply("block:cx-ok", "pwd", Some(json!({ "pwd": null })));
+    rex.set_reply(
+        "block:cx-ok",
+        "program_status",
+        Some(json!({ "records": [{"state": "idle"}] })),
+    );
+    let closed = call(
+        &d,
+        &[
+            "retire",
+            "--incarnation",
+            &ok_inc,
+            "--close-block",
+            "--if-idle",
+        ],
+    );
+    assert_eq!(closed["closed_block"], true);
+
+    // Fail-closed matrix when both process and pwd omit cwd.
+    let cases = [
+        (
+            "shell",
+            "codex",
+            json!({"child": {"pid": 100, "name": "zsh", "cwd": null}, "foreground": {"pid": 100, "name": "zsh", "cwd": null}, "last_exit": null}),
+            json!({"records": [{"state": "idle"}]}),
+        ),
+        (
+            "non-codex",
+            "claude",
+            json!({"child": {"pid": 100, "name": "zsh", "cwd": null}, "foreground": {"pid": 123, "name": "claude", "cwd": null}, "last_exit": null}),
+            json!({"records": [{"state": "idle"}]}),
+        ),
+        (
+            "zero-pid",
+            "codex",
+            json!({"child": {"pid": 100, "name": "zsh", "cwd": null}, "foreground": {"pid": 0, "name": "codex", "cwd": null}, "last_exit": null}),
+            json!({"records": [{"state": "idle"}]}),
+        ),
+        (
+            "exited",
+            "codex",
+            json!({"child": {"pid": 100, "name": "zsh", "cwd": null}, "foreground": {"pid": 123, "name": "codex", "cwd": null}, "last_exit": {"exit_code": 0}}),
+            json!({"records": [{"state": "idle"}]}),
+        ),
+        (
+            "working",
+            "codex",
+            json!({"child": {"pid": 100, "name": "zsh", "cwd": null}, "foreground": {"pid": 123, "name": "codex", "cwd": null}, "last_exit": null}),
+            json!({"records": [{"state": "working"}]}),
+        ),
+    ];
+
+    for (name, backend, proc_val, status_val) in cases {
+        let bid = format!("block:{name}");
+        rex.add_block("session:a", &bid, name, cwd);
+        let agent = call(
+            &d,
+            &[
+                "adopt",
+                "--rex-block",
+                &bid,
+                "--rex-session",
+                "session:a",
+                "--backend",
+                backend,
+            ],
+        );
+        let inc = agent["incarnation_id"].to_string();
+        rex.set_reply(&bid, "process", Some(proc_val));
+        rex.set_reply(&bid, "pwd", Some(json!({ "pwd": null })));
+        rex.set_reply(&bid, "program_status", Some(status_val));
+        let (ok, _, err) = run_crest(
+            &d,
+            &[],
+            &[
+                "retire",
+                "--incarnation",
+                &inc,
+                "--close-block",
+                "--if-idle",
+            ],
+        );
+        assert!(
+            !ok && err.contains("retire_guard_failed"),
+            "case `{name}` should fail closed, got ok={ok} err={err}"
+        );
+        assert!(
+            rex.block_exists(&bid),
+            "case `{name}` closed block unexpectedly"
+        );
+    }
+}

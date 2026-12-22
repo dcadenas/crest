@@ -104,6 +104,7 @@ pub struct OscStatusObservation {
 pub struct RetireGuard {
     pub allowed_labels: Vec<String>,
     pub cwd: String,
+    pub backend_kind: Option<String>,
 }
 
 impl RetireGuard {
@@ -1065,14 +1066,32 @@ impl RexConnection {
         let process = self
             .block_method(session, block, "process")
             .map_err(read_failed)?;
-        let cwd = process["foreground"]["cwd"]
+        if terminal_exited(&process).map_err(read_failed)? {
+            return Err(RetireGuard::refused(
+                "the program exited or its working directory is unverified",
+            ));
+        }
+        let mut cwd = process["foreground"]["cwd"]
             .as_str()
             .or_else(|| process["child"]["cwd"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(normalize_cwd);
-        if terminal_exited(&process).map_err(read_failed)?
-            || !cwd
-                .is_some_and(|path| crate::paths::same_dir(Path::new(&path), Path::new(&guard.cwd)))
+        if cwd.is_none()
+            && let Ok(pwd_val) = self.block_method(session, block, "pwd")
+            && let Some(raw_pwd) = pwd_val
+                .get("pwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
+            cwd = Some(normalize_cwd(raw_pwd));
+        }
+        let cwd_verified = match cwd {
+            Some(path) => crate::paths::same_dir(Path::new(&path), Path::new(&guard.cwd)),
+            None => codex_unreadable_cwd_allowed(&process, guard),
+        };
+        if !cwd_verified {
             return Err(RetireGuard::refused(
                 "the program exited or its working directory is unverified",
             ));
@@ -1920,6 +1939,37 @@ fn event_proves_activity(ev: &RexEvent, session_id: &str, block_id: &str) -> boo
             ev.root_status(),
             Some(OscState::Working | OscState::Blocked)
         )
+}
+
+fn codex_unreadable_cwd_allowed(process: &Value, guard: &RetireGuard) -> bool {
+    if !Path::new(&guard.cwd).is_absolute()
+        || !guard
+            .backend_kind
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case("codex"))
+    {
+        return false;
+    }
+    if process["foreground"]["pid"]
+        .as_i64()
+        .is_none_or(|pid| pid <= 0)
+    {
+        return false;
+    }
+    let Some(fg_name) = process["foreground"]["name"].as_str() else {
+        return false;
+    };
+    if is_shell_program(Some(fg_name)) {
+        return false;
+    }
+    let Some(basename) = Path::new(fg_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.trim_start_matches('-').to_ascii_lowercase())
+    else {
+        return false;
+    };
+    basename == "codex" || basename.starts_with("codex-")
 }
 
 fn terminal_exited(process: &Value) -> Result<bool, RexError> {

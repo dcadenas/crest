@@ -4102,6 +4102,7 @@ fn build_retire_guard(
     crate::rex::RetireGuard {
         allowed_labels,
         cwd: agent.home_cwd.clone(),
+        backend_kind: agent.backend_kind.clone(),
     }
 }
 

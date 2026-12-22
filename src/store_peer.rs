@@ -1346,13 +1346,13 @@ mod tests {
             .ensure_peer_agent(&peer, "reviewer", 103)
             .expect("proxy");
         assert_eq!(proxy.public_name, "mac:reviewer");
-        assert!(store.list_agents(false).unwrap().is_empty());
-        assert!(store.list_agents(true).unwrap().is_empty());
+        assert_eq!(store.list_agents(false).unwrap(), []);
+        assert_eq!(store.list_agents(true).unwrap(), []);
         assert!(store.resolve_ready_by_name("reviewer").is_err());
 
         let removed = store.remove_peer("mac").expect("remove");
         assert_eq!(removed.label, "mac");
-        assert!(store.list_peers().unwrap().is_empty());
+        assert_eq!(store.list_peers().unwrap(), []);
     }
 
     #[test]
