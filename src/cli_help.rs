@@ -187,7 +187,7 @@ const COMMANDS: &[CommandHelp] = &[
         group: "Identity and lifecycle",
         summary: "Open a new Rex block and launch a coding agent in it.",
         usage: &[
-            "start [--name N] [--cwd DIR] [--backend B] [--wait-ready] [--parentless | --parent-id ID]",
+            "start [--name N] [--host LABEL] [--cwd DIR] [--backend B] [--wait-ready] [--parentless | --parent-id ID]",
             "      [--logical-id ID] [--requested-model M] [--requested-provider P] [--requested-effort E]",
             "      [--rex-session ID] [--placement split|window|detached] [--window-label LABEL]",
             "      [--split-direction horizontal|vertical] [--readiness-timeout-ms MS]",
@@ -197,6 +197,7 @@ const COMMANDS: &[CommandHelp] = &[
         ],
         notes: &[
             "--backend defaults to codex and --cwd to the current directory.",
+            "--host LABEL launches on a federated peer host and requires an explicit --cwd DIR on that host.",
             "Use --rex-session after start to select the destination. Before start it identifies the caller.",
             "Use --executable with an absolute path to run a wrapper for --backend without searching PATH.",
             "Repeat --env KEY=VALUE for non-secret launch variables. REX_ names are reserved.",
@@ -253,10 +254,11 @@ const COMMANDS: &[CommandHelp] = &[
         group: "Identity and lifecycle",
         summary: "List agents, or inspect one name's claimants.",
         usage: &[
-            "who [NAME | --rex-block ID | --agent-id ID | --incarnation-id ID] [--all]",
+            "who [NAME | --rex-block ID | --agent-id ID | --incarnation-id ID] [--host LABEL] [--all]",
             "    [--history | --resolve | --refresh]",
         ],
         notes: &[
+            "--host LABEL lists agents on a federated peer host (see `crest peer list`).",
             "--all includes retired, lost, and superseded incarnations.",
             "An agent running in Rex may still need a Crest binding. See crest adopt --help.",
         ],
