@@ -44,6 +44,8 @@ You can also ask for a new agent.
 
 > Start a new Codex tab called repro. Ask it to reproduce the login bug and send the steps back here. Leave the code alone.
 
+To message agents on another machine, add a peer with `crest peer add` and address them as `host:alias` or with `--host LABEL` (`tell`, `ask`, `who`, `start`). Each machine keeps its own `crestd` and SQLite database, and Crest tunnels over `rex forward`. See [cross-host peers](skills/crest/references/messaging.md#cross-host-peers-peer).
+
 [Troubleshooting](docs/operations.md#when-an-answer-doesnt-arrive) · [Operations](docs/operations.md) · [Contributing](AGENTS.md) · [MIT license](LICENSE)
 
 Crest grew out of [Ouija for tmux](https://github.com/dcadenas/ouija) and [Kelpie for Herdr](https://github.com/dcadenas/kelpie).
