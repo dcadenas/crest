@@ -147,6 +147,9 @@ impl CrestService {
         }) else {
             return Ok(None);
         };
+        if block.is_remote_host(snapshot.host_id.as_deref()) {
+            return Ok(None);
+        }
         let Some((cwd, backend_kind)) = relink_backend_for_block(block, &p.backend) else {
             return Ok(None);
         };
@@ -182,6 +185,7 @@ impl CrestService {
         }
         let prepared = self.adopt_block(
             &snapshot.instance_id,
+            snapshot.host_id.as_deref(),
             block,
             AdoptParams {
                 logical_id: Some(agent_id),
@@ -217,7 +221,10 @@ impl CrestService {
     ) -> Result<AutoAdoptResult, ServiceError> {
         let mut counts = HashMap::new();
         for block in &snapshot.blocks {
-            if !block.exited && policy.allows_known_agents(&block.session_id) {
+            if !block.exited
+                && !block.is_remote_host(snapshot.host_id.as_deref())
+                && policy.allows_known_agents(&block.session_id)
+            {
                 *counts.entry(&block.label).or_insert(0_u32) += 1;
             }
         }
@@ -274,7 +281,8 @@ impl CrestService {
         newly_claimed: &mut Vec<String>,
     ) -> Result<(), ServiceError> {
         for block in &snapshot.blocks {
-            if !policy.allows_known_agents(&block.session_id)
+            if block.is_remote_host(snapshot.host_id.as_deref())
+                || !policy.allows_known_agents(&block.session_id)
                 || counts.get(&block.label) != Some(&1)
             {
                 continue;
@@ -293,6 +301,7 @@ impl CrestService {
             }
             let binding = self.adopt_block(
                 &snapshot.instance_id,
+                snapshot.host_id.as_deref(),
                 block,
                 AdoptParams {
                     name: Some(block.label.clone()),
@@ -326,7 +335,8 @@ impl CrestService {
             .blocks
             .iter()
             .filter(|block| {
-                policy.allows_known_agents(&block.session_id)
+                !block.is_remote_host(snapshot.host_id.as_deref())
+                    && policy.allows_known_agents(&block.session_id)
                     && is_default_rex_label(&block.label)
                     && known_agent_backend(block).is_some()
             })
@@ -361,6 +371,7 @@ impl CrestService {
             }
             let prepared = self.adopt_block(
                 &snapshot.instance_id,
+                snapshot.host_id.as_deref(),
                 block,
                 AdoptParams {
                     name: Some(derived.clone()),
@@ -390,7 +401,9 @@ impl CrestService {
         newly_claimed: &mut Vec<String>,
     ) -> Result<(), ServiceError> {
         for block in &snapshot.blocks {
-            if !policy.allows_known_agents(&block.session_id) {
+            if block.is_remote_host(snapshot.host_id.as_deref())
+                || !policy.allows_known_agents(&block.session_id)
+            {
                 continue;
             }
             let Some(backend) = known_agent_backend(block) else {
@@ -418,6 +431,7 @@ impl CrestService {
             }
             let prepared = self.adopt_block(
                 &snapshot.instance_id,
+                snapshot.host_id.as_deref(),
                 block,
                 AdoptParams {
                     logical_id: Some(agent_id),
@@ -457,7 +471,7 @@ fn default_window_repair(block: &BlockObservation, public_name: &str) -> Option<
         block_id: block.block_id.clone(),
         block_label: public_name.to_string(),
         window_label: public_name.to_string(),
-        only_if_block_label: None,
+        only_if_block_label: Some(public_name.to_string()),
         replaceable_window_labels: Vec::new(),
         rex_instance_id: None,
     })

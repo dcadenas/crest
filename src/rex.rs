@@ -130,6 +130,12 @@ pub struct BlockObservation {
     pub label: String,
     /// Block creator name (`com.superlogical.terminal`).
     pub creator_name: String,
+    /// Host ID where the block's process runs (when reported by Rex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    /// Remote host ID reference when the block is proxied from another Rex host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// Placement (`placed` or `detached`).
     pub placement: String,
     /// Owning window ID when placed.
@@ -169,6 +175,19 @@ impl BlockObservation {
     pub fn bound_process_alive(&self, pid: i64) -> bool {
         (self.foreground_pid == Some(pid) && !is_shell_program(self.foreground_name.as_deref()))
             || self.ancestor_pids.contains(&pid)
+    }
+
+    /// Return whether this block runs on a different Rex host than `local_host_id`.
+    #[must_use]
+    pub fn is_remote_host(&self, local_host_id: Option<&str>) -> bool {
+        if self.host.as_deref().is_some_and(|h| !h.is_empty()) {
+            return true;
+        }
+        matches!(
+            (local_host_id, self.host_id.as_deref()),
+            (Some(local), Some(block_host))
+                if !local.is_empty() && !block_host.is_empty() && block_host != local
+        )
     }
 }
 
@@ -216,6 +235,8 @@ pub struct SessionSummary {
 pub struct RexSnapshot {
     /// Changes on a Rex restart, even if all session and block IDs survive.
     pub instance_id: String,
+    /// Rex server `host_id` when reported during bootstrap.
+    pub host_id: Option<String>,
     /// Active sessions on the Rex server.
     pub sessions: Vec<SessionSummary>,
     /// Active blocks across all sessions.
@@ -309,6 +330,7 @@ pub struct RexConnection {
     next_id: u64,
     events: VecDeque<RexEvent>,
     instance_id: String,
+    host_id: Option<String>,
     bootstrap_listing: Option<Value>,
     response_seq: u64,
     default_timeout: Duration,
@@ -558,6 +580,7 @@ impl RexConnection {
             next_id: 1,
             events: VecDeque::new(),
             instance_id: String::new(),
+            host_id: None,
             bootstrap_listing: None,
             response_seq: 0,
             default_timeout,
@@ -574,6 +597,10 @@ impl RexConnection {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| RexError::Malformed("bootstrap missing server instance ID".into()))?
             .clone_into(&mut conn.instance_id);
+        conn.host_id = boot["server_status"]["host_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(ToString::to_string);
         conn.bootstrap_listing = Some(
             boot.get_mut("attach_all")
                 .ok_or_else(|| RexError::Malformed("bootstrap missing session listing".into()))?
@@ -637,6 +664,7 @@ impl RexConnection {
         if sessions.is_empty() {
             return Ok(RexSnapshot {
                 instance_id: self.instance_id.clone(),
+                host_id: self.host_id.clone(),
                 sessions,
                 blocks: Vec::new(),
             });
@@ -700,6 +728,7 @@ impl RexConnection {
 
         Ok(RexSnapshot {
             instance_id: self.instance_id.clone(),
+            host_id: self.host_id.clone(),
             sessions,
             blocks,
         })
@@ -1643,6 +1672,16 @@ fn parse_block_header(
         .and_then(Value::as_str)
         .ok_or_else(|| RexError::Malformed("block missing creator".into()))?
         .to_string();
+    let host_id = block_val
+        .get("host_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let host = block_val
+        .get("host")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let block_label = block_val
         .get("label")
         .and_then(Value::as_str)
@@ -1667,6 +1706,8 @@ fn parse_block_header(
         block_id: block_id.to_string(),
         label: block_label,
         creator_name,
+        host_id,
+        host,
         placement,
         window_id,
         window_label,

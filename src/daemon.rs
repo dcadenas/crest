@@ -417,6 +417,7 @@ struct DaemonState {
     parked_reply_polls: HashMap<u64, ParkedReplyPoll>,
     offered_socket_deliveries: HashMap<u64, HashSet<DeliveryId>>,
     tick_snapshot_in_flight: bool,
+    cached_live_snapshot: Option<(i64, RexSnapshot)>,
     auto_adopt_policy: AutoAdoptPolicy,
     in_flight_auto_adopt_labels: usize,
     deferred_after_auto_adopt: Vec<DeferredAutoAdoptAction>,
@@ -462,6 +463,7 @@ impl DaemonState {
             parked_reply_polls: HashMap::new(),
             offered_socket_deliveries: HashMap::new(),
             tick_snapshot_in_flight: false,
+            cached_live_snapshot: None,
             auto_adopt_policy: config.auto_adopt_policy(),
             in_flight_auto_adopt_labels: 0,
             deferred_after_auto_adopt: Vec::new(),
@@ -561,6 +563,29 @@ impl DaemonState {
     fn handle_registered_request(&mut self, client_id: u64, mut req: RpcRequest) {
         let now_ms = Store::now_ms();
         self.service.complete_caller_seat(&mut req.caller);
+        if req.method == "report" {
+            let active = req
+                .params
+                .get("active")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let live = req
+                .params
+                .get("live")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if !live {
+                let cached = self
+                    .cached_live_snapshot
+                    .as_ref()
+                    .map(|(ts, snap)| (*ts, snap));
+                let res = self
+                    .service
+                    .finish_report_with_cache(active, None, cached, now_ms);
+                self.send_client_result(client_id, &req, res);
+                return;
+            }
+        }
         if let Some(sync_res) = self.service.try_handle_sync(&req, now_ms) {
             self.send_client_result(client_id, &req, sync_res);
             return;
@@ -1196,6 +1221,7 @@ impl DaemonState {
                 RexError::Unavailable(format!("could not reconcile snapshot: {error}"))
             })?;
         self.submit_label_repairs(repairs, Some(&snapshot.instance_id));
+        self.cached_live_snapshot = Some((now_ms, snapshot.clone()));
         Ok(())
     }
 

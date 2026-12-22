@@ -20,6 +20,9 @@ pub struct FakeBlock {
     pub session_id: String,
     pub block_id: String,
     pub label: String,
+    pub creator_name: String,
+    pub host_id: Option<String>,
+    pub host: Option<String>,
     pub cwd: String,
     pub command: Vec<String>,
     pub placement: String,
@@ -62,6 +65,8 @@ pub struct FakeRexInner {
     pub spawn_count: usize,
     /// Initial OSC 7501 state for spawned blocks (`None` means `idle`).
     pub spawn_osc_state: Option<String>,
+    /// Optional Rex server `host_id` reported in `session.bootstrap`.
+    pub host_id: Option<String>,
     client_streams: Vec<UnixStream>,
 }
 
@@ -150,6 +155,9 @@ impl FakeRexServer {
                 session_id: session_id.to_string(),
                 block_id: block_id.to_string(),
                 label: label.to_string(),
+                creator_name: "com.superlogical.terminal".into(),
+                host_id: None,
+                host: None,
                 cwd: cwd.to_string(),
                 command: vec!["bash".into()],
                 placement: "placed".into(),
@@ -181,6 +189,32 @@ impl FakeRexServer {
             .expect("lock")
             .window_labels
             .insert(window_id.to_string(), label.to_string());
+    }
+
+    pub fn set_server_host_id(&self, host_id: &str) {
+        self.inner.lock().expect("lock").host_id = Some(host_id.to_string());
+    }
+
+    pub fn set_block_creator(&self, block_id: &str, creator_name: &str) {
+        let mut g = self.inner.lock().expect("lock");
+        if let Some(b) = g.blocks.get_mut(block_id) {
+            b.creator_name = creator_name.to_string();
+        }
+    }
+
+    pub fn set_block_remote_host(&self, block_id: &str, host_id: &str, host: Option<&str>) {
+        let mut g = self.inner.lock().expect("lock");
+        if let Some(b) = g.blocks.get_mut(block_id) {
+            b.host_id = Some(host_id.to_string());
+            b.host = host.map(ToString::to_string);
+        }
+    }
+
+    pub fn set_block_command(&self, block_id: &str, command: &[&str]) {
+        let mut g = self.inner.lock().expect("lock");
+        if let Some(b) = g.blocks.get_mut(block_id) {
+            b.command = command.iter().map(ToString::to_string).collect();
+        }
     }
 
     pub fn set_block_window(&self, block_id: &str, window_id: &str) {
@@ -499,8 +533,12 @@ fn dispatch_rex_method(
             if payload["event_scope"] == "all" {
                 *event_scope_all = true;
             }
+            let mut status = json!({"instance_id": format!("fake-{}", g.generation)});
+            if let Some(host_id) = &g.host_id {
+                status["host_id"] = json!(host_id);
+            }
             DispatchOutcome::ok(json!({
-                "server_status":{"instance_id":format!("fake-{}",g.generation)},
+                "server_status": status,
                 "attach_all":{"sessions":sessions},
                 "selected_session":null,
                 "attached_sessions":[]
@@ -579,18 +617,29 @@ fn handle_list_blocks(payload: &Value, inner: &Arc<Mutex<FakeRexInner>>) -> Disp
         .filter_map(|id| g.blocks.get(id))
         .filter(|b| b.session_id == sess)
         .map(|b| {
-            json!({
+            let mut obj = json!({
                 "block_id": b.block_id,
                 "label": b.label,
-                "creator_name": "com.superlogical.terminal",
-                "flavor": "com.superlogical.terminal.shell",
+                "creator_name": b.creator_name,
+                "flavor": if b.creator_name == "com.superlogical.terminal" {
+                    "com.superlogical.terminal.shell"
+                } else {
+                    "custom.flavor"
+                },
                 "placement": b.placement,
                 "window_id": if b.placement == "placed" {
                     Value::String(b.window_id.clone())
                 } else {
                     Value::Null
                 },
-            })
+            });
+            if let Some(host_id) = &b.host_id {
+                obj["host_id"] = json!(host_id);
+            }
+            if let Some(host) = &b.host {
+                obj["host"] = json!(host);
+            }
+            obj
         })
         .collect();
     let pause = g.pauses.remove("list");
@@ -709,6 +758,9 @@ fn handle_spawn_block(
             session_id: sess,
             block_id: block_id.clone(),
             label,
+            creator_name: "com.superlogical.terminal".into(),
+            host_id: None,
+            host: None,
             cwd,
             command,
             placement: placement.into(),

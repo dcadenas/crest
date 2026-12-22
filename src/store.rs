@@ -267,8 +267,46 @@ pub struct NameResolveRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetReport {
     pub generated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_live_at_ms: Option<i64>,
     pub agents: Vec<ReportAgent>,
     pub obligations: Vec<ReportObligation>,
+    #[serde(default)]
+    pub deliveries: Vec<ReportDelivery>,
+    #[serde(default)]
+    pub operator_notices: Vec<OperatorNoticeRecord>,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleRecord>,
+    #[serde(default)]
+    pub comm_edges: Vec<ReportCommEdge>,
+}
+
+/// Active or problematic delivery entry in [`FleetReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportDelivery {
+    pub delivery_id: DeliveryId,
+    pub message_id: MessageId,
+    pub target_agent_id: AgentId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_incarnation_id: Option<IncarnationId>,
+    pub outcome: DeliveryOutcome,
+    pub submission_evidence: SubmissionEvidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Aggregate communication edge in [`FleetReport`] (no message bodies).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportCommEdge {
+    pub sender_agent_id: AgentId,
+    pub recipient_agent_id: AgentId,
+    pub message_count: i64,
+    pub last_created_at_ms: i64,
+    pub kinds: String,
 }
 
 /// Live agent summary surfaced in `start` receipts when sharing a working directory.
@@ -1517,6 +1555,55 @@ impl Store {
     ///
     /// # Errors
     ///
+    /// Commit a successful launch and its initial message/delivery atomically in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or envelope-rendering error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_launch_ready_and_initial_message<F>(
+        &mut self,
+        launch: DeclaredLaunch,
+        rex_block_id: &str,
+        now_ms: i64,
+        kind: MessageKind,
+        sender_agent_id: Option<AgentId>,
+        body: &str,
+        remind_interval_ms: Option<i64>,
+        reply_delivery: ReplyDelivery,
+        render_envelope: F,
+    ) -> Result<(Vec<SupersededPredecessor>, QueuedMessage), StoreError>
+    where
+        F: FnOnce(MessageId) -> Result<String, String>,
+    {
+        let tx = self.conn.transaction()?;
+        let superseded = Self::commit_launch_ready_tx(&tx, launch, rex_block_id, now_ms)?;
+        let recipient = load_agent_by_id_tx(&tx, launch.agent_id)?;
+        let queued = insert_message_and_delivery_in_tx(
+            &tx,
+            NewMessageSpec {
+                kind,
+                sender_agent_id,
+                recipient: &recipient,
+                reply_to_message_id: None,
+                body,
+                remind_interval_ms,
+                reply_delivery,
+                now_ms,
+            },
+            now_ms,
+            None,
+            None,
+            render_envelope,
+        )?;
+        tx.commit()?;
+        Ok((superseded, queued))
+    }
+
+    /// Commit a successful launch/handoff incarnation as `ready` and record its block ID.
+    ///
+    /// # Errors
+    ///
     /// Returns [`StoreError`] on SQLite error.
     pub fn commit_launch_ready(
         &mut self,
@@ -2484,11 +2571,68 @@ impl Store {
             }
         }
         let obligations = self.load_report_obligations(active_only)?;
+        let deliveries = self.load_report_deliveries()?;
+        let operator_notices = self.list_notices(50)?;
+        let schedules = self.list_schedules(None, false)?;
+        let comm_edges = self.load_report_comm_edges()?;
         Ok(FleetReport {
             generated_at_ms: now_ms,
+            cached_live_at_ms: None,
             agents,
             obligations,
+            deliveries,
+            operator_notices,
+            schedules,
+            comm_edges,
         })
+    }
+
+    fn load_report_deliveries(&self) -> Result<Vec<ReportDelivery>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, message_id, target_agent_id, target_incarnation_id,
+                    outcome, submission_evidence, hold_reason, error_message,
+                    created_at_ms, updated_at_ms
+             FROM deliveries
+             WHERE outcome IN ('queued', 'submitted', 'unknown', 'failed')
+                OR submission_evidence = 'stalled'
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ReportDelivery {
+                delivery_id: row.get(0)?,
+                message_id: row.get(1)?,
+                target_agent_id: row.get(2)?,
+                target_incarnation_id: row.get(3)?,
+                outcome: row.get(4)?,
+                submission_evidence: row.get(5)?,
+                hold_reason: row.get(6)?,
+                error_message: row.get(7)?,
+                created_at_ms: row.get(8)?,
+                updated_at_ms: row.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn load_report_comm_edges(&self) -> Result<Vec<ReportCommEdge>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sender_agent_id, recipient_agent_id, count(*), max(created_at_ms),
+                    group_concat(DISTINCT kind)
+             FROM messages
+             WHERE sender_agent_id IS NOT NULL
+             GROUP BY sender_agent_id, recipient_agent_id
+             ORDER BY count(*) DESC, max(created_at_ms) DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ReportCommEdge {
+                sender_agent_id: row.get(0)?,
+                recipient_agent_id: row.get(1)?,
+                message_count: row.get(2)?,
+                last_created_at_ms: row.get(3)?,
+                kinds: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     fn load_report_agents(&self, active_only: bool) -> Result<Vec<ReportAgent>, StoreError> {
@@ -5101,12 +5245,15 @@ mod tests {
         for label in ["peer", "renamed"] {
             let snap = RexSnapshot {
                 instance_id: "test-rex".into(),
+                host_id: None,
                 sessions: vec![],
                 blocks: vec![BlockObservation {
                     session_id: "s".into(),
                     block_id: "b".into(),
                     label: label.into(),
                     creator_name: "com.superlogical.terminal".into(),
+                    host_id: None,
+                    host: None,
                     placement: "placed".into(),
                     window_id: None,
                     window_label: None,
@@ -5627,12 +5774,15 @@ mod tests {
         };
         let live = RexSnapshot {
             instance_id: "test-rex".into(),
+            host_id: None,
             sessions: Vec::new(),
             blocks: vec![BlockObservation {
                 session_id: "s1".into(),
                 block_id: "b1".into(),
                 label: "worker".into(),
                 creator_name: "com.superlogical.terminal".into(),
+                host_id: None,
+                host: None,
                 placement: "placed".into(),
                 window_id: None,
                 window_label: None,
@@ -5843,12 +5993,15 @@ mod tests {
         // Running a temporary child command with bound pid 500 in ancestors stays ready.
         let child_snap = RexSnapshot {
             instance_id: "test-rex".into(),
+            host_id: None,
             sessions: Vec::new(),
             blocks: vec![BlockObservation {
                 session_id: "s1".into(),
                 block_id: "b1".into(),
                 label: "divine-agents".into(),
                 creator_name: "com.superlogical.terminal".into(),
+                host_id: None,
+                host: None,
                 placement: "placed".into(),
                 window_id: None,
                 window_label: None,
@@ -5873,12 +6026,15 @@ mod tests {
         // Exiting agy back to fish marks the incarnation lost even while block stays alive.
         let shell_snap = RexSnapshot {
             instance_id: "test-rex".into(),
+            host_id: None,
             sessions: Vec::new(),
             blocks: vec![BlockObservation {
                 session_id: "s1".into(),
                 block_id: "b1".into(),
                 label: "divine-agents".into(),
                 creator_name: "com.superlogical.terminal".into(),
+                host_id: None,
+                host: None,
                 placement: "placed".into(),
                 window_id: None,
                 window_label: None,
@@ -5959,6 +6115,7 @@ mod tests {
                 .unwrap();
             let empty = RexSnapshot {
                 instance_id: "new-rex".into(),
+                host_id: None,
                 sessions: Vec::new(),
                 blocks: Vec::new(),
             };
@@ -5996,6 +6153,102 @@ mod tests {
                 .native_session_relink_candidate("thread-dup", "claude", primary_cwd, "b-new")
                 .unwrap(),
             NativeSessionRelinkLookup::Ambiguous(vec!["alpha".into(), "beta".into()])
+        );
+    }
+
+    #[test]
+    fn commit_launch_ready_and_initial_message_is_atomic_and_report_includes_accepted_stalled() {
+        let dir = tempdir().expect("tempdir");
+        let mut store = Store::open(dir.path().join("crest.sqlite3")).expect("open");
+        let launch = store
+            .declare_launch(LaunchSpec {
+                kind: "start",
+                public_name: "worker",
+                home_cwd: "/repo",
+                parent_agent_id: None,
+                parentless: true,
+                logical_id: None,
+                supersedes_incarnation_id: None,
+                rex_instance_id: "test-rex",
+                rex_session_id: "s1",
+                rex_block_id: "pending:1",
+                backend_kind: "codex",
+                backend_args: &[],
+                requested_model: None,
+                requested_provider: None,
+                requested_effort: None,
+                bound_foreground_pid: None,
+                now_ms: 100,
+            })
+            .expect("declare");
+
+        // Envelope failure rolls back BOTH launch readiness AND message insertion.
+        let err = store.commit_launch_ready_and_initial_message(
+            launch,
+            "b1",
+            110,
+            MessageKind::Tell,
+            None,
+            "boot task",
+            None,
+            ReplyDelivery::Inject,
+            |_| Err("boom".into()),
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            store
+                .resolve_by_incarnation_id(launch.incarnation_id)
+                .unwrap()
+                .incarnation_state,
+            Some(IncarnationState::Starting)
+        );
+        let msg_count: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(msg_count, 0);
+
+        // Succeeding commit records ready incarnation + message + delivery together.
+        let (_, queued) = store
+            .commit_launch_ready_and_initial_message(
+                launch,
+                "b1",
+                120,
+                MessageKind::Tell,
+                None,
+                "boot task",
+                None,
+                ReplyDelivery::Inject,
+                |id| Ok(format!("<crest id={id}>boot task</crest>")),
+            )
+            .expect("atomic commit");
+        assert_eq!(
+            store
+                .resolve_by_incarnation_id(launch.incarnation_id)
+                .unwrap()
+                .incarnation_state,
+            Some(IncarnationState::Ready)
+        );
+        let msg_count: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(msg_count, 1);
+
+        // Mark delivery accepted + stalled and verify `fleet_report` surfaces it.
+        store
+            .conn
+            .execute(
+                "UPDATE deliveries SET outcome = 'accepted', submission_evidence = 'stalled' WHERE id = ?1",
+                params![queued.delivery_id],
+            )
+            .expect("mark accepted stalled");
+        let report = store.fleet_report(false, None, 200).expect("report");
+        assert_eq!(report.deliveries.len(), 1);
+        assert_eq!(report.deliveries[0].outcome, DeliveryOutcome::Accepted);
+        assert_eq!(
+            report.deliveries[0].submission_evidence,
+            SubmissionEvidence::Stalled
         );
     }
 }

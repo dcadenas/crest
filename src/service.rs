@@ -898,7 +898,11 @@ impl CrestService {
             }
             Err(err) => {
                 let outcome = match err.code() {
-                    "rex_unavailable" | "rex_malformed" | "unknown_outcome" => "unknown",
+                    "rex_unavailable" | "rex_malformed" | "unknown_outcome"
+                    | "unverified_launch" | "readiness_timeout" => "unknown",
+                    "agent_not_ready" if matches!(req.method.as_str(), "start" | "handoff") => {
+                        "unknown"
+                    }
                     _ => "failed",
                 };
                 let body = json!({ "code": err.code(), "message": err.to_string() });
@@ -989,20 +993,24 @@ impl CrestService {
         for rec in live {
             if let (Some(sess), Some(blk)) = (rec.rex_session_id, rec.rex_block_id)
                 && let Some(obs) = snapshot.find_block(&sess, &blk)
+                && !obs.is_remote_host(snapshot.host_id.as_deref())
                 && (is_default_rex_label(&obs.label)
-                    || (obs.window_block_count == 1
+                    || (obs.label == rec.public_name
+                        && obs.window_block_count == 1
                         && obs
                             .window_label
                             .as_deref()
                             .is_some_and(is_default_rex_window_label)))
             {
+                let only_if_block_label =
+                    (obs.label == rec.public_name).then(|| rec.public_name.clone());
                 let window_label = rec.public_name.clone();
                 repairs.push(LabelRepair {
                     session_id: sess,
                     block_id: blk,
                     block_label: rec.public_name,
                     window_label,
-                    only_if_block_label: None,
+                    only_if_block_label,
                     replaceable_window_labels: Vec::new(),
                     rex_instance_id: None,
                 });
@@ -1156,7 +1164,27 @@ impl CrestService {
         snapshot: Option<&RexSnapshot>,
         now_ms: i64,
     ) -> Result<Value, ServiceError> {
-        let report = self.store.fleet_report(active, snapshot, now_ms)?;
+        self.finish_report_with_cache(active, snapshot, None, now_ms)
+    }
+
+    /// Format a `report` payload, optionally filling `live_osc_state` and `cached_live_at_ms`
+    /// from the daemon's last background snapshot when `snapshot` is `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceError`] on SQLite failure.
+    pub fn finish_report_with_cache(
+        &self,
+        active: bool,
+        snapshot: Option<&RexSnapshot>,
+        cached: Option<(i64, &RexSnapshot)>,
+        now_ms: i64,
+    ) -> Result<Value, ServiceError> {
+        let osc_source = snapshot.or_else(|| cached.map(|(_, snap)| snap));
+        let mut report = self.store.fleet_report(active, osc_source, now_ms)?;
+        report.cached_live_at_ms = snapshot
+            .map(|_| now_ms)
+            .or_else(|| cached.map(|(ts, _)| ts));
         let mut value = serde_json::to_value(report).unwrap_or(Value::Null);
         value["rex_observed"] = json!(snapshot.is_some());
         // Unclaimed seats matter after a crash. Report identifiers and labels only.
@@ -1533,24 +1561,16 @@ impl CrestService {
         now_ms: i64,
     ) -> Result<(Value, InitialStartDelivery, Vec<LabelRepair>), ServiceError> {
         test_fault::pause("start_after_response_before_commit");
-        let superseded = self
-            .store
-            .commit_launch_ready(prepared.launch, block_id, now_ms)?;
-        let repairs = self.build_superseded_label_repairs(&superseded);
-
-        let initial_delivery = if let Some(init) = &prepared.initial_message {
-            let recipient = self.store.resolve_by_id(prepared.launch.agent_id, true)?;
-            let queued = self.store.create_message_and_delivery(
-                NewMessageSpec {
-                    kind: init.kind,
-                    sender_agent_id: init.sender_agent_id,
-                    recipient: &recipient,
-                    reply_to_message_id: None,
-                    body: &init.body,
-                    remind_interval_ms: init.remind_interval_ms,
-                    reply_delivery: init.reply_delivery,
-                    now_ms,
-                },
+        let (superseded, queued_initial) = if let Some(init) = &prepared.initial_message {
+            let (sup, queued) = self.store.commit_launch_ready_and_initial_message(
+                prepared.launch,
+                block_id,
+                now_ms,
+                init.kind,
+                init.sender_agent_id,
+                &init.body,
+                init.remind_interval_ms,
+                init.reply_delivery,
                 |msg_id| {
                     if init.kind == MessageKind::Ask {
                         envelope::render_ask(&init.sender_name, &msg_id.to_string(), &init.body)
@@ -1560,8 +1580,18 @@ impl CrestService {
                     .map_err(|e| e.to_string())
                 },
             )?;
+            (sup, Some((queued, init.settle_ms)))
+        } else {
+            let sup = self
+                .store
+                .commit_launch_ready(prepared.launch, block_id, now_ms)?;
+            (sup, None)
+        };
+        let repairs = self.build_superseded_label_repairs(&superseded);
+
+        let initial_delivery = if let Some((queued, settle_ms)) = queued_initial {
             let item = self.load_queued_or_err(queued.delivery_id)?;
-            Some((item, recipient.public_name, init.settle_ms))
+            Some((item, prepared.terminal.label.clone(), settle_ms))
         } else {
             None
         };
@@ -1649,18 +1679,40 @@ impl CrestService {
                 "Rex block ({session_id}, {block_id}) not found"
             )))
         })?;
-        self.adopt_block(&snapshot.instance_id, block, p, now_ms)
+        self.adopt_block(
+            &snapshot.instance_id,
+            snapshot.host_id.as_deref(),
+            block,
+            p,
+            now_ms,
+        )
     }
 
-    fn adopt_block(
-        &mut self,
-        instance_id: &str,
+    fn validate_adopt_block(
+        local_host_id: Option<&str>,
         block: &BlockObservation,
-        p: AdoptParams,
-        now_ms: i64,
-    ) -> Result<PreparedAdopt, ServiceError> {
-        let session_id = block.session_id.clone();
-        let block_id = block.block_id.clone();
+    ) -> Result<(), ServiceError> {
+        let session_id = &block.session_id;
+        let block_id = &block.block_id;
+        if block.is_remote_host(local_host_id) {
+            return Err(ServiceError::Invalid {
+                code: "remote_host_block",
+                message: format!(
+                    "Rex block ({session_id}, {block_id}) runs on a remote host (host_id={:?}, host={:?}); adopt it from the `crestd` running on that host",
+                    block.host_id, block.host
+                ),
+            });
+        }
+        if block.creator_name != crate::rex::REX_TERMINAL_CREATOR {
+            return Err(ServiceError::Invalid {
+                code: "non_terminal_block",
+                message: format!(
+                    "Rex block ({session_id}, {block_id}) has creator `{}`; only `{}` blocks can be adopted as agents",
+                    block.creator_name,
+                    crate::rex::REX_TERMINAL_CREATOR
+                ),
+            });
+        }
         if block.exited {
             return Err(ServiceError::Invalid {
                 code: "block_exited",
@@ -1669,6 +1721,20 @@ impl CrestService {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn adopt_block(
+        &mut self,
+        instance_id: &str,
+        local_host_id: Option<&str>,
+        block: &BlockObservation,
+        p: AdoptParams,
+        now_ms: i64,
+    ) -> Result<PreparedAdopt, ServiceError> {
+        Self::validate_adopt_block(local_host_id, block)?;
+        let session_id = block.session_id.clone();
+        let block_id = block.block_id.clone();
 
         let home_cwd = block
             .cwd

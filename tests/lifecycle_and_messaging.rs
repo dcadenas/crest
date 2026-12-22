@@ -3984,3 +3984,261 @@ fn retire_if_idle_closes_superseded_predecessor_without_blocking_on_successor_as
     let ask_info = run_json(&daemon, &coord, &["ask-info", &ask_id]);
     assert_eq!(ask_info["state"], "open");
 }
+
+#[test]
+fn reconcile_preserves_conflicting_custom_block_label_under_default_window() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let repo = dir.path().join("repo").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:w1", "", &repo);
+    rex.set_window_label("window:block:w1", "Window 1");
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon.wait_socket_ready();
+
+    let _ = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:w1")],
+        &["adopt", "--name", "worker", "--backend", "codex"],
+    );
+    rex.set_seat("block:w1", "my-custom-label", &repo);
+    rex.set_window_label("window:block:w1", "Window 1");
+
+    let _ = run_json(&daemon, &[], &["who", "--refresh"]);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        rex.block_label("block:w1").as_deref(),
+        Some("my-custom-label")
+    );
+}
+
+#[test]
+fn keyed_start_does_not_respawn_after_readiness_timeout_or_blocked_deadline() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let repo = dir.path().join("repo").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:coord", "coord", &repo);
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon.wait_socket_ready();
+
+    // Case 1: readiness_timeout on OSC `done` marks idempotency key unknown.
+    rex.set_spawn_osc_state("done");
+    let (ok1, _, err1) = run_crest(
+        &daemon,
+        &[("REX_BLOCK", "block:coord")],
+        &[
+            "start",
+            "--name",
+            "timeout-agent",
+            "--cwd",
+            &repo,
+            "--backend",
+            "codex",
+            "--wait-ready",
+            "--readiness-timeout-ms",
+            "50",
+            "--idempotency-key",
+            "key-timeout-1",
+        ],
+    );
+    assert!(!ok1 && err1.contains("readiness_timeout"), "{err1}");
+    assert_eq!(rex.spawn_count(), 1);
+
+    let (ok2, _, err2) = run_crest(
+        &daemon,
+        &[("REX_BLOCK", "block:coord")],
+        &[
+            "start",
+            "--name",
+            "timeout-agent",
+            "--cwd",
+            &repo,
+            "--backend",
+            "codex",
+            "--wait-ready",
+            "--readiness-timeout-ms",
+            "50",
+            "--idempotency-key",
+            "key-timeout-1",
+        ],
+    );
+    assert!(!ok2 && err2.contains("idempotency_unknown"), "{err2}");
+    assert_eq!(rex.spawn_count(), 1);
+
+    // Case 2: launch-time agent_not_ready (`blocked`) also blocks duplicate respawn.
+    rex.set_spawn_osc_state("blocked");
+    let (ok3, _, err3) = run_crest(
+        &daemon,
+        &[("REX_BLOCK", "block:coord")],
+        &[
+            "start",
+            "--name",
+            "blocked-agent",
+            "--cwd",
+            &repo,
+            "--backend",
+            "codex",
+            "--wait-ready",
+            "--readiness-timeout-ms",
+            "50",
+            "--idempotency-key",
+            "key-blocked-1",
+        ],
+    );
+    assert!(!ok3 && err3.contains("agent_not_ready"), "{err3}");
+    assert_eq!(rex.spawn_count(), 2);
+
+    let (ok4, _, err4) = run_crest(
+        &daemon,
+        &[("REX_BLOCK", "block:coord")],
+        &[
+            "start",
+            "--name",
+            "blocked-agent",
+            "--cwd",
+            &repo,
+            "--backend",
+            "codex",
+            "--wait-ready",
+            "--readiness-timeout-ms",
+            "50",
+            "--idempotency-key",
+            "key-blocked-1",
+        ],
+    );
+    assert!(!ok4 && err4.contains("idempotency_unknown"), "{err4}");
+    assert_eq!(rex.spawn_count(), 2);
+}
+
+#[test]
+fn adopt_rejects_non_terminal_and_remote_host_blocks_and_auto_adopt_skips_remote() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let repo = dir.path().join("repo").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.set_server_host_id("host-local");
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:board", "", &repo);
+    rex.set_block_creator("block:board", "dev.crest");
+    rex.add_block("session:main", "block:remote", "remote-agent", &repo);
+    rex.set_block_remote_host("block:remote", "host-remote", Some("host:remote-1"));
+    rex.set_block_command("block:remote", &["claude"]);
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon.wait_socket_ready();
+
+    // Non-terminal plugin block cannot be explicitly adopted.
+    let (ok_nt, _, err_nt) = run_crest(
+        &daemon,
+        &[],
+        &[
+            "adopt",
+            "--rex-session",
+            "session:main",
+            "--rex-block",
+            "block:board",
+            "--name",
+            "board",
+            "--backend",
+            "codex",
+        ],
+    );
+    assert!(!ok_nt && err_nt.contains("non_terminal_block"), "{err_nt}");
+
+    // Remote --host proxy block cannot be explicitly adopted.
+    let (ok_rm, _, err_rm) = run_crest(
+        &daemon,
+        &[],
+        &[
+            "adopt",
+            "--rex-session",
+            "session:main",
+            "--rex-block",
+            "block:remote",
+            "--name",
+            "remote-agent",
+            "--backend",
+            "claude",
+        ],
+    );
+    assert!(!ok_rm && err_rm.contains("remote_host_block"), "{err_rm}");
+
+    // Auto-adopt via `who --refresh` must skip the remote block.
+    let who = run_json(&daemon, &[], &["who", "--refresh"]);
+    let agents = who["agents"].as_array().expect("agents array");
+    assert!(agents.is_empty(), "remote block was auto-adopted: {who}");
+}
+
+#[test]
+fn durable_report_includes_passive_observability_fields_and_cached_status() {
+    let dir = tempdir().expect("tempdir");
+    let rex_sock = dir.path().join("rex.sock");
+    let repo = dir.path().join("repo").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    let rex = FakeRexServer::start(&rex_sock);
+    rex.add_session("session:main", "main");
+    rex.add_block("session:main", "block:a", "", &repo);
+    rex.add_block("session:main", "block:b", "", &repo);
+    rex.set_osc_status("block:b", "idle", None, false);
+
+    let daemon = DaemonProcess::spawn(dir.path(), &rex_sock, 40, 200, None, None);
+    daemon.wait_socket_ready();
+
+    let _ = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:a")],
+        &["adopt", "--name", "alpha", "--backend", "codex"],
+    );
+    let _ = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:b")],
+        &["adopt", "--name", "beta", "--backend", "codex"],
+    );
+    let _ = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:a")],
+        &["tell", "beta", "--body", "ping"],
+    );
+    let _ = run_json(
+        &daemon,
+        &[("REX_BLOCK", "block:a")],
+        &["tell", "beta", "--body", "daily", "--every", "1h"],
+    );
+    let _ = run_json(&daemon, &[], &["notice", "--body", "hello"]);
+    // Prime cached background snapshot via `who --refresh`.
+    let _ = run_json(&daemon, &[], &["who", "--refresh"]);
+
+    let report = run_json(&daemon, &[], &["report"]);
+    assert_eq!(report["rex_observed"], false);
+    assert!(
+        report["cached_live_at_ms"].as_i64().is_some(),
+        "expected cached_live_at_ms: {report}"
+    );
+    assert!(
+        report["operator_notices"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|n| n["summary"] == "hello")),
+        "{report}"
+    );
+    assert!(
+        report["schedules"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "{report}"
+    );
+    assert!(
+        report["comm_edges"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e["message_count"] == 1)),
+        "{report}"
+    );
+    assert!(report["deliveries"].is_array(), "{report}");
+}
