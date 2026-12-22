@@ -990,3 +990,374 @@ fn rename_syncs_crest_owned_or_legacy_single_pane_window_labels_only() {
         Some("My Workspace")
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn session_report_relinks_lost_identity_across_rex_restart() {
+    let dir = tempdir().unwrap();
+    let work_dir = dir.path().join("project");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let cwd = work_dir.to_str().unwrap();
+
+    let rex1_sock = dir.path().join("rex1.sock");
+    let rex1 = FakeRexServer::start(&rex1_sock);
+    rex1.add_session("session:work", "work");
+    let proc_claude = json!({
+        "child": {"pid": 100, "name": "zsh", "cwd": cwd},
+        "foreground": {"pid": 200, "name": "claude", "cwd": cwd},
+        "last_exit": null
+    });
+    rex1.add_block("session:work", "block:orig1", "reviewer", cwd);
+    rex1.set_reply("block:orig1", "program_status", Some(json!({"records":[]})));
+    rex1.set_reply("block:orig1", "process", Some(proc_claude.clone()));
+    rex1.add_block("session:work", "block:orig2", "worker", cwd);
+    rex1.set_reply("block:orig2", "program_status", Some(json!({"records":[]})));
+    rex1.set_reply("block:orig2", "process", Some(proc_claude.clone()));
+
+    let d1 = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex1_sock,
+        50,
+        150,
+        None,
+        None,
+        &["--exclude-auto-adopt-session", "session:work"],
+    );
+    d1.wait_socket_ready();
+
+    let a1 = crest(
+        &d1,
+        None,
+        &[
+            "adopt",
+            "--rex-session",
+            "session:work",
+            "--rex-block",
+            "block:orig1",
+            "--name",
+            "reviewer",
+            "--backend",
+            "claude",
+            "--parentless",
+        ],
+    );
+    let a2 = crest(
+        &d1,
+        None,
+        &[
+            "adopt",
+            "--rex-session",
+            "session:work",
+            "--rex-block",
+            "block:orig2",
+            "--name",
+            "worker",
+            "--backend",
+            "claude",
+            "--parentless",
+        ],
+    );
+    crest(
+        &d1,
+        Some("block:orig1"),
+        &[
+            "session-report",
+            "--backend",
+            "claude",
+            "--session-id",
+            "sess-default-lbl",
+        ],
+    );
+    crest(
+        &d1,
+        Some("block:orig2"),
+        &[
+            "session-report",
+            "--backend",
+            "claude",
+            "--session-id",
+            "sess-custom-lbl",
+        ],
+    );
+    drop(d1);
+    drop(rex1);
+
+    // Simulate a Rex restart (new server socket / instance id) with fresh unbound blocks:
+    // one on a default "shell" label, one already bearing the matching custom label.
+    let rex2_sock = dir.path().join("rex2.sock");
+    let rex2 = FakeRexServer::start(&rex2_sock);
+    rex2.add_session("session:new", "work");
+    rex2.add_block("session:new", "block:revived1", "shell", cwd);
+    rex2.set_reply(
+        "block:revived1",
+        "program_status",
+        Some(json!({"records":[]})),
+    );
+    rex2.set_reply("block:revived1", "process", Some(proc_claude.clone()));
+    rex2.add_block("session:new", "block:revived2", "worker", cwd);
+    rex2.set_reply(
+        "block:revived2",
+        "program_status",
+        Some(json!({"records":[]})),
+    );
+    rex2.set_reply("block:revived2", "process", Some(proc_claude));
+
+    let d2 = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex2_sock,
+        50,
+        150,
+        None,
+        None,
+        &["--exclude-auto-adopt-session", "session:new"],
+    );
+    d2.wait_socket_ready();
+    // Force snapshot reconciliation so old incarnations become `lost`.
+    assert_eq!(crest(&d2, None, &["who"])["agents"], json!([]));
+
+    // Case A: default "shell" label re-links and updates block label to `reviewer`.
+    let relink1 = crest(
+        &d2,
+        Some("block:revived1"),
+        &[
+            "session-report",
+            "--backend",
+            "claude",
+            "--session-id",
+            "sess-default-lbl",
+        ],
+    );
+    assert_eq!(relink1["agent_id"], a1["agent_id"]);
+    assert_eq!(relink1["public_name"], "reviewer");
+    assert_ne!(relink1["incarnation_id"], a1["incarnation_id"]);
+    assert_eq!(relink1["native_session_id"], "sess-default-lbl");
+    assert_eq!(
+        rex2.block_label("block:revived1").as_deref(),
+        Some("reviewer")
+    );
+    assert_eq!(
+        crest(&d2, None, &["whoami", "--session", "sess-default-lbl"])["agent_id"],
+        a1["agent_id"]
+    );
+
+    // Case B: matching custom label re-links directly to `worker`.
+    let relink2 = crest(
+        &d2,
+        Some("block:revived2"),
+        &[
+            "session-report",
+            "--backend",
+            "claude",
+            "--session-id",
+            "sess-custom-lbl",
+        ],
+    );
+    assert_eq!(relink2["agent_id"], a2["agent_id"]);
+    assert_eq!(relink2["public_name"], "worker");
+    assert_ne!(relink2["incarnation_id"], a2["incarnation_id"]);
+    assert_eq!(relink2["native_session_id"], "sess-custom-lbl");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn session_report_relink_fails_closed_on_shell_mismatch_retired_and_conflict() {
+    let dir = tempdir().unwrap();
+    let work_dir = dir.path().join("project");
+    let other_dir = dir.path().join("other");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let cwd = work_dir.to_str().unwrap();
+    let other_cwd = other_dir.to_str().unwrap();
+
+    let rex1_sock = dir.path().join("rex1.sock");
+    let rex1 = FakeRexServer::start(&rex1_sock);
+    rex1.add_session("session:work", "work");
+    let proc_claude = json!({
+        "child": {"pid": 100, "name": "zsh", "cwd": cwd},
+        "foreground": {"pid": 200, "name": "claude", "cwd": cwd},
+        "last_exit": null
+    });
+    for (blk, lbl) in [("block:lost", "lost-one"), ("block:ret", "retired-one")] {
+        rex1.add_block("session:work", blk, lbl, cwd);
+        rex1.set_reply(blk, "program_status", Some(json!({"records":[]})));
+        rex1.set_reply(blk, "process", Some(proc_claude.clone()));
+    }
+
+    let d1 = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex1_sock,
+        50,
+        150,
+        None,
+        None,
+        &["--exclude-auto-adopt-session", "session:work"],
+    );
+    d1.wait_socket_ready();
+    crest(
+        &d1,
+        None,
+        &[
+            "adopt",
+            "--rex-session",
+            "session:work",
+            "--rex-block",
+            "block:lost",
+            "--name",
+            "lost-one",
+            "--backend",
+            "claude",
+            "--parentless",
+        ],
+    );
+    crest(
+        &d1,
+        Some("block:lost"),
+        &[
+            "session-report",
+            "--backend",
+            "claude",
+            "--session-id",
+            "sess-lost",
+        ],
+    );
+    crest(
+        &d1,
+        None,
+        &[
+            "adopt",
+            "--rex-session",
+            "session:work",
+            "--rex-block",
+            "block:ret",
+            "--name",
+            "retired-one",
+            "--backend",
+            "claude",
+            "--parentless",
+        ],
+    );
+    crest(
+        &d1,
+        Some("block:ret"),
+        &[
+            "session-report",
+            "--backend",
+            "claude",
+            "--session-id",
+            "sess-retired",
+        ],
+    );
+    crest(&d1, None, &["retire", "retired-one"]);
+    drop(d1);
+    drop(rex1);
+
+    let rex2_sock = dir.path().join("rex2.sock");
+    let rex2 = FakeRexServer::start(&rex2_sock);
+    rex2.add_session("session:new", "work");
+    let proc_shell = json!({
+        "child": {"pid": 100, "name": "zsh", "cwd": cwd},
+        "foreground": {"pid": 100, "name": "zsh", "cwd": cwd},
+        "last_exit": null
+    });
+    let proc_other_cwd = json!({
+        "child": {"pid": 100, "name": "zsh", "cwd": other_cwd},
+        "foreground": {"pid": 200, "name": "claude", "cwd": other_cwd},
+        "last_exit": null
+    });
+    for (blk, lbl, proc_val, blk_cwd) in [
+        ("block:shell", "shell", proc_shell, cwd),
+        ("block:cwd", "shell", proc_other_cwd, other_cwd),
+        ("block:backend", "shell", proc_claude.clone(), cwd),
+        ("block:retired", "shell", proc_claude.clone(), cwd),
+        ("block:conflict", "wrong-name", proc_claude, cwd),
+    ] {
+        rex2.add_block("session:new", blk, lbl, blk_cwd);
+        rex2.set_reply(blk, "program_status", Some(json!({"records":[]})));
+        rex2.set_reply(blk, "process", Some(proc_val));
+    }
+
+    let d2 = DaemonProcess::spawn_with_args(
+        dir.path(),
+        &rex2_sock,
+        50,
+        150,
+        None,
+        None,
+        &["--exclude-auto-adopt-session", "session:new"],
+    );
+    d2.wait_socket_ready();
+    assert_eq!(crest(&d2, None, &["who"])["agents"], json!([]));
+
+    // Bare shell must never be re-linked.
+    let (ok, _, _) = run_crest(
+        &d2,
+        &[("REX_BLOCK", "block:shell")],
+        &[
+            "session-report",
+            "--backend",
+            "claude",
+            "--session-id",
+            "sess-lost",
+        ],
+    );
+    assert!(!ok, "bare shell must not relink");
+
+    // Wrong cwd must not re-link.
+    let (ok, _, _) = run_crest(
+        &d2,
+        &[("REX_BLOCK", "block:cwd")],
+        &[
+            "session-report",
+            "--backend",
+            "claude",
+            "--session-id",
+            "sess-lost",
+        ],
+    );
+    assert!(!ok, "mismatched cwd must not relink");
+
+    // Mismatched backend must not re-link.
+    let (ok, _, _) = run_crest(
+        &d2,
+        &[("REX_BLOCK", "block:backend")],
+        &[
+            "session-report",
+            "--backend",
+            "codex",
+            "--session-id",
+            "sess-lost",
+        ],
+    );
+    assert!(!ok, "mismatched backend must not relink");
+
+    // Retired agent must not auto-relink.
+    let (ok, _, _) = run_crest(
+        &d2,
+        &[("REX_BLOCK", "block:retired")],
+        &[
+            "session-report",
+            "--backend",
+            "claude",
+            "--session-id",
+            "sess-retired",
+        ],
+    );
+    assert!(!ok, "retired agent must not relink");
+
+    // Conflicting non-default custom label must fail closed with label_conflict.
+    let (ok, _, err) = run_crest(
+        &d2,
+        &[("REX_BLOCK", "block:conflict")],
+        &[
+            "session-report",
+            "--backend",
+            "claude",
+            "--session-id",
+            "sess-lost",
+        ],
+    );
+    assert!(
+        !ok && err.contains("label_conflict"),
+        "expected label_conflict, got: {err}"
+    );
+}

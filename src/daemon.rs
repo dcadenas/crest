@@ -1367,6 +1367,7 @@ impl DaemonState {
         let now_ms = Store::now_ms();
         let retried = self.retried_snapshots.remove(&ev.job_id);
         let mut auto_adopt_labels = Vec::new();
+        let mut relink_error: Option<ServiceError> = None;
         if let Ok(RexJobResult::Snapshot(snapshot)) = &ev.result {
             // Applying a list requested before a concurrent launch finished can
             // turn its new Ready incarnation into Lost. Re-observe once, then
@@ -1389,21 +1390,49 @@ impl DaemonState {
                     | PendingJob::Who { .. }
                     | PendingJob::Report { .. }
             ) {
-                match self
-                    .service
-                    .auto_adopt(snapshot, &self.auto_adopt_policy, now_ms)
+                let relinked = if let PendingJob::Registration { req, .. } = &pending
+                    && req.method == "session_report"
                 {
-                    Ok(outcome) => {
-                        auto_adopt_labels = outcome.pending_labels;
-                        self.submit_label_repairs(
-                            outcome.window_repairs,
-                            Some(&snapshot.instance_id),
-                        );
+                    match self.service.try_relink_session_report_with_snapshot(
+                        &req.caller,
+                        &req.params,
+                        snapshot,
+                        now_ms,
+                    ) {
+                        Ok(Some(outcome)) => {
+                            auto_adopt_labels = outcome.pending_labels;
+                            self.submit_label_repairs(
+                                outcome.window_repairs,
+                                Some(&snapshot.instance_id),
+                            );
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            relink_error = Some(err);
+                            true
+                        }
                     }
-                    Err(error) => {
-                        ev.result = Err(RexError::Unavailable(format!(
-                            "could not register Rex agents: {error}"
-                        )));
+                } else {
+                    false
+                };
+                if !relinked {
+                    match self
+                        .service
+                        .auto_adopt(snapshot, &self.auto_adopt_policy, now_ms)
+                    {
+                        Ok(outcome) => {
+                            auto_adopt_labels = outcome.pending_labels;
+                            self.submit_label_repairs(
+                                outcome.window_repairs,
+                                Some(&snapshot.instance_id),
+                            );
+                        }
+                        Err(error) => {
+                            ev.result = Err(RexError::Unavailable(format!(
+                                "could not register Rex agents: {error}"
+                            )));
+                        }
                     }
                 }
             }
@@ -1435,25 +1464,31 @@ impl DaemonState {
                     self.drain_deferred_after_auto_adopt();
                 }
             }
-            PendingJob::Registration { client_id, req } => match ev.result {
-                Ok(RexJobResult::Snapshot(_)) => {
-                    self.submit_auto_adopt_labels(auto_adopt_labels);
-                    if self.in_flight_auto_adopt_labels > 0 {
-                        self.deferred_after_auto_adopt
-                            .push(DeferredAutoAdoptAction::Registration { client_id, req });
-                    } else {
-                        self.handle_registered_request(client_id, req);
+            PendingJob::Registration { client_id, req } => {
+                if let Some(err) = relink_error {
+                    self.send_client_result(client_id, &req, Err(err));
+                    return;
+                }
+                match ev.result {
+                    Ok(RexJobResult::Snapshot(_)) => {
+                        self.submit_auto_adopt_labels(auto_adopt_labels);
+                        if self.in_flight_auto_adopt_labels > 0 {
+                            self.deferred_after_auto_adopt
+                                .push(DeferredAutoAdoptAction::Registration { client_id, req });
+                        } else {
+                            self.handle_registered_request(client_id, req);
+                        }
                     }
+                    Err(error) => {
+                        // We reserved the key but have not dispatched the request.
+                        self.send_client_result(client_id, &req, Err(ServiceError::Invalid {
+                            code: "registration_unavailable",
+                            message: format!("Crest could not check the new Rex binding. The request has not run. {error}"),
+                        }));
+                    }
+                    Ok(_) => unreachable!("registration expects a snapshot"),
                 }
-                Err(error) => {
-                    // We reserved the key but have not dispatched the request.
-                    self.send_client_result(client_id, &req, Err(ServiceError::Invalid {
-                        code: "registration_unavailable",
-                        message: format!("Crest could not check the new Rex binding. The request has not run. {error}"),
-                    }));
-                }
-                Ok(_) => unreachable!("registration expects a snapshot"),
-            },
+            }
             PendingJob::TickSnapshot => {
                 self.submit_auto_adopt_labels(auto_adopt_labels);
                 self.on_tick_snapshot(&ev.result, now_ms);

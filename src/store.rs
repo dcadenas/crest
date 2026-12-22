@@ -549,6 +549,18 @@ pub struct Store {
     pub(crate) conn: Connection,
 }
 
+/// Result of searching for a `lost` continuable logical agent matching a reported native session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NativeSessionRelinkLookup {
+    None,
+    Unique {
+        agent_id: AgentId,
+        public_name: String,
+        backend_kind: String,
+    },
+    Ambiguous(Vec<String>),
+}
+
 impl Store {
     /// Open (or create) the SQLite store at `path` and apply schema migrations.
     ///
@@ -1065,6 +1077,117 @@ impl Store {
                 "SELECT NOT EXISTS(SELECT 1 FROM incarnations WHERE rex_block_id = ?1)",
             )?
             .query_row(params![block_id], |r| r.get(0))?)
+    }
+
+    /// Return whether a Rex block ID has no active or uncertain incarnation.
+    pub(crate) fn block_is_unbound(&self, block_id: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT NOT EXISTS(
+                    SELECT 1 FROM incarnations
+                    WHERE rex_block_id = ?1
+                      AND state IN ('starting', 'ready', 'retiring', 'unknown')
+                )",
+            )?
+            .query_row(params![block_id], |r| r.get(0))?)
+    }
+
+    /// Fast check for whether any `lost` incarnation recorded `native_session_id`.
+    pub(crate) fn has_lost_native_session(
+        &self,
+        native_session_id: &str,
+    ) -> Result<bool, StoreError> {
+        let trimmed = native_session_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM incarnations
+                    WHERE native_session_id = ?1 AND state = 'lost'
+                )",
+            )?
+            .query_row(params![trimmed], |r| r.get(0))?)
+    }
+
+    /// Look up a unique `lost` continuable `rex_prompt` agent matching
+    /// `(native_session_id, backend_kind, cwd)` for automatic re-linking on an unbound block.
+    ///
+    /// Fails closed (returns [`NativeSessionRelinkLookup::None`]) for empty/unknown inputs or
+    /// occupied blocks, and returns [`NativeSessionRelinkLookup::Ambiguous`] when more than one
+    /// eligible agent matches.
+    pub(crate) fn native_session_relink_candidate(
+        &self,
+        native_session_id: &str,
+        backend_kind: &str,
+        cwd: &str,
+        block_id: &str,
+    ) -> Result<NativeSessionRelinkLookup, StoreError> {
+        let session = native_session_id.trim();
+        let backend = backend_kind.trim();
+        if session.is_empty()
+            || backend.is_empty()
+            || backend.eq_ignore_ascii_case("unknown")
+            || !self.block_is_unbound(block_id)?
+        {
+            return Ok(NativeSessionRelinkLookup::None);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT a.id, a.public_name, a.home_cwd, i.backend_kind
+             FROM agents a
+             JOIN incarnations i
+               ON i.id = (SELECT MAX(id) FROM incarnations WHERE agent_id = a.id)
+             WHERE a.delivery_transport = 'rex_prompt'
+               AND a.archived_at_ms IS NULL
+               AND i.state = 'lost'
+               AND i.native_session_id = ?1
+               AND LOWER(i.backend_kind) = LOWER(?2)
+               AND NOT EXISTS (
+                   SELECT 1 FROM incarnations active
+                   WHERE active.agent_id = a.id
+                     AND active.state IN ('starting', 'ready', 'retiring', 'unknown')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM incarnations holder
+                   JOIN agents holder_agent ON holder_agent.id = holder.agent_id
+                   WHERE holder_agent.public_name = a.public_name
+                     AND holder.state IN ('starting', 'ready', 'retiring', 'unknown')
+               )
+             ORDER BY a.id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![session, backend], |r| {
+                Ok((
+                    r.get::<_, AgentId>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let cwd_path = Path::new(cwd);
+        let mut matches: Vec<(AgentId, String, String)> = rows
+            .into_iter()
+            .filter(|(_, _, home_cwd, _)| crate::paths::same_dir(Path::new(home_cwd), cwd_path))
+            .map(|(agent_id, public_name, _, backend_kind)| (agent_id, public_name, backend_kind))
+            .collect();
+        match matches.len() {
+            0 => Ok(NativeSessionRelinkLookup::None),
+            1 => {
+                let (agent_id, public_name, backend_kind) = matches.remove(0);
+                Ok(NativeSessionRelinkLookup::Unique {
+                    agent_id,
+                    public_name,
+                    backend_kind,
+                })
+            }
+            _ => Ok(NativeSessionRelinkLookup::Ambiguous(
+                matches.into_iter().map(|(_, name, _)| name).collect(),
+            )),
+        }
     }
 
     /// Return whether a Rex block ID is eligible for initial auto-adoption or shell-hosted re-adoption.
@@ -5795,5 +5918,84 @@ mod tests {
         assert!(agy_args_allow_passive_artifact_review(&[
             r#"--settings={"artifactReviewPolicy":"always-proceed"}"#.into(),
         ]));
+    }
+
+    #[test]
+    fn native_session_relink_candidate_flags_ambiguity_and_filters_cwd_and_backend() {
+        let dir = tempdir().unwrap();
+        let work_a = dir.path().join("work-a");
+        let work_b = dir.path().join("work-b");
+        std::fs::create_dir_all(&work_a).unwrap();
+        std::fs::create_dir_all(&work_b).unwrap();
+        let primary_cwd = work_a.to_str().unwrap();
+        let other_cwd = work_b.to_str().unwrap();
+        let mut store = Store::open(dir.path().join("crest.sqlite3")).unwrap();
+
+        let make_lost = |store: &mut Store, name: &str, cwd: &str, backend: &str, block: &str| {
+            let launch = store
+                .declare_launch(LaunchSpec {
+                    kind: "adopt",
+                    public_name: name,
+                    home_cwd: cwd,
+                    parent_agent_id: None,
+                    parentless: true,
+                    logical_id: None,
+                    supersedes_incarnation_id: None,
+                    rex_instance_id: "old-rex",
+                    rex_session_id: "s1",
+                    rex_block_id: block,
+                    backend_kind: backend,
+                    backend_args: &[],
+                    requested_model: None,
+                    requested_provider: None,
+                    requested_effort: None,
+                    bound_foreground_pid: None,
+                    now_ms: 100,
+                })
+                .unwrap();
+            store.commit_launch_ready(launch, block, 110).unwrap();
+            store
+                .record_native_session("s1", block, backend, "thread-dup", 120)
+                .unwrap();
+            let empty = RexSnapshot {
+                instance_id: "new-rex".into(),
+                sessions: Vec::new(),
+                blocks: Vec::new(),
+            };
+            store.reconcile_with_snapshot(&empty, 200).unwrap();
+            launch.agent_id
+        };
+
+        let id1 = make_lost(&mut store, "alpha", primary_cwd, "claude", "b1");
+        assert_eq!(
+            store
+                .native_session_relink_candidate("thread-dup", "claude", other_cwd, "b-new")
+                .unwrap(),
+            NativeSessionRelinkLookup::None
+        );
+        assert_eq!(
+            store
+                .native_session_relink_candidate("thread-dup", "codex", primary_cwd, "b-new")
+                .unwrap(),
+            NativeSessionRelinkLookup::None
+        );
+        assert_eq!(
+            store
+                .native_session_relink_candidate("thread-dup", "claude", primary_cwd, "b-new")
+                .unwrap(),
+            NativeSessionRelinkLookup::Unique {
+                agent_id: id1,
+                public_name: "alpha".into(),
+                backend_kind: "claude".into(),
+            }
+        );
+
+        let _id2 = make_lost(&mut store, "beta", primary_cwd, "claude", "b2");
+        assert_eq!(
+            store
+                .native_session_relink_candidate("thread-dup", "claude", primary_cwd, "b-new")
+                .unwrap(),
+            NativeSessionRelinkLookup::Ambiguous(vec!["alpha".into(), "beta".into()])
+        );
     }
 }
