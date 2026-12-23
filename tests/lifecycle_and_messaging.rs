@@ -219,6 +219,9 @@ fn lifecycle_ask_and_reply_roundtrip() {
         ],
     );
     assert_eq!(prog_json["obligation_state"], "in_progress");
+    assert!(prog_json["message_id"].as_i64().is_some_and(|id| id > 0));
+    assert!(prog_json["delivery_id"].as_i64().is_some_and(|id| id > 0));
+    assert_eq!(prog_json["outcome"], "accepted");
     assert_eq!(prog_json["message_id"], prog_json["receipt"]["message_id"]);
     assert_eq!(
         prog_json["delivery_id"],
@@ -232,6 +235,9 @@ fn lifecycle_ask_and_reply_roundtrip() {
         &["reply", &ask_id_str, "--final", "--body", "LGTM"],
     );
     assert_eq!(final_json["obligation_state"], "resolved");
+    assert!(final_json["message_id"].as_i64().is_some_and(|id| id > 0));
+    assert!(final_json["delivery_id"].as_i64().is_some_and(|id| id > 0));
+    assert_eq!(final_json["outcome"], "accepted");
     assert_eq!(
         final_json["message_id"],
         final_json["receipt"]["message_id"]
