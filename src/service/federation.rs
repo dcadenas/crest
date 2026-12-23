@@ -332,7 +332,7 @@ impl CrestService {
         )?;
         let updated = self.store.get_obligation(ask_id)?;
         let mut receipt = peer_receipt(&queued, proxy);
-        receipt = json!({ "receipt": receipt, "obligation_state": updated.state });
+        receipt = super::reply_response(&receipt, updated.state);
         Ok((queued.delivery_id, receipt))
     }
 

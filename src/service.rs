@@ -2422,17 +2422,17 @@ impl CrestService {
             let updated = self.store.get_obligation(ob.ask_message_id)?;
             return Ok(PreparedReply::SocketInbox {
                 agent_id: recipient.agent_id,
-                response_json: json!({
-                    "receipt": {
+                response_json: reply_response(
+                    &json!({
                         "delivery_id": queued.delivery_id,
                         "message_id": queued.message_id,
                         "recipient": recipient.public_name,
                         "recipient_agent_id": recipient.agent_id,
                         "delivery_transport": "socket_inbox",
                         "outcome": "queued",
-                    },
-                    "obligation_state": updated.state,
-                }),
+                    }),
+                    updated.state,
+                ),
             });
         }
         let item = self.load_queued_or_err(queued.delivery_id)?;
@@ -2529,8 +2529,8 @@ impl CrestService {
             })?;
         Ok(PreparedReply::AskPull {
             ask_id: ob.ask_message_id,
-            response_json: json!({
-                "receipt": {
+            response_json: reply_response(
+                &json!({
                     "delivery_id": delivery_id,
                     "message_id": message_id,
                     "recipient": recipient.public_name,
@@ -2538,9 +2538,9 @@ impl CrestService {
                     "delivery_transport": "ask_pull",
                     "outcome": "queued",
                     "seq": seq,
-                },
-                "obligation_state": state,
-            }),
+                }),
+                state,
+            ),
         })
     }
 
@@ -2555,10 +2555,8 @@ impl CrestService {
         receipt: &DeliveryReceipt,
     ) -> Result<Value, ServiceError> {
         let updated = self.store.get_obligation(ask_id)?;
-        Ok(json!({
-            "receipt": receipt,
-            "obligation_state": updated.state,
-        }))
+        let receipt_json = serde_json::to_value(receipt).unwrap_or(Value::Null);
+        Ok(reply_response(&receipt_json, updated.state))
     }
 
     /// Cancel an obligation and stage a counterparty cancellation notice if addressable.
@@ -4155,6 +4153,21 @@ fn validate_launch_params(p: &StartParams) -> Result<(), ServiceError> {
         });
     }
     Ok(())
+}
+
+/// Shape `reply` responses consistently with `tell`/`ask` by exposing top-level
+/// `message_id`, `delivery_id`, and `outcome` alongside `receipt` and `obligation_state`.
+fn reply_response(receipt: &Value, obligation_state: crate::domain::ObligationState) -> Value {
+    let message_id = receipt.get("message_id").cloned().unwrap_or(Value::Null);
+    let delivery_id = receipt.get("delivery_id").cloned().unwrap_or(Value::Null);
+    let outcome = receipt.get("outcome").cloned().unwrap_or(Value::Null);
+    json!({
+        "message_id": message_id,
+        "delivery_id": delivery_id,
+        "outcome": outcome,
+        "obligation_state": obligation_state,
+        "receipt": receipt,
+    })
 }
 
 fn build_retire_guard(

@@ -74,7 +74,7 @@ Read [scheduling](scheduling.md) for delayed and repeating tells, and [pull-repl
 
 ## Delivery outcomes and holds
 
-Every `tell`, `ask`, `reply`, and `cancel` returns a delivery receipt (and `crest` saves the last RPC JSON response to `$CREST_RECEIPT_PATH`, defaulting to `$XDG_RUNTIME_DIR/crest/last-response.ndjson`).
+Every `tell`, `ask`, `reply`, and `cancel` returns a delivery receipt (and `crest` saves the last RPC JSON response to `$CREST_RECEIPT_PATH`, defaulting to `$XDG_RUNTIME_DIR/crest/last-response.ndjson`). `reply` exposes top-level `message_id`, `delivery_id`, and `outcome` mirroring `receipt`, alongside `obligation_state` and `receipt`. If a receipt looks unexpected, inspect `crest ask-info <id>` first before retrying rather than sending a second reply in the same command.
 
 - `outcome = "accepted"`, `submission_evidence = "observed"`: Rex accepted the terminal write and OSC 7501 observed transition (`working`/`blocked`) within the observe window. This confirms delivery to the target pane, not task completion.
 - `outcome = "accepted"`, `submission_evidence = "stalled"`: Rex accepted the terminal write, no prompt activity was observed within the observe window, and `crestd` emitted a `submission_stalled` operator notice (`crest notices`). **Never blindly resend** — the prompt may already be sitting in the agent's input or turn queue. Wait for the reply or check `crest pending` / `crest ask-info <id>`.

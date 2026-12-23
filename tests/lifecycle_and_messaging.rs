@@ -116,6 +116,7 @@ fn check_reply_ledger(daemon: &DaemonProcess, ask_id_str: &str, start_json: &Val
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn lifecycle_ask_and_reply_roundtrip() {
     let dir = tempdir().expect("tempdir");
     let rex_sock = dir.path().join("rex.sock");
@@ -218,6 +219,12 @@ fn lifecycle_ask_and_reply_roundtrip() {
         ],
     );
     assert_eq!(prog_json["obligation_state"], "in_progress");
+    assert_eq!(prog_json["message_id"], prog_json["receipt"]["message_id"]);
+    assert_eq!(
+        prog_json["delivery_id"],
+        prog_json["receipt"]["delivery_id"]
+    );
+    assert_eq!(prog_json["outcome"], prog_json["receipt"]["outcome"]);
 
     let final_json = run_json(
         &daemon,
@@ -225,6 +232,15 @@ fn lifecycle_ask_and_reply_roundtrip() {
         &["reply", &ask_id_str, "--final", "--body", "LGTM"],
     );
     assert_eq!(final_json["obligation_state"], "resolved");
+    assert_eq!(
+        final_json["message_id"],
+        final_json["receipt"]["message_id"]
+    );
+    assert_eq!(
+        final_json["delivery_id"],
+        final_json["receipt"]["delivery_id"]
+    );
+    assert_eq!(final_json["outcome"], final_json["receipt"]["outcome"]);
     check_reply_ledger(&daemon, &ask_id_str, &start_json);
 }
 
