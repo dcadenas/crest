@@ -13,6 +13,7 @@ Use Crest when the user names another local agent or describes its Rex session. 
 - “Tell foobar-dev the migration landed.” Send a one-way `crest tell`. If the user also wants a result back, use `ask` even if they said “tell”.
 - “Start a new session to investigate retries.” Give the new agent the task, scope and relevant context. Use `crest start --ask` for a result or `--tell` for a one-way instruction. See [lifecycle](references/lifecycle.md) for a separate Rex session.
 - “Who are we waiting on?” In `crest pending --mine`, find the questions where you are `waiting_name`. The `owing_name` owes the answer. Use `crest pending` for everyone.
+- When the recipient owns the code or the decision, say the remedy is theirs to choose, including no change. Send the outcome you need, what you observed (command, output, revision) and any hard limits. Leave out your proposed fix, including one the owner only floated, and send the observation behind it instead. When the plan is already decided and the recipient is carrying it out, say so and send the whole plan.
 
 ## Local instructions
 
